@@ -2340,7 +2340,7 @@ impl CommitStatusReadiness {
         let report = self
             .statuses
             .iter()
-            .filter(|status| !status.is_success())
+            .filter(|status| !status.is_non_blocking())
             .map(CommitStatusSummary::report)
             .collect::<Vec<_>>();
         if report.is_empty() {
@@ -2457,12 +2457,24 @@ impl CommitStatusSummary {
         self.status.as_deref() == Some("success")
     }
 
+    /// Forgejo emits `skipped` for jobs whose workflow condition does not
+    /// apply to the current event. A skipped push-only or pull-request-only
+    /// job is terminal and non-blocking; treating it as pending makes an
+    /// otherwise green commit permanently unmergeable.
+    fn is_skipped(&self) -> bool {
+        self.status.as_deref() == Some("skipped")
+    }
+
+    fn is_non_blocking(&self) -> bool {
+        self.is_success() || self.is_skipped()
+    }
+
     fn is_failure(&self) -> bool {
         matches!(self.status.as_deref(), Some("error" | "failure"))
     }
 
     fn is_pending(&self) -> bool {
-        !self.is_success() && !self.is_failure()
+        !self.is_non_blocking() && !self.is_failure()
     }
 
     fn report(&self) -> String {
@@ -3050,6 +3062,56 @@ mod tests {
         .unwrap();
 
         assert!(commit_status_readiness(status, "fallback").is_none());
+    }
+
+    #[test]
+    fn skipped_context_is_terminal_and_does_not_block_a_green_commit() {
+        let status = serde_json::from_value::<ForgejoCombinedStatus>(serde_json::json!({
+            "sha": "abc123",
+            "state": "success",
+            "total_count": 3,
+            "statuses": [
+                {"context": "gate (pull_request)", "status": "success"},
+                {"context": "full (pull_request)", "status": "success"},
+                {"context": "full (push)", "status": "skipped"}
+            ]
+        }))
+        .unwrap();
+
+        let readiness = commit_status_readiness(status, "fallback").unwrap();
+        assert!(readiness.is_success());
+        assert!(readiness.failing_contexts.is_empty());
+        assert!(readiness.pending_contexts.is_empty());
+        assert_eq!(readiness.context_report(), "combined_state=success");
+    }
+
+    #[test]
+    fn pending_and_failed_contexts_still_block_when_another_context_is_skipped() {
+        let pending = serde_json::from_value::<ForgejoCombinedStatus>(serde_json::json!({
+            "sha": "abc123",
+            "state": "pending",
+            "statuses": [
+                {"context": "full (push)", "status": "skipped"},
+                {"context": "full (pull_request)", "status": "pending"}
+            ]
+        }))
+        .unwrap();
+        let pending = commit_status_readiness(pending, "fallback").unwrap();
+        assert!(!pending.is_success());
+        assert_eq!(pending.pending_contexts.len(), 1);
+
+        let failed = serde_json::from_value::<ForgejoCombinedStatus>(serde_json::json!({
+            "sha": "abc123",
+            "state": "failure",
+            "statuses": [
+                {"context": "full (push)", "status": "skipped"},
+                {"context": "full (pull_request)", "status": "failure"}
+            ]
+        }))
+        .unwrap();
+        let failed = commit_status_readiness(failed, "fallback").unwrap();
+        assert!(!failed.is_success());
+        assert_eq!(failed.failing_contexts.len(), 1);
     }
 
     #[test]

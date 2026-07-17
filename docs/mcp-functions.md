@@ -2,6 +2,8 @@
 
 `2.1.0` exposes a hardened, curated MCP endpoint for Forgejo `16.0.0`. It validates authentication, evaluates policy for registered operation names, maps Keycloak principals to Forgejo accounts when configured, enforces bounded per-agent admission control, executes bounded repository and branch-status reads, reads bounded pull-request diffs, submits evidence-backed pull-request reviews, supports additive issue creation and issue or pull-request comments, creates pull requests after atomic single-use approval consumption with normalized readback, publishes wiki pages after approval, returns stable resource URIs, supports approval-backed pull-request merge and release creation, bounds outbound Forgejo HTTP requests, detects and closes no-diff stale PRs, exposes capability metadata, returns safe credential-reference status without secret values, returns bounded generated Forgejo API coverage metadata, and verifies the configured Forgejo version before listening.
 
+Merge readiness treats Forgejo `skipped` contexts as terminal and non-blocking. This permits event-specific workflows where, for example, a push-only job is intentionally skipped on a pull-request run, while pending, error, and failure contexts continue to block the merge.
+
 `submit_pull_request_review` records an evidence-backed `APPROVED` or
 `REQUEST_CHANGES` review as the mapped reviewer identity. It requires
 `forgejo:approval:grant`, never accepts a caller-supplied Forgejo token, and
