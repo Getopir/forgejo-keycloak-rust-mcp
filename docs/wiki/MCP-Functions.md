@@ -12,7 +12,13 @@ The current release exposes:
 - `GET /capabilities`
 - `POST /mcp`
 
-`POST /mcp` validates the token and evaluates policy for these registered operations:
+`POST /mcp` speaks standard MCP JSON-RPC and supports `initialize`,
+`notifications/initialized`, `ping`, `tools/list`, and `tools/call`. Discovery
+is scope-filtered. Calls reuse the existing Keycloak principal mapping, policy,
+Forgejo ACL, approval, bounded-response, rate-limit, and audit path. The legacy
+typed `{"operation":"..."}` request remains supported for existing scripts.
+
+The endpoint validates the token and evaluates policy for these registered operations:
 
 - `gateway_probe`
 - `list_repository_metadata`

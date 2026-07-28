@@ -170,7 +170,13 @@ forgejo-keycloak-rust-mcpd
 - `GET /capabilities`
 - `POST /mcp`
 
-`POST /mcp` requires `Authorization: Bearer <keycloak access token>`.
+`POST /mcp` requires `Authorization: Bearer <keycloak access token>`. It accepts
+standard MCP JSON-RPC (`initialize`, `ping`, `tools/list`, and `tools/call`).
+`tools/list` is filtered to the scopes in the validated token, and
+`tools/call` executes the same policy, principal mapping, Forgejo ACL,
+approval, response-bound, rate-limit, and audit path as the compatibility API.
+
+The earlier typed operation body remains available for existing automation:
 
 Example:
 
@@ -207,6 +213,7 @@ curl -sS \
 - [Codeberg Publishing](docs/codeberg-publishing.md)
 - [Crates.io Publishing](docs/crates-io-publishing.md)
 - [Promotion Checklist](docs/promotion/README.md)
+- [Release Notes 2.2.1](docs/release-notes/2.2.1.md)
 - [Release Notes 2.1.0](docs/release-notes/2.1.0.md)
 - [Release Notes 1.2.11](docs/release-notes/1.2.11.md)
 - [Release Notes 1.2.4](docs/release-notes/1.2.4.md)

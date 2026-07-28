@@ -3,9 +3,10 @@
 use anyhow::{Context, ensure};
 use approval::{ApprovalError, ApprovalStore};
 use audit::{AuditDecision, AuditEvent, JsonlAuditSink, PrincipalType};
+use axum::body::{Body, to_bytes};
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
-use axum::response::{IntoResponse, Json};
+use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
 use axum::{Router, serve};
 use clap::Parser;
@@ -203,6 +204,23 @@ struct McpResponse {
     result: Option<serde_json::Value>,
     limit: Option<u32>,
     next_cursor: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct JsonRpcRequest {
+    jsonrpc: String,
+    #[serde(default)]
+    id: Option<serde_json::Value>,
+    method: String,
+    #[serde(default)]
+    params: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ToolsCallParams {
+    name: String,
+    #[serde(default)]
+    arguments: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Clone)]
@@ -445,8 +463,295 @@ async fn capabilities(State(state): State<AppState>) -> Json<Capabilities> {
 async fn mcp_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(body): Json<McpProbeRequest>,
-) -> impl IntoResponse {
+    Json(body): Json<serde_json::Value>,
+) -> Response {
+    if body.get("jsonrpc").is_some() || body.get("method").is_some() {
+        return json_rpc_handler(state, headers, body).await;
+    }
+    let body = match serde_json::from_value::<McpProbeRequest>(body) {
+        Ok(body) => body,
+        Err(err) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                Uuid::now_v7(),
+                &format!("invalid legacy MCP operation request: {err}"),
+            );
+        }
+    };
+    execute_mcp_operation(state, headers, body).await
+}
+
+async fn json_rpc_handler(
+    state: AppState,
+    headers: HeaderMap,
+    body: serde_json::Value,
+) -> Response {
+    let request = match serde_json::from_value::<JsonRpcRequest>(body) {
+        Ok(request) => request,
+        Err(err) => {
+            return json_rpc_error(
+                None,
+                StatusCode::BAD_REQUEST,
+                -32600,
+                format!("invalid JSON-RPC request: {err}"),
+            );
+        }
+    };
+    if request.jsonrpc != "2.0" {
+        return json_rpc_error(
+            request.id,
+            StatusCode::BAD_REQUEST,
+            -32600,
+            "jsonrpc must be 2.0",
+        );
+    }
+    let request_id = Uuid::now_v7();
+    let principal = match authenticate_mcp_request(&state, &headers, request_id) {
+        Ok(principal) => principal,
+        Err(response) => return *response,
+    };
+    if request.method == "notifications/initialized" {
+        return StatusCode::ACCEPTED.into_response();
+    }
+    let id = request.id;
+    match request.method.as_str() {
+        "initialize" => json_rpc_result(
+            id,
+            serde_json::json!({
+                "protocolVersion": "2025-03-26",
+                "capabilities": {
+                    "tools": {
+                        "listChanged": false
+                    }
+                },
+                "serverInfo": {
+                    "name": "forgejo-keycloak-rust-mcp",
+                    "version": env!("CARGO_PKG_VERSION")
+                }
+            }),
+        ),
+        "ping" => json_rpc_result(id, serde_json::json!({})),
+        "tools/list" => json_rpc_result(
+            id,
+            serde_json::json!({
+                "tools": mcp_tool_descriptors(&state.registry, &principal.scopes)
+            }),
+        ),
+        "tools/call" => {
+            let params = match serde_json::from_value::<ToolsCallParams>(
+                request.params.unwrap_or_else(|| serde_json::json!({})),
+            ) {
+                Ok(params) => params,
+                Err(err) => {
+                    return json_rpc_error(
+                        id,
+                        StatusCode::OK,
+                        -32602,
+                        format!("invalid tools/call parameters: {err}"),
+                    );
+                }
+            };
+            let operation = match mcp_operation_from_tool_call(params) {
+                Ok(operation) => operation,
+                Err(err) => return json_rpc_error(id, StatusCode::OK, -32602, err),
+            };
+            let response = execute_mcp_operation(state, headers, operation).await;
+            wrap_operation_response(id, response).await
+        }
+        _ => json_rpc_error(
+            id,
+            StatusCode::OK,
+            -32601,
+            format!("method not found: {}", request.method),
+        ),
+    }
+}
+
+fn authenticate_mcp_request(
+    state: &AppState,
+    headers: &HeaderMap,
+    request_id: Uuid,
+) -> Result<identity::Principal, Box<Response>> {
+    if let Some(header) = state.trusted_headers.spoofed_header(headers) {
+        warn!(
+            request_id = %request_id,
+            header = header,
+            "request denied because it supplied a trusted identity header"
+        );
+        return Err(Box::new(error_response(
+            StatusCode::BAD_REQUEST,
+            request_id,
+            "trusted identity headers must be generated by the gateway, not supplied by callers",
+        )));
+    }
+    let authorization = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok());
+    state
+        .validator
+        .validate_authorization_header(authorization)
+        .map_err(|err| {
+            warn!(request_id = %request_id, error = %err, "authentication denied");
+            Box::new(
+                (
+                    StatusCode::UNAUTHORIZED,
+                    [(
+                        axum::http::header::WWW_AUTHENTICATE,
+                        format!(
+                            "Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource\"",
+                            state.resource.trim_end_matches("/mcp")
+                        ),
+                    )],
+                    Json(serde_json::json!({ "request_id": request_id, "error": err.to_string() })),
+                )
+                    .into_response(),
+            )
+        })
+}
+
+fn mcp_tool_descriptors(
+    registry: &OperationRegistry,
+    scopes: &BTreeSet<String>,
+) -> Vec<serde_json::Value> {
+    registry
+        .operations()
+        .filter(|operation| scopes.contains(operation.scope))
+        .map(|operation| {
+            serde_json::json!({
+                "name": operation.name,
+                "description": operation.description,
+                "inputSchema": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "requested_operation": {
+                            "type": "string",
+                            "description": "Operation to inspect when calling gateway_probe."
+                        },
+                        "target": {
+                            "type": "string",
+                            "description": "Repository or resource target in the operation's documented format."
+                        },
+                        "query": { "type": "string" },
+                        "limit": { "type": "integer", "minimum": 1 },
+                        "cursor": { "type": "string" },
+                        "state": { "type": "string" },
+                        "body": {
+                            "type": "string",
+                            "description": "Bounded JSON payload encoded as a string for write operations."
+                        },
+                        "approval_id": { "type": "string" },
+                        "dry_run": { "type": "boolean", "default": false }
+                    }
+                },
+                "_meta": {
+                    "forgejo/requiredScope": operation.scope,
+                    "forgejo/risk": operation.risk,
+                    "forgejo/approvalRequired": operation.approval_required
+                }
+            })
+        })
+        .collect()
+}
+
+fn mcp_operation_from_tool_call(params: ToolsCallParams) -> Result<McpProbeRequest, String> {
+    if params.arguments.contains_key("operation") {
+        return Err(
+            "tools/call arguments must not contain operation; the MCP tool name selects it"
+                .to_string(),
+        );
+    }
+    let mut operation = params.arguments;
+    operation.insert(
+        "operation".to_string(),
+        serde_json::Value::String(params.name),
+    );
+    serde_json::from_value(serde_json::Value::Object(operation))
+        .map_err(|err| format!("invalid tool arguments: {err}"))
+}
+
+async fn wrap_operation_response(id: Option<serde_json::Value>, response: Response) -> Response {
+    let status = response.status();
+    let body = match to_bytes(response.into_body(), 1_048_576).await {
+        Ok(body) => body,
+        Err(err) => {
+            return json_rpc_error(
+                id,
+                StatusCode::OK,
+                -32603,
+                format!("failed to read operation response: {err}"),
+            );
+        }
+    };
+    let payload = serde_json::from_slice::<serde_json::Value>(&body).unwrap_or_else(|_| {
+        serde_json::json!({
+            "error": String::from_utf8_lossy(&body),
+            "status": status.as_u16()
+        })
+    });
+    if status == StatusCode::UNAUTHORIZED {
+        return (
+            status,
+            Json(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {
+                    "code": -32001,
+                    "message": "authentication required",
+                    "data": payload
+                }
+            })),
+        )
+            .into_response();
+    }
+    let text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
+    json_rpc_result(
+        id,
+        serde_json::json!({
+            "content": [{
+                "type": "text",
+                "text": text
+            }],
+            "structuredContent": payload,
+            "isError": !status.is_success()
+        }),
+    )
+}
+
+fn json_rpc_result(id: Option<serde_json::Value>, result: serde_json::Value) -> Response<Body> {
+    Json(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result
+    }))
+    .into_response()
+}
+
+fn json_rpc_error(
+    id: Option<serde_json::Value>,
+    status: StatusCode,
+    code: i64,
+    message: impl Into<String>,
+) -> Response<Body> {
+    (
+        status,
+        Json(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {
+                "code": code,
+                "message": message.into()
+            }
+        })),
+    )
+        .into_response()
+}
+
+async fn execute_mcp_operation(
+    state: AppState,
+    headers: HeaderMap,
+    body: McpProbeRequest,
+) -> Response {
     let request_id = Uuid::now_v7();
     if let Some(header) = state.trusted_headers.spoofed_header(&headers) {
         warn!(
@@ -2866,9 +3171,12 @@ fn error_response(status: StatusCode, request_id: Uuid, error: &str) -> axum::re
 #[cfg(test)]
 mod tests {
     use super::{
-        McpProbeRequest, branch_status_request_error, validate_forgejo_timeout_config,
+        McpProbeRequest, ToolsCallParams, branch_status_request_error,
+        mcp_operation_from_tool_call, mcp_tool_descriptors, validate_forgejo_timeout_config,
         validate_rate_limit_config, validate_tls_urls,
     };
+    use policy::OperationRegistry;
+    use std::collections::BTreeSet;
 
     #[test]
     fn tls_flag_requires_https_resource() {
@@ -2940,5 +3248,60 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(branch_status_request_error(&request), None);
+    }
+
+    #[test]
+    fn standard_mcp_tool_list_is_scope_filtered() {
+        let scopes = BTreeSet::from(["forgejo:repo:read".to_string()]);
+        let tools = mcp_tool_descriptors(&OperationRegistry::current(), &scopes);
+        let names = tools
+            .iter()
+            .filter_map(|tool| tool.get("name").and_then(|name| name.as_str()))
+            .collect::<BTreeSet<_>>();
+
+        assert!(names.contains("gateway_probe"));
+        assert!(names.contains("list_repository_metadata"));
+        assert!(!names.contains("create_branch"));
+        assert!(!names.contains("merge_pull_request"));
+        assert!(tools.iter().all(|tool| {
+            tool.get("inputSchema")
+                .and_then(|schema| schema.get("additionalProperties"))
+                .and_then(|value| value.as_bool())
+                == Some(false)
+        }));
+    }
+
+    #[test]
+    fn standard_mcp_tool_call_selects_operation_by_tool_name() {
+        let params = serde_json::from_value::<ToolsCallParams>(serde_json::json!({
+            "name": "create_branch",
+            "arguments": {
+                "target": "Rawholding/smoothie@repair/example",
+                "body": "{\"from\":\"main\"}"
+            }
+        }))
+        .unwrap();
+
+        let operation = mcp_operation_from_tool_call(params).unwrap();
+        assert_eq!(operation.operation, "create_branch");
+        assert_eq!(
+            operation.target.as_deref(),
+            Some("Rawholding/smoothie@repair/example")
+        );
+        assert_eq!(operation.body.as_deref(), Some("{\"from\":\"main\"}"));
+    }
+
+    #[test]
+    fn standard_mcp_tool_call_rejects_operation_override() {
+        let params = serde_json::from_value::<ToolsCallParams>(serde_json::json!({
+            "name": "gateway_probe",
+            "arguments": {
+                "operation": "delete_repository"
+            }
+        }))
+        .unwrap();
+
+        let error = mcp_operation_from_tool_call(params).unwrap_err();
+        assert!(error.contains("must not contain operation"));
     }
 }

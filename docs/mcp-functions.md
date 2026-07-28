@@ -67,7 +67,54 @@ This endpoint does not expose secrets and does not prove access to Forgejo data.
 
 ### `POST /mcp`
 
-Request:
+The primary protocol is standard MCP JSON-RPC. The protected endpoint supports:
+
+- `initialize`
+- `notifications/initialized`
+- `ping`
+- `tools/list`
+- `tools/call`
+
+Every request is authenticated. `tools/list` returns only operations allowed by
+the validated Keycloak token's scopes. Tool arguments never accept an
+`operation` override: the selected MCP tool name determines the operation.
+`tools/call` reuses the same principal mapping, scope policy, Forgejo ACL,
+approval, rate-limit, response-bound, and audit implementation as the typed
+operation API.
+
+Example discovery request:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "method": "tools/list",
+  "params": {}
+}
+```
+
+Example tool call:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 2,
+  "method": "tools/call",
+  "params": {
+    "name": "list_repository_metadata",
+    "arguments": {
+      "target": "owner/repository"
+    }
+  }
+}
+```
+
+Successful and denied operation responses are returned in standard MCP
+`content`, `structuredContent`, and `isError` fields. Authentication failures
+remain HTTP `401` so OAuth-aware clients can renew their bearer token.
+
+For compatibility with existing scripts, the endpoint also accepts the
+original typed operation request:
 
 ```json
 {
@@ -84,7 +131,7 @@ Request:
 }
 ```
 
-Response fields:
+Compatibility response fields:
 
 - `request_id`: unique audit correlation ID.
 - `subject`: Keycloak subject from the validated token.
