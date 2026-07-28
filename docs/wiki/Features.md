@@ -31,6 +31,7 @@ listening and exposes the required and verified versions in `/health`.
 - `gateway_probe`
 - `list_repository_metadata`
 - `get_branch_status`
+- `create_branch`
 - `list_repository_issues`
 - `create_issue_comment`
 - `list_pull_requests`
@@ -69,13 +70,16 @@ Admin and destructive execution remains disabled.
 ## Generated API Coverage
 
 The gateway pins the Forgejo `16.0.0` Swagger document and classifies all 506
-operations. The current semantic overlay covers 20 reviewed endpoints. The
-other 486 endpoints are metadata-only and disabled.
+operations. The current semantic overlay covers 21 reviewed endpoints. The
+other 485 endpoints are metadata-only and disabled.
 
 `get_branch_status` accepts `owner/repository@branch` or
 `forgejo://branch/owner/repository/branch`, requires `forgejo:repo:read`, and
 needs no approval. It returns at most 50 required contexts and 50 statuses with
 fixed 64 KiB and 256 KiB downstream document limits.
+
+`create_branch` creates one validated branch from an existing source branch
+through the mapped Forgejo identity without returning its token.
 
 Agents can inspect this safely:
 

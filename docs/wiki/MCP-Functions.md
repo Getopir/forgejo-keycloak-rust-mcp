@@ -1,6 +1,6 @@
 # MCP Functions
 
-Release `2.1.0` targets Forgejo `16.0.0` only. When a Forgejo URL is configured,
+Release `2.2.0` targets Forgejo `16.0.0` only. When a Forgejo URL is configured,
 the daemon verifies `/api/v1/version` before listening. `GET /health` reports
 both `required_forgejo_version` and `verified_forgejo_version`.
 
@@ -17,6 +17,7 @@ The current release exposes:
 - `gateway_probe`
 - `list_repository_metadata`
 - `get_branch_status`
+- `create_branch`
 - `list_repository_issues`
 - `create_issue`
 - `create_issue_comment`
@@ -44,6 +45,10 @@ The current release exposes:
 `forgejo://branch/owner/repository/branch` with `forgejo:repo:read`. It requires
 no approval and returns at most 50 required contexts and 50 commit statuses.
 Branch and status documents are capped at 64 KiB and 256 KiB respectively.
+
+`create_branch` accepts an `owner/repository` target and a JSON body with
+required `new_branch_name` and optional `old_branch_name` (default `main`).
+It uses the mapped Forgejo identity and never returns its token.
 
 Phase 2 baseline tools:
 

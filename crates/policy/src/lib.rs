@@ -144,6 +144,13 @@ impl OperationRegistry {
                 description: "Read one branch and at most 50 bounded commit-status summaries through mapped Forgejo identity.",
             },
             Operation {
+                name: "create_branch",
+                scope: "forgejo:pr:write",
+                risk: RiskClass::WriteAdditive,
+                approval_required: false,
+                description: "Create one repository branch from a named existing branch through mapped Forgejo identity.",
+            },
+            Operation {
                 name: "list_repository_issues",
                 scope: "forgejo:issue:read",
                 risk: RiskClass::ReadPrivate,
@@ -579,6 +586,7 @@ fn semantic_operation(method: &str, path: &str) -> Option<&'static str> {
     match (method, path) {
         ("GET", "/repos/{owner}/{repo}") => Some("list_repository_metadata"),
         ("GET", "/repos/{owner}/{repo}/branches/{branch}") => Some("get_branch_status"),
+        ("POST", "/repos/{owner}/{repo}/branches") => Some("create_branch"),
         ("GET", "/repos/{owner}/{repo}/commits/{ref}/status") => Some("get_branch_status"),
         ("GET", "/repos/{owner}/{repo}/issues") => Some("list_repository_issues"),
         ("POST", "/repos/{owner}/{repo}/issues") => Some("create_issue"),
@@ -760,7 +768,7 @@ mod tests {
             .iter()
             .filter(|endpoint| endpoint.exposure == EndpointExposure::SemanticOverlay)
             .count();
-        assert_eq!(semantic, 20);
+        assert_eq!(semantic, 21);
         assert!(
             catalog
                 .endpoints
@@ -820,6 +828,7 @@ mod tests {
             .filter_map(|endpoint| endpoint.semantic_operation.as_deref())
             .collect::<BTreeSet<_>>();
         let expected = BTreeSet::from([
+            "create_branch",
             "create_issue",
             "create_issue_comment",
             "create_pull_request",

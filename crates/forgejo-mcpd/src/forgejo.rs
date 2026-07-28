@@ -27,6 +27,21 @@ pub struct BranchTarget {
     pub branch: String,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct CreateBranchOptions {
+    pub new_branch_name: String,
+    #[serde(default)]
+    pub old_branch_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CreatedBranchSummary {
+    pub resource_uri: String,
+    pub name: String,
+    pub source_branch: String,
+    pub commit_sha: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NumberedTarget {
     pub repository: RepositoryTarget,
@@ -655,6 +670,12 @@ pub enum ForgejoError {
     MissingReleaseTag,
     #[error("pull request options body must be JSON when supplied")]
     InvalidPullRequestOptions,
+    #[error("branch options body must be JSON")]
+    InvalidBranchOptions,
+    #[error("new_branch_name is required and must be a valid branch name")]
+    InvalidNewBranchName,
+    #[error("old_branch_name must be a valid branch name")]
+    InvalidOldBranchName,
     #[error("pull request head, base, and title are required")]
     MissingPullRequestFields,
     #[error(
@@ -835,6 +856,50 @@ impl ForgejoClient {
             BranchStatusSummary::from_forgejo(branch, combined, target),
             branch_status,
         ))
+    }
+
+    pub async fn create_branch(
+        &self,
+        token: &str,
+        target: &RepositoryTarget,
+        options: &CreateBranchOptions,
+    ) -> Result<(CreatedBranchSummary, u16), ForgejoError> {
+        options.validate()?;
+        let source_branch = options.source_branch();
+        let url = format!(
+            "{}/api/v1/repos/{}/{}/branches",
+            self.base_url, target.owner, target.repo
+        );
+        let response = self
+            .http
+            .post(url)
+            .header(reqwest::header::AUTHORIZATION, format!("token {token}"))
+            .json(options)
+            .send()
+            .await
+            .map_err(|err| ForgejoError::Request(err.to_string()))?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            return Err(ForgejoError::Api { status, body });
+        }
+        let branch = response
+            .json::<ForgejoBranch>()
+            .await
+            .map_err(|err| ForgejoError::Request(err.to_string()))?;
+        let summary = CreatedBranchSummary {
+            resource_uri: format!(
+                "forgejo://branch/{}/{}/{}",
+                target.owner, target.repo, branch.name
+            ),
+            name: branch.name,
+            source_branch: source_branch.to_string(),
+            commit_sha: branch
+                .commit
+                .as_ref()
+                .and_then(|commit| non_empty(commit.id.clone())),
+        };
+        Ok((summary, status.as_u16()))
     }
 
     pub async fn list_issues(
@@ -2066,6 +2131,40 @@ impl CreatePullRequestOptions {
             value["assignees"] = serde_json::json!(assignees);
         }
         value
+    }
+}
+
+impl CreateBranchOptions {
+    pub fn from_body(body: Option<&str>) -> Result<Self, ForgejoError> {
+        let Some(body) = body.map(str::trim).filter(|body| !body.is_empty()) else {
+            return Err(ForgejoError::InvalidBranchOptions);
+        };
+        let options: Self =
+            serde_json::from_str(body).map_err(|_| ForgejoError::InvalidBranchOptions)?;
+        options.validate()?;
+        Ok(options)
+    }
+
+    fn validate(&self) -> Result<(), ForgejoError> {
+        if !valid_branch_name(self.new_branch_name.trim()) {
+            return Err(ForgejoError::InvalidNewBranchName);
+        }
+        if self
+            .old_branch_name
+            .as_deref()
+            .is_some_and(|branch| !valid_branch_name(branch.trim()))
+        {
+            return Err(ForgejoError::InvalidOldBranchName);
+        }
+        Ok(())
+    }
+
+    fn source_branch(&self) -> &str {
+        self.old_branch_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|branch| !branch.is_empty())
+            .unwrap_or("main")
     }
 }
 
@@ -3499,6 +3598,31 @@ mod tests {
                 .is_err()
         );
         assert!(CreatePullRequestOptions::from_body(None).is_err());
+    }
+
+    #[test]
+    fn parses_and_validates_create_branch_options() {
+        let options = CreateBranchOptions::from_body(Some(
+            r#"{"new_branch_name":"loop/entry-verification","old_branch_name":"main"}"#,
+        ))
+        .unwrap();
+        assert_eq!(options.new_branch_name, "loop/entry-verification");
+        assert_eq!(options.source_branch(), "main");
+
+        let default_source =
+            CreateBranchOptions::from_body(Some(r#"{"new_branch_name":"loop/default"}"#)).unwrap();
+        assert_eq!(default_source.source_branch(), "main");
+
+        assert!(CreateBranchOptions::from_body(None).is_err());
+        assert!(
+            CreateBranchOptions::from_body(Some(r#"{"new_branch_name":"bad branch"}"#)).is_err()
+        );
+        assert!(
+            CreateBranchOptions::from_body(Some(
+                r#"{"new_branch_name":"valid","old_branch_name":"bad branch"}"#
+            ))
+            .is_err()
+        );
     }
 
     fn create_pr_options() -> CreatePullRequestOptions {

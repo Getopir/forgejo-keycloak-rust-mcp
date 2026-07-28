@@ -10,9 +10,9 @@ use axum::routing::{get, post};
 use axum::{Router, serve};
 use clap::Parser;
 use forgejo::{
-    BranchTarget, CreateIssueOptions, CreatePullRequestOptions, CreateReleaseOptions,
-    ForgejoClient, ForgejoError, MergePullRequestOptions, NumberedTarget, PageRequest,
-    REQUIRED_FORGEJO_VERSION, RepositoryMetadata, RepositoryTarget, WikiPageOptions,
+    BranchTarget, CreateBranchOptions, CreateIssueOptions, CreatePullRequestOptions,
+    CreateReleaseOptions, ForgejoClient, ForgejoError, MergePullRequestOptions, NumberedTarget,
+    PageRequest, REQUIRED_FORGEJO_VERSION, RepositoryMetadata, RepositoryTarget, WikiPageOptions,
 };
 use identity::JwtValidator;
 use policy::OperationRegistry;
@@ -590,6 +590,9 @@ async fn mcp_handler(
             "get_branch_status" => {
                 return branch_status_response(request_id, state, principal, body, decision).await;
             }
+            "create_branch" => {
+                return create_branch_response(request_id, state, principal, body, decision).await;
+            }
             "credential_reference_status" => {
                 return credential_reference_status_response(
                     request_id, state, principal, body, decision,
@@ -816,6 +819,77 @@ async fn create_pull_request_response(
             target: body.target,
             repository: None,
             result: Some(result),
+            limit: None,
+            next_cursor: None,
+        }),
+    )
+        .into_response()
+}
+
+async fn create_branch_response(
+    request_id: Uuid,
+    state: AppState,
+    principal: identity::Principal,
+    body: McpProbeRequest,
+    decision: policy::PolicyDecision,
+) -> axum::response::Response {
+    let target = match parse_repository_target(&body, request_id) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let options = match CreateBranchOptions::from_body(body.body.as_deref()) {
+        Ok(options) => options,
+        Err(err) => return error_response(StatusCode::BAD_REQUEST, request_id, &err.to_string()),
+    };
+    let access = match forgejo_access(&state, &principal, request_id) {
+        Ok(access) => access,
+        Err(response) => return response,
+    };
+    let (branch, forgejo_status) = match access
+        .forgejo
+        .create_branch(&access.token, &target, &options)
+        .await
+    {
+        Ok(result) => result,
+        Err(err) => {
+            audit_decision(
+                request_id,
+                &principal,
+                Some(&access.mapping),
+                &body,
+                &decision,
+                AuditDecision::DownstreamFailure,
+                forgejo_status_from_error(&err),
+            );
+            return forgejo_error_response(request_id, "Forgejo branch creation failed", err);
+        }
+    };
+    audit_success(
+        request_id,
+        &principal,
+        &access.mapping,
+        &body,
+        &decision,
+        forgejo_status,
+    );
+    (
+        StatusCode::OK,
+        Json(McpResponse {
+            request_id,
+            subject: principal.subject,
+            oauth_client: principal.oauth_client,
+            preferred_username: principal.preferred_username,
+            forgejo_login: Some(access.mapping.forgejo_login.clone()),
+            forgejo_user_id: access.mapping.forgejo_user_id,
+            trusted_delegation_headers: state.trusted_headers.delegated_headers(&access.mapping),
+            operation: body.operation,
+            allowed: true,
+            reason: "required scope present and Forgejo branch created".to_string(),
+            required_scope: decision.required_scope.to_string(),
+            approval_required: false,
+            target: body.target,
+            repository: None,
+            result: Some(serde_json::to_value(branch).unwrap_or_default()),
             limit: None,
             next_cursor: None,
         }),

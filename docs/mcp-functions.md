@@ -1,6 +1,6 @@
 # MCP Functions
 
-`2.1.0` exposes a hardened, curated MCP endpoint for Forgejo `16.0.0`. It validates authentication, evaluates policy for registered operation names, maps Keycloak principals to Forgejo accounts when configured, enforces bounded per-agent admission control, executes bounded repository and branch-status reads, reads bounded pull-request diffs, submits evidence-backed pull-request reviews, supports additive issue creation and issue or pull-request comments, creates pull requests after atomic single-use approval consumption with normalized readback, publishes wiki pages after approval, returns stable resource URIs, supports approval-backed pull-request merge and release creation, bounds outbound Forgejo HTTP requests, detects and closes no-diff stale PRs, exposes capability metadata, returns safe credential-reference status without secret values, returns bounded generated Forgejo API coverage metadata, and verifies the configured Forgejo version before listening.
+`2.2.0` exposes a hardened, curated MCP endpoint for Forgejo `16.0.0`. It includes bounded branch creation through the mapped Forgejo identity without exposing downstream credentials.
 
 Merge readiness treats Forgejo `skipped` contexts as terminal and non-blocking. This permits event-specific workflows where, for example, a push-only job is intentionally skipped on a pull-request run, while pending, error, and failure contexts continue to block the merge.
 
@@ -121,6 +121,7 @@ Resource summaries include `resource_uri` values. Current forms are:
 | `gateway_probe` | `forgejo:repo:read` | Read private | No | Authenticates caller and returns policy decision metadata. |
 | `list_repository_metadata` | `forgejo:repo:read` | Read private | No | Maps the Keycloak principal to a Forgejo account and fetches bounded repository metadata through Forgejo API when Phase 1 config is present. |
 | `get_branch_status` | `forgejo:repo:read` | Read private | No | Returns one typed branch target, protection metadata, at most 50 required contexts, and at most 50 combined commit-status summaries. |
+| `create_branch` | `forgejo:pr:write` | Write additive | No | Creates one validated branch from `old_branch_name` (default `main`) and returns authoritative branch metadata. |
 | `list_repository_issues` | `forgejo:issue:read` | Read private | No | Lists bounded issue summaries for `owner/repository`. |
 | `create_issue` | `forgejo:issue:write` | Write additive | No | Creates a bounded Forgejo issue for `owner/repository`. |
 | `create_issue_comment` | `forgejo:issue:write` | Write additive | No | Creates an issue or pull-request conversation comment for `owner/repository#number`. |
