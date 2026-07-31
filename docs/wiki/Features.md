@@ -22,6 +22,9 @@ listening and exposes the required and verified versions in `/health`.
 ## Forgejo Principal Mapping
 
 - Explicit Keycloak `(issuer, subject)` to Forgejo account mapping.
+- Bounded required-check, pull-request-check, repository-file, and action-run
+  reads with approval-backed PR, reviewer, repository-content, branch, and
+  repository lifecycle writes.
 - Disabled, unknown, duplicate, and malformed mapping rejection.
 - Runtime-only Forgejo token environment variables.
 - Optional trusted-header delegation derived from the server-side mapping.

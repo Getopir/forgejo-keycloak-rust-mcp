@@ -89,6 +89,36 @@ The gateway SHALL provide a curated set of named Forgejo tools instead of arbitr
 - **AND** SHALL enforce fixed downstream response-byte and request-timeout limits
 - **AND** SHALL require no approval because the operation is read-only
 
+#### Scenario: Bounded required-check readback
+
+- **WHEN** a mapped principal calls `get_required_checks` with a typed `owner/repository@branch` or `forgejo://branch/owner/repository/branch` target and `forgejo:repo:read`
+- **THEN** the gateway SHALL retrieve the branch protection status-check configuration through the mapped principal
+- **AND** SHALL return only the branch identity, status-check enablement, and at most 50 required context names
+- **AND** SHALL enforce fixed downstream response-byte and request-timeout limits
+- **AND** SHALL require no approval because the operation is read-only
+
+#### Scenario: Invalid required-check input
+
+- **WHEN** `get_required_checks` receives a missing or malformed branch target or any unsupported request field
+- **THEN** the gateway SHALL return `400`
+- **AND** SHALL NOT call Forgejo
+- **AND** SHALL record a structured denial audit event.
+
+#### Scenario: Bounded pull-request check readback
+
+- **WHEN** a mapped principal calls `get_pr_checks` for `owner/repository#number` with `forgejo:pr:read`
+- **THEN** the gateway SHALL resolve the pull request head SHA and retrieve its combined status through the mapped principal
+- **AND** SHALL return at most 50 bounded check summaries with truncation metadata
+- **AND** SHALL enforce fixed downstream response-byte and request-timeout limits
+- **AND** SHALL require no approval because the operation is read-only
+
+#### Scenario: Invalid pull-request check input
+
+- **WHEN** `get_pr_checks` receives a missing or malformed pull-request target or any unsupported request field
+- **THEN** the gateway SHALL return `400`
+- **AND** SHALL NOT call Forgejo
+- **AND** SHALL record a structured denial audit event.
+
 #### Scenario: Invalid branch status input
 
 - **WHEN** `get_branch_status` receives a missing or malformed branch target or any unsupported request field
@@ -129,6 +159,14 @@ The gateway SHALL provide a curated set of named Forgejo tools instead of arbitr
 
 - **WHEN** `list_notifications` is called with a mapped principal and required scope
 - **THEN** the gateway SHALL return bounded notification summaries for that mapped principal.
+
+#### Scenario: Bounded action-run list
+
+- **WHEN** `list_action_runs` is called for `owner/repository` with `forgejo:repo:read`
+- **THEN** the gateway SHALL return a server-capped page of at most 50 action-run summaries through the mapped principal
+- **AND** SHALL omit event payloads, embedded repository objects, trigger-user objects, and other unbounded fields
+- **AND** SHALL accept only a documented run-status filter, page cursor, and limit
+- **AND** SHALL require no approval because the operation is read-only.
 
 #### Scenario: Additive issue comment
 
@@ -173,6 +211,41 @@ The gateway SHALL provide a curated set of named Forgejo tools instead of arbitr
 - **THEN** the gateway SHALL consume the approval
 - **AND** SHALL call Forgejo's pull-request merge endpoint using the mapped executor principal's Forgejo token
 - **AND** SHALL audit before and after execution.
+
+#### Scenario: Approval-backed pull-request update
+
+- **WHEN** `update_pull_request` is called with a non-empty typed update and a valid approval ID
+- **THEN** the gateway SHALL consume the exact-payload approval
+- **AND** SHALL update only the supported pull-request fields through the mapped Forgejo principal
+- **AND** SHALL return bounded normalized pull-request readback.
+
+#### Scenario: Approval-backed reviewer request
+
+- **WHEN** `request_reviewers` is called with at least one bounded user or team reviewer and a valid approval ID
+- **THEN** the gateway SHALL consume the exact-payload approval
+- **AND** SHALL create the reviewer requests through the mapped Forgejo principal
+- **AND** SHALL return only the bounded requested reviewer names and Forgejo status.
+
+#### Scenario: Approval-backed repository content commit
+
+- **WHEN** `create_repository_file` or `update_repository_file` is called with a typed file target, bounded base64 content, and a valid approval ID
+- **THEN** the gateway SHALL consume the exact-payload approval
+- **AND** SHALL create the commit directly on the selected Forgejo branch through the mapped principal
+- **AND** SHALL return bounded file and commit identity metadata.
+
+#### Scenario: Bounded repository file read
+
+- **WHEN** `get_repository_file` is called with a typed file target and optional ref using `forgejo:repo:read`
+- **THEN** the gateway SHALL return bounded file metadata and at most 1 MiB of decoded file content represented as Forgejo base64
+- **AND** SHALL reject directory responses and oversized downstream bodies
+- **AND** SHALL require no approval because the operation is read-only.
+
+#### Scenario: Approval-backed repository lifecycle mutation
+
+- **WHEN** `delete_branch`, `update_repository`, or `delete_repository` is called with a valid exact-payload approval ID
+- **THEN** the gateway SHALL consume the approval before the Forgejo call
+- **AND** SHALL execute only the named typed mutation through the mapped Forgejo principal
+- **AND** SHALL preserve Forgejo ACL enforcement and structured audit evidence.
 
 #### Scenario: Release creation dry-run
 

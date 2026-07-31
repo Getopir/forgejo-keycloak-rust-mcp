@@ -21,8 +21,9 @@ Clean-room Rust MCP gateway for Forgejo with Keycloak identity and Forgejo ACL e
 | `1.x` through `1.3.1` | Forgejo versions before `16.0.0` |
 | `2.x` starting with `2.0.0` | Forgejo `16.0.0` only |
 
-Version `2.2.0` adds bounded branch creation through the mapped Forgejo
-identity. Version `2.1.0` verifies the configured Forgejo server through
+Version `3.0.0` adds bounded source/check/action reads and approval-backed
+source, pull-request, branch, and repository lifecycle writes. Version `2.1.0`
+verifies the configured Forgejo server through
 `/api/v1/version` before listening. It requires an exact `16.0.0` semantic core
 version and accepts Forgejo build metadata such as
 `16.0.0+gitea-1.22.0`.
@@ -49,12 +50,14 @@ This project does not copy or translate GPL implementation code from other Forge
 - Shipped: generated Forgejo API classification coverage pinned to the Forgejo `16.0.0` Swagger document.
 - Shipped: bounded `get_branch_status` readback for one typed branch target and at most 50 commit-status summaries.
 - Shipped: bounded `create_branch` execution from one named existing branch without exposing Forgejo credentials.
-- Remaining: standalone PR update, standalone reviewer-request, required-check, PR-check, generic generated endpoint execution, admin execution, destructive execution, release deletion, release replacement, and release asset upload remain intentionally disabled.
+- Remaining: arbitrary generated endpoint forwarding, unrelated administrator
+  APIs, action-run deletion, release deletion/replacement, and release asset
+  upload remain intentionally disabled pending separate policy review.
 
 ## Current Scope
 
-`2.2.0` adds governed branch creation. The stable
-release line includes:
+`3.0.0` adds a governed end-to-end source workflow. The stable release line
+includes:
 
 - Validates Keycloak-issued bearer tokens with issuer, audience, expiry, and JWKS checks.
 - Serves OAuth protected-resource metadata for MCP clients.
@@ -66,6 +69,10 @@ release line includes:
 - Executes read-only repository metadata lookup through Forgejo API using the mapped principal's configured token environment variable.
 - Reads a typed `owner/repository@branch` target with bounded branch, commit, protection, required-context, and combined-status summaries through the mapped principal.
 - Creates one validated branch from a named existing branch through the mapped principal.
+- Reads bounded required checks, pull-request checks, repository files, and action runs.
+- Creates and updates repository files as approval-backed server-side commits.
+- Updates pull requests and requests reviewers after exact-payload approval.
+- Updates repositories and deletes non-default branches or repositories only after exact-payload approval.
 - Builds trusted reverse-proxy identity headers from the mapped principal for deployments that use Forgejo reverse-proxy authentication.
 - Rejects duplicate or malformed principal-map entries and caller-supplied trusted identity headers.
 - Lists bounded issue, pull-request, pull-request review, release, and notification summaries, and submits evidence-backed PR reviews as the mapped reviewer identity.
@@ -103,7 +110,10 @@ release line includes:
   or does not report the required `16.0.0` core version.
 - Reports the required and verified Forgejo versions from `GET /health`.
 
-High-risk Forgejo mutations such as deletion and admin actions remain disabled. Pull-request creation, pull-request merge, release creation, and wiki publication are the reviewed approval-backed high-risk execution paths.
+Unrelated Forgejo administrator endpoints remain disabled. Pull-request,
+release, wiki, repository-content, branch-lifecycle, and repository-lifecycle
+mutations are explicit reviewed operations with exact-payload approval and
+Forgejo ACL enforcement.
 
 ## Install
 
@@ -213,6 +223,7 @@ curl -sS \
 - [Codeberg Publishing](docs/codeberg-publishing.md)
 - [Crates.io Publishing](docs/crates-io-publishing.md)
 - [Promotion Checklist](docs/promotion/README.md)
+- [Release Notes 3.0.0](docs/release-notes/3.0.0.md)
 - [Release Notes 2.2.1](docs/release-notes/2.2.1.md)
 - [Release Notes 2.1.0](docs/release-notes/2.1.0.md)
 - [Release Notes 1.2.11](docs/release-notes/1.2.11.md)

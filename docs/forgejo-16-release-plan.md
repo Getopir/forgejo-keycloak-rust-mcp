@@ -24,6 +24,13 @@ gateway must fail clearly when a required Forgejo 16 contract is unavailable.
 - Work stops after every release until its source, tag, release notes, artifacts,
   wiki, registry package, deployment, and readback are complete.
 
+Version `3.0.0` is a separately reviewed major workflow-surface release. It
+closes the remaining named `2.x` backlog operations together with the
+repository content/lifecycle functions required for a complete MCP-native
+source workflow. The `2.x` one-operation-per-minor rule remains the history and
+maintenance rule for the `2.x` line; it is not used to mislabel the intentional
+`3.0.0` surface expansion as a patch.
+
 ## Semantic Operation Contract
 
 Every new operation must satisfy all of these requirements before release:

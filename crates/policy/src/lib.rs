@@ -144,11 +144,60 @@ impl OperationRegistry {
                 description: "Read one branch and at most 50 bounded commit-status summaries through mapped Forgejo identity.",
             },
             Operation {
+                name: "get_required_checks",
+                scope: "forgejo:repo:read",
+                risk: RiskClass::ReadPrivate,
+                approval_required: false,
+                description: "Read one branch and at most 50 required status-check contexts through mapped Forgejo identity.",
+            },
+            Operation {
+                name: "get_pr_checks",
+                scope: "forgejo:pr:read",
+                risk: RiskClass::ReadPrivate,
+                approval_required: false,
+                description: "Read one pull-request head and at most 50 bounded check summaries through mapped Forgejo identity.",
+            },
+            Operation {
                 name: "create_branch",
                 scope: "forgejo:pr:write",
                 risk: RiskClass::WriteAdditive,
                 approval_required: false,
                 description: "Create one repository branch from a named existing branch through mapped Forgejo identity.",
+            },
+            Operation {
+                name: "create_repository_file",
+                scope: "forgejo:repo:write",
+                risk: RiskClass::WriteMutating,
+                approval_required: true,
+                description: "Create one bounded repository file and server-side commit after exact-payload approval.",
+            },
+            Operation {
+                name: "get_repository_file",
+                scope: "forgejo:repo:read",
+                risk: RiskClass::ReadPrivate,
+                approval_required: false,
+                description: "Read one bounded repository file and metadata through mapped Forgejo identity.",
+            },
+            Operation {
+                name: "update_repository_file",
+                scope: "forgejo:repo:write",
+                risk: RiskClass::WriteMutating,
+                approval_required: true,
+                description: "Update one bounded repository file and server-side commit after exact-payload approval.",
+            },
+            Operation {
+                name: "delete_branch",
+                scope: "forgejo:pr:write",
+                risk: RiskClass::Destructive,
+                approval_required: true,
+                description: "Delete one non-default repository branch after exact-payload approval.",
+            },
+            Operation {
+                name: "update_repository",
+                scope: "forgejo:org:admin",
+                risk: RiskClass::WriteMutating,
+                approval_required: true,
+                description: "Update a bounded set of repository properties after exact-payload approval.",
             },
             Operation {
                 name: "list_repository_issues",
@@ -186,6 +235,20 @@ impl OperationRegistry {
                 description: "Create a pull request and optional review requests after exact-payload approval.",
             },
             Operation {
+                name: "update_pull_request",
+                scope: "forgejo:pr:write",
+                risk: RiskClass::WriteMutating,
+                approval_required: true,
+                description: "Update supported pull-request fields after exact-payload approval.",
+            },
+            Operation {
+                name: "request_reviewers",
+                scope: "forgejo:pr:write",
+                risk: RiskClass::WriteMutating,
+                approval_required: true,
+                description: "Request bounded user or team reviewers after exact-payload approval.",
+            },
+            Operation {
                 name: "list_pull_request_reviews",
                 scope: "forgejo:pr:read",
                 risk: RiskClass::ReadPrivate,
@@ -219,6 +282,13 @@ impl OperationRegistry {
                 risk: RiskClass::ReadPrivate,
                 approval_required: false,
                 description: "List bounded notification summaries for the mapped Forgejo principal.",
+            },
+            Operation {
+                name: "list_action_runs",
+                scope: "forgejo:repo:read",
+                risk: RiskClass::ReadPrivate,
+                approval_required: false,
+                description: "List a bounded page of repository action-run summaries through mapped Forgejo identity.",
             },
             Operation {
                 name: "list_wiki_pages",
@@ -587,12 +657,22 @@ fn semantic_operation(method: &str, path: &str) -> Option<&'static str> {
         ("GET", "/repos/{owner}/{repo}") => Some("list_repository_metadata"),
         ("GET", "/repos/{owner}/{repo}/branches/{branch}") => Some("get_branch_status"),
         ("POST", "/repos/{owner}/{repo}/branches") => Some("create_branch"),
+        ("DELETE", "/repos/{owner}/{repo}/branches/{branch}") => Some("delete_branch"),
+        ("POST", "/repos/{owner}/{repo}/contents/{filepath}") => Some("create_repository_file"),
+        ("GET", "/repos/{owner}/{repo}/contents/{filepath}") => Some("get_repository_file"),
+        ("PUT", "/repos/{owner}/{repo}/contents/{filepath}") => Some("update_repository_file"),
+        ("PATCH", "/repos/{owner}/{repo}") => Some("update_repository"),
+        ("DELETE", "/repos/{owner}/{repo}") => Some("delete_repository"),
         ("GET", "/repos/{owner}/{repo}/commits/{ref}/status") => Some("get_branch_status"),
         ("GET", "/repos/{owner}/{repo}/issues") => Some("list_repository_issues"),
         ("POST", "/repos/{owner}/{repo}/issues") => Some("create_issue"),
         ("POST", "/repos/{owner}/{repo}/issues/{index}/comments") => Some("create_issue_comment"),
         ("GET", "/repos/{owner}/{repo}/pulls") => Some("list_pull_requests"),
         ("POST", "/repos/{owner}/{repo}/pulls") => Some("create_pull_request"),
+        ("PATCH", "/repos/{owner}/{repo}/pulls/{index}") => Some("update_pull_request"),
+        ("POST", "/repos/{owner}/{repo}/pulls/{index}/requested_reviewers") => {
+            Some("request_reviewers")
+        }
         ("GET", "/repos/{owner}/{repo}/pulls/{index}/reviews") => Some("list_pull_request_reviews"),
         ("POST", "/repos/{owner}/{repo}/pulls/{index}/reviews") => {
             Some("submit_pull_request_review")
@@ -602,6 +682,7 @@ fn semantic_operation(method: &str, path: &str) -> Option<&'static str> {
         }
         ("GET", "/repos/{owner}/{repo}/pulls/{index}.{diffType}") => Some("get_pull_request_diff"),
         ("GET", "/repos/{owner}/{repo}/releases") => Some("list_releases"),
+        ("GET", "/repos/{owner}/{repo}/actions/runs") => Some("list_action_runs"),
         ("POST", "/repos/{owner}/{repo}/releases") => Some("create_release"),
         ("GET", "/repos/{owner}/{repo}/wiki/pages") => Some("list_wiki_pages"),
         ("GET", "/repos/{owner}/{repo}/wiki/page/{pageName}") => Some("get_wiki_page"),
@@ -768,7 +849,7 @@ mod tests {
             .iter()
             .filter(|endpoint| endpoint.exposure == EndpointExposure::SemanticOverlay)
             .count();
-        assert_eq!(semantic, 21);
+        assert_eq!(semantic, 30);
         assert!(
             catalog
                 .endpoints
@@ -790,7 +871,11 @@ mod tests {
             .unwrap();
         assert_eq!(delete_repo.risk, RiskClass::Destructive);
         assert!(delete_repo.approval_required);
-        assert_eq!(delete_repo.exposure, EndpointExposure::Disabled);
+        assert_eq!(delete_repo.exposure, EndpointExposure::SemanticOverlay);
+        assert_eq!(
+            delete_repo.semantic_operation.as_deref(),
+            Some("delete_repository")
+        );
 
         assert!(
             catalog
@@ -833,11 +918,16 @@ mod tests {
             "create_issue_comment",
             "create_pull_request",
             "create_release",
+            "create_repository_file",
             "create_wiki_page",
+            "delete_branch",
+            "delete_repository",
             "get_pull_request_diff",
+            "get_repository_file",
             "get_branch_status",
             "get_wiki_page",
             "list_notifications",
+            "list_action_runs",
             "list_pull_request_reviews",
             "list_pull_requests",
             "list_releases",
@@ -845,7 +935,11 @@ mod tests {
             "list_repository_metadata",
             "list_wiki_pages",
             "merge_pull_request",
+            "request_reviewers",
             "submit_pull_request_review",
+            "update_pull_request",
+            "update_repository",
+            "update_repository_file",
             "update_wiki_page",
         ]);
 

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+use base64::Engine as _;
 use reqwest::StatusCode;
 use semver::Version;
 use serde::{Deserialize, Serialize};
@@ -27,6 +28,12 @@ pub struct BranchTarget {
     pub branch: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepositoryFileTarget {
+    pub repository: RepositoryTarget,
+    pub path: String,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct CreateBranchOptions {
     pub new_branch_name: String,
@@ -40,6 +47,91 @@ pub struct CreatedBranchSummary {
     pub name: String,
     pub source_branch: String,
     pub commit_sha: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepositoryFileWriteOptions {
+    pub content: String,
+    #[serde(default)]
+    pub sha: Option<String>,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub new_branch: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub signoff: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RepositoryFileWriteSummary {
+    pub resource_uri: String,
+    pub repository_uri: String,
+    pub path: String,
+    pub branch: Option<String>,
+    pub new_branch: Option<String>,
+    pub commit_sha: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ForgejoRepositoryFile {
+    name: String,
+    path: String,
+    sha: String,
+    #[serde(rename = "type")]
+    entry_type: String,
+    #[serde(default)]
+    size: Option<u64>,
+    #[serde(default)]
+    encoding: Option<String>,
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    html_url: Option<String>,
+    #[serde(default)]
+    download_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RepositoryFileSummary {
+    pub resource_uri: String,
+    pub repository_uri: String,
+    pub name: String,
+    pub path: String,
+    pub sha: String,
+    pub size: Option<u64>,
+    pub encoding: Option<String>,
+    pub content: Option<String>,
+    pub html_url: Option<String>,
+    pub download_url: Option<String>,
+    pub reference: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateRepositoryOptions {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub website: Option<String>,
+    #[serde(default)]
+    pub private: Option<bool>,
+    #[serde(default)]
+    pub archived: Option<bool>,
+    #[serde(default)]
+    pub default_branch: Option<String>,
+    #[serde(default)]
+    pub has_issues: Option<bool>,
+    #[serde(default)]
+    pub has_wiki: Option<bool>,
+    #[serde(default)]
+    pub has_pull_requests: Option<bool>,
+    #[serde(default)]
+    pub has_actions: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -185,6 +277,17 @@ pub struct BranchStatusSummary {
     pub returned_status_count: usize,
     pub statuses_truncated: bool,
     pub statuses: Vec<CommitStatusSummary>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RequiredChecksSummary {
+    pub resource_uri: String,
+    pub repository_uri: String,
+    pub branch: String,
+    pub protected: Option<bool>,
+    pub enable_status_check: Option<bool>,
+    pub required_contexts: Vec<String>,
+    pub required_contexts_truncated: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -349,6 +452,19 @@ pub struct CommitStatusSummary {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct PullRequestChecksSummary {
+    pub resource_uri: String,
+    pub pull_request_uri: String,
+    pub number: u64,
+    pub head_sha: String,
+    pub combined_state: Option<String>,
+    pub total_status_count: usize,
+    pub returned_status_count: usize,
+    pub statuses_truncated: bool,
+    pub statuses: Vec<CommitStatusSummary>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct PullRequestStaleClassification {
     pub is_stale: bool,
     pub reason: String,
@@ -394,6 +510,122 @@ pub struct CreatePullRequestResult {
     pub requested_reviewers: Vec<String>,
     pub reviewer_request_status: Option<u16>,
     pub reviewer_request_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdatePullRequestOptions {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub base: Option<String>,
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub allow_maintainer_edit: Option<bool>,
+    #[serde(default)]
+    pub assignee: Option<String>,
+    #[serde(default)]
+    pub assignees: Option<Vec<String>>,
+    #[serde(default)]
+    pub labels: Option<Vec<u64>>,
+    #[serde(default)]
+    pub milestone: Option<u64>,
+    #[serde(default)]
+    pub due_date: Option<String>,
+    #[serde(default)]
+    pub unset_due_date: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RequestReviewersOptions {
+    #[serde(default)]
+    pub reviewers: Vec<String>,
+    #[serde(default)]
+    pub team_reviewers: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RequestedReviewersSummary {
+    pub resource_uri: String,
+    pub reviewers: Vec<String>,
+    pub team_reviewers: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ForgejoActionRunList {
+    #[serde(default)]
+    total_count: Option<u64>,
+    #[serde(default)]
+    workflow_runs: Vec<ForgejoActionRun>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ForgejoActionRun {
+    id: u64,
+    #[serde(default)]
+    index_in_repo: Option<u64>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    event: Option<String>,
+    #[serde(default)]
+    trigger_event: Option<String>,
+    #[serde(default)]
+    workflow_id: Option<String>,
+    #[serde(default)]
+    commit_sha: Option<String>,
+    #[serde(default)]
+    prettyref: Option<String>,
+    #[serde(default)]
+    html_url: Option<String>,
+    #[serde(default)]
+    created: Option<String>,
+    #[serde(default)]
+    started: Option<String>,
+    #[serde(default)]
+    stopped: Option<String>,
+    #[serde(default)]
+    updated: Option<String>,
+    #[serde(default)]
+    need_approval: Option<bool>,
+    #[serde(default)]
+    approved_by: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ActionRunSummary {
+    pub resource_uri: String,
+    pub id: u64,
+    pub index_in_repo: Option<u64>,
+    pub title: Option<String>,
+    pub status: Option<String>,
+    pub event: Option<String>,
+    pub trigger_event: Option<String>,
+    pub workflow_id: Option<String>,
+    pub commit_sha: Option<String>,
+    #[serde(rename = "ref")]
+    pub ref_name: Option<String>,
+    pub html_url: Option<String>,
+    pub created: Option<String>,
+    pub started: Option<String>,
+    pub stopped: Option<String>,
+    pub updated: Option<String>,
+    pub need_approval: Option<bool>,
+    pub approved_by: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ActionRunPage {
+    pub items: Vec<ActionRunSummary>,
+    pub total_count: u64,
+    pub limit: u32,
+    pub next_cursor: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -670,12 +902,32 @@ pub enum ForgejoError {
     MissingReleaseTag,
     #[error("pull request options body must be JSON when supplied")]
     InvalidPullRequestOptions,
+    #[error("pull request update body must be a JSON object with at least one supported field")]
+    InvalidPullRequestUpdate,
+    #[error("pull request update contains an invalid or oversized field")]
+    InvalidPullRequestUpdateField,
+    #[error("reviewer request body must be JSON with at least one bounded reviewer")]
+    InvalidReviewerRequest,
+    #[error(
+        "action-run status must be unknown, waiting, running, success, failure, cancelled, skipped, or blocked"
+    )]
+    InvalidActionRunStatus,
     #[error("branch options body must be JSON")]
     InvalidBranchOptions,
     #[error("new_branch_name is required and must be a valid branch name")]
     InvalidNewBranchName,
     #[error("old_branch_name must be a valid branch name")]
     InvalidOldBranchName,
+    #[error(
+        "repository file target must be owner/repository:path or forgejo://file/owner/repository/path"
+    )]
+    InvalidRepositoryFileTarget,
+    #[error("repository file options must contain bounded base64 content and valid branch fields")]
+    InvalidRepositoryFileOptions,
+    #[error("repository update body must contain at least one supported bounded field")]
+    InvalidRepositoryUpdate,
+    #[error("the repository default branch cannot be deleted")]
+    CannotDeleteDefaultBranch,
     #[error("pull request head, base, and title are required")]
     MissingPullRequestFields,
     #[error(
@@ -730,6 +982,7 @@ impl ForgejoClient {
     pub const MAX_BRANCH_RESPONSE_BYTES: usize = 64 * 1024;
     pub const MAX_STATUS_RESPONSE_BYTES: usize = 256 * 1024;
     pub const MAX_BRANCH_OUTPUT_BYTES: usize = 320 * 1024;
+    pub const MAX_FILE_RESPONSE_BYTES: usize = 1536 * 1024;
 
     pub fn with_timeouts(
         base_url: impl Into<String>,
@@ -858,6 +1111,29 @@ impl ForgejoClient {
         ))
     }
 
+    pub async fn required_checks(
+        &self,
+        token: &str,
+        target: &BranchTarget,
+    ) -> Result<(RequiredChecksSummary, u16), ForgejoError> {
+        let branch_url = format!(
+            "{}/api/v1/repos/{}/{}/branches/{}",
+            self.base_url,
+            target.repository.owner,
+            target.repository.repo,
+            percent_encode_path_segment(&target.branch)
+        );
+        let (branch, status) = self
+            .get_json_bounded::<ForgejoBranch>(
+                token,
+                branch_url,
+                &[],
+                Self::MAX_BRANCH_RESPONSE_BYTES,
+            )
+            .await?;
+        Ok((RequiredChecksSummary::from_forgejo(branch, target), status))
+    }
+
     pub async fn create_branch(
         &self,
         token: &str,
@@ -902,6 +1178,216 @@ impl ForgejoClient {
         Ok((summary, status.as_u16()))
     }
 
+    pub async fn write_repository_file(
+        &self,
+        token: &str,
+        target: &RepositoryFileTarget,
+        options: &RepositoryFileWriteOptions,
+        update: bool,
+    ) -> Result<(RepositoryFileWriteSummary, u16), ForgejoError> {
+        options.validate(update)?;
+        let url = format!(
+            "{}/api/v1/repos/{}/{}/contents/{}",
+            self.base_url,
+            target.repository.owner,
+            target.repository.repo,
+            percent_encode_path(&target.path)
+        );
+        let response = self
+            .http
+            .request(
+                if update {
+                    reqwest::Method::PUT
+                } else {
+                    reqwest::Method::POST
+                },
+                url,
+            )
+            .header(reqwest::header::AUTHORIZATION, format!("token {token}"))
+            .json(options)
+            .send()
+            .await
+            .map_err(|err| ForgejoError::Request(err.to_string()))?;
+        let status = response.status();
+        let response_body = read_bounded_body(response, Self::MAX_STATUS_RESPONSE_BYTES).await?;
+        if !status.is_success() {
+            return Err(ForgejoError::Api {
+                status,
+                body: bounded_utf8(&response_body, 4096),
+            });
+        }
+        let value = serde_json::from_slice::<serde_json::Value>(&response_body)
+            .unwrap_or_else(|_| serde_json::json!({}));
+        let commit_sha = value
+            .pointer("/commit/sha")
+            .or_else(|| value.pointer("/commit/id"))
+            .and_then(|value| value.as_str())
+            .map(|value| bounded_string(value.to_string(), 128));
+        Ok((
+            RepositoryFileWriteSummary {
+                resource_uri: target.resource_uri(),
+                repository_uri: target.repository.resource_uri(),
+                path: target.path.clone(),
+                branch: options.branch.clone(),
+                new_branch: options.new_branch.clone(),
+                commit_sha,
+            },
+            status.as_u16(),
+        ))
+    }
+
+    pub async fn repository_file(
+        &self,
+        token: &str,
+        target: &RepositoryFileTarget,
+        reference: Option<&str>,
+    ) -> Result<(RepositoryFileSummary, u16), ForgejoError> {
+        if reference.is_some_and(|value| value.trim().is_empty() || value.len() > 255) {
+            return Err(ForgejoError::InvalidRepositoryFileTarget);
+        }
+        let url = format!(
+            "{}/api/v1/repos/{}/{}/contents/{}",
+            self.base_url,
+            target.repository.owner,
+            target.repository.repo,
+            percent_encode_path(&target.path)
+        );
+        let query = reference
+            .map(|value| vec![("ref", value.to_string())])
+            .unwrap_or_default();
+        let (file, status) = self
+            .get_json_bounded::<ForgejoRepositoryFile>(
+                token,
+                url,
+                &query,
+                Self::MAX_FILE_RESPONSE_BYTES,
+            )
+            .await?;
+        if file.entry_type != "file" {
+            return Err(ForgejoError::InvalidRepositoryFileTarget);
+        }
+        if let Some(content) = file.content.as_deref() {
+            let compact = content
+                .chars()
+                .filter(|character| !character.is_whitespace())
+                .collect::<String>();
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(compact)
+                .map_err(|_| ForgejoError::InvalidRepositoryFileTarget)?;
+            if decoded.len() > 1024 * 1024 {
+                return Err(ForgejoError::ResponseTooLarge { limit: 1024 * 1024 });
+            }
+        }
+        Ok((
+            RepositoryFileSummary {
+                resource_uri: target.resource_uri(),
+                repository_uri: target.repository.resource_uri(),
+                name: bounded_string(file.name, 255),
+                path: bounded_string(file.path, 1024),
+                sha: bounded_string(file.sha, 128),
+                size: file.size,
+                encoding: file.encoding.map(|value| bounded_string(value, 32)),
+                content: file.content,
+                html_url: file.html_url.map(|value| bounded_string(value, 2048)),
+                download_url: file.download_url.map(|value| bounded_string(value, 2048)),
+                reference: reference.map(ToString::to_string),
+            },
+            status,
+        ))
+    }
+
+    pub async fn delete_branch(
+        &self,
+        token: &str,
+        target: &BranchTarget,
+    ) -> Result<u16, ForgejoError> {
+        let (repository, _) = self.repository_metadata(token, &target.repository).await?;
+        if repository.default_branch.as_deref() == Some(target.branch.as_str()) {
+            return Err(ForgejoError::CannotDeleteDefaultBranch);
+        }
+        let url = format!(
+            "{}/api/v1/repos/{}/{}/branches/{}",
+            self.base_url,
+            target.repository.owner,
+            target.repository.repo,
+            percent_encode_path_segment(&target.branch)
+        );
+        self.empty_mutation(token, reqwest::Method::DELETE, url)
+            .await
+    }
+
+    pub async fn update_repository(
+        &self,
+        token: &str,
+        target: &RepositoryTarget,
+        options: &UpdateRepositoryOptions,
+    ) -> Result<(RepositoryMetadata, u16), ForgejoError> {
+        options.validate()?;
+        let url = format!(
+            "{}/api/v1/repos/{}/{}",
+            self.base_url, target.owner, target.repo
+        );
+        let response = self
+            .http
+            .patch(url)
+            .header(reqwest::header::AUTHORIZATION, format!("token {token}"))
+            .json(options)
+            .send()
+            .await
+            .map_err(|err| ForgejoError::Request(err.to_string()))?;
+        let status = response.status();
+        let body = read_bounded_body(response, Self::MAX_STATUS_RESPONSE_BYTES).await?;
+        if !status.is_success() {
+            return Err(ForgejoError::Api {
+                status,
+                body: bounded_utf8(&body, 4096),
+            });
+        }
+        let repository = serde_json::from_slice::<ForgejoRepository>(&body)
+            .map_err(|err| ForgejoError::Request(err.to_string()))?;
+        Ok((
+            RepositoryMetadata::from_repository(repository, target),
+            status.as_u16(),
+        ))
+    }
+
+    pub async fn delete_repository(
+        &self,
+        token: &str,
+        target: &RepositoryTarget,
+    ) -> Result<u16, ForgejoError> {
+        let url = format!(
+            "{}/api/v1/repos/{}/{}",
+            self.base_url, target.owner, target.repo
+        );
+        self.empty_mutation(token, reqwest::Method::DELETE, url)
+            .await
+    }
+
+    async fn empty_mutation(
+        &self,
+        token: &str,
+        method: reqwest::Method,
+        url: String,
+    ) -> Result<u16, ForgejoError> {
+        let response = self
+            .http
+            .request(method, url)
+            .header(reqwest::header::AUTHORIZATION, format!("token {token}"))
+            .send()
+            .await
+            .map_err(|err| ForgejoError::Request(err.to_string()))?;
+        let status = response.status();
+        let body = read_bounded_body(response, 4096).await?;
+        if !status.is_success() {
+            return Err(ForgejoError::Api {
+                status,
+                body: bounded_utf8(&body, 4096),
+            });
+        }
+        Ok(status.as_u16())
+    }
+
     pub async fn list_issues(
         &self,
         token: &str,
@@ -930,6 +1416,64 @@ impl ForgejoClient {
                 page,
             ),
             status,
+        ))
+    }
+
+    pub async fn list_action_runs(
+        &self,
+        token: &str,
+        target: &RepositoryTarget,
+        status_filter: Option<&str>,
+        page: PageRequest,
+    ) -> Result<(ActionRunPage, u16), ForgejoError> {
+        if status_filter.is_some_and(|status| {
+            !matches!(
+                status.trim().to_ascii_lowercase().as_str(),
+                "unknown"
+                    | "waiting"
+                    | "running"
+                    | "success"
+                    | "failure"
+                    | "cancelled"
+                    | "skipped"
+                    | "blocked"
+            )
+        }) {
+            return Err(ForgejoError::InvalidActionRunStatus);
+        }
+        let url = format!(
+            "{}/api/v1/repos/{}/{}/actions/runs",
+            self.base_url, target.owner, target.repo
+        );
+        let mut query = page.query();
+        if let Some(status) = status_filter {
+            query.push(("status", status.trim().to_ascii_lowercase()));
+        }
+        let (response, forgejo_status) = self
+            .get_json_bounded::<ForgejoActionRunList>(
+                token,
+                url,
+                &query,
+                Self::MAX_STATUS_RESPONSE_BYTES,
+            )
+            .await?;
+        let mut items = response
+            .workflow_runs
+            .into_iter()
+            .map(|run| ActionRunSummary::from_run(run, target))
+            .collect::<Vec<_>>();
+        items.truncate(page.limit as usize);
+        let total_count = response.total_count.unwrap_or(items.len() as u64);
+        let returned_through = u64::from(page.page).saturating_mul(u64::from(page.limit));
+        let next_cursor = (returned_through < total_count).then(|| (page.page + 1).to_string());
+        Ok((
+            ActionRunPage {
+                items,
+                total_count,
+                limit: page.limit,
+                next_cursor,
+            },
+            forgejo_status,
         ))
     }
 
@@ -1046,12 +1590,60 @@ impl ForgejoClient {
             "{}/api/v1/repos/{}/{}/pulls/{}",
             self.base_url, target.repository.owner, target.repository.repo, target.number
         );
-        let (pull, status) = self.get_json::<ForgejoPullRequest>(token, url, &[]).await?;
+        let (pull, status) = self
+            .get_json_bounded::<ForgejoPullRequest>(
+                token,
+                url,
+                &[],
+                Self::MAX_STATUS_RESPONSE_BYTES,
+            )
+            .await?;
         let pull =
             PullRequestSummary::from_pull_request(pull, &target.repository).ok_or_else(|| {
                 ForgejoError::Request("Forgejo returned a sparse pull-request readback".to_string())
             })?;
         Ok((pull, status))
+    }
+
+    pub async fn pull_request_checks(
+        &self,
+        token: &str,
+        target: &NumberedTarget,
+    ) -> Result<(PullRequestChecksSummary, u16), ForgejoError> {
+        let (pull, pull_status) = self.get_pull_request(token, target).await?;
+        let head_sha = pull
+            .head
+            .as_ref()
+            .and_then(|head| head.sha.clone())
+            .ok_or_else(|| {
+                ForgejoError::Request(
+                    "Forgejo pull-request readback did not include a head SHA".to_string(),
+                )
+            })?;
+        let url = format!(
+            "{}/api/v1/repos/{}/{}/commits/{}/status",
+            self.base_url,
+            target.repository.owner,
+            target.repository.repo,
+            percent_encode_path_segment(&head_sha)
+        );
+        let (combined, _) = self
+            .get_json_bounded::<ForgejoCombinedStatus>(
+                token,
+                url,
+                &[],
+                Self::MAX_STATUS_RESPONSE_BYTES,
+            )
+            .await?;
+        Ok((
+            PullRequestChecksSummary::from_combined_status(
+                combined,
+                target,
+                &pull.resource_uri,
+                head_sha,
+            ),
+            pull_status,
+        ))
     }
 
     pub async fn get_pull_request_by_branch(
@@ -1076,6 +1668,82 @@ impl ForgejoClient {
             )
         })?;
         Ok((pull, status))
+    }
+
+    pub async fn update_pull_request(
+        &self,
+        token: &str,
+        target: &NumberedTarget,
+        options: &UpdatePullRequestOptions,
+    ) -> Result<(PullRequestSummary, u16), ForgejoError> {
+        options.validate()?;
+        let url = format!(
+            "{}/api/v1/repos/{}/{}/pulls/{}",
+            self.base_url, target.repository.owner, target.repository.repo, target.number
+        );
+        let response = self
+            .http
+            .patch(url)
+            .header(reqwest::header::AUTHORIZATION, format!("token {token}"))
+            .json(options)
+            .send()
+            .await
+            .map_err(|err| ForgejoError::Request(err.to_string()))?;
+        let status = response.status();
+        let response_body = read_bounded_body(response, Self::MAX_STATUS_RESPONSE_BYTES).await?;
+        if !status.is_success() {
+            return Err(ForgejoError::Api {
+                status,
+                body: bounded_utf8(&response_body, 4096),
+            });
+        }
+        let pull = serde_json::from_slice::<ForgejoPullRequest>(&response_body)
+            .map_err(|err| ForgejoError::Request(err.to_string()))?;
+        let pull =
+            PullRequestSummary::from_pull_request(pull, &target.repository).ok_or_else(|| {
+                ForgejoError::Request("Forgejo returned a sparse pull-request update".to_string())
+            })?;
+        Ok((pull, status.as_u16()))
+    }
+
+    pub async fn request_reviewers(
+        &self,
+        token: &str,
+        target: &NumberedTarget,
+        options: &RequestReviewersOptions,
+    ) -> Result<(RequestedReviewersSummary, u16), ForgejoError> {
+        options.validate()?;
+        let url = format!(
+            "{}/api/v1/repos/{}/{}/pulls/{}/requested_reviewers",
+            self.base_url, target.repository.owner, target.repository.repo, target.number
+        );
+        let response = self
+            .http
+            .post(url)
+            .header(reqwest::header::AUTHORIZATION, format!("token {token}"))
+            .json(options)
+            .send()
+            .await
+            .map_err(|err| ForgejoError::Request(err.to_string()))?;
+        let status = response.status();
+        let response_body = read_bounded_body(response, Self::MAX_STATUS_RESPONSE_BYTES).await?;
+        if !status.is_success() {
+            return Err(ForgejoError::Api {
+                status,
+                body: bounded_utf8(&response_body, 4096),
+            });
+        }
+        Ok((
+            RequestedReviewersSummary {
+                resource_uri: format!(
+                    "forgejo://pull-review-requests/{}/{}/{}",
+                    target.repository.owner, target.repository.repo, target.number
+                ),
+                reviewers: options.reviewers.clone(),
+                team_reviewers: options.team_reviewers.clone(),
+            },
+            status.as_u16(),
+        ))
     }
 
     pub async fn create_pull_request(
@@ -2134,6 +2802,104 @@ impl CreatePullRequestOptions {
     }
 }
 
+impl UpdatePullRequestOptions {
+    pub fn from_body(body: Option<&str>) -> Result<Self, ForgejoError> {
+        let body = body.ok_or(ForgejoError::InvalidPullRequestUpdate)?;
+        let options = serde_json::from_str::<Self>(body)
+            .map_err(|_| ForgejoError::InvalidPullRequestUpdate)?;
+        options.validate()?;
+        Ok(options)
+    }
+
+    fn validate(&self) -> Result<(), ForgejoError> {
+        let has_field = self.title.is_some()
+            || self.body.is_some()
+            || self.base.is_some()
+            || self.state.is_some()
+            || self.allow_maintainer_edit.is_some()
+            || self.assignee.is_some()
+            || self.assignees.is_some()
+            || self.labels.is_some()
+            || self.milestone.is_some()
+            || self.due_date.is_some()
+            || self.unset_due_date.is_some();
+        if !has_field {
+            return Err(ForgejoError::InvalidPullRequestUpdate);
+        }
+        if self
+            .title
+            .as_ref()
+            .is_some_and(|value| value.trim().is_empty() || value.len() > 512)
+            || self
+                .body
+                .as_ref()
+                .is_some_and(|value| value.len() > 64 * 1024)
+            || self
+                .base
+                .as_ref()
+                .is_some_and(|value| !valid_branch_name(value))
+            || self.state.as_ref().is_some_and(|value| {
+                !matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "open" | "closed"
+                )
+            })
+            || self
+                .assignee
+                .as_ref()
+                .is_some_and(|value| !valid_reviewer_name(value))
+            || self.assignees.as_ref().is_some_and(|values| {
+                values.len() > 50 || values.iter().any(|value| !valid_reviewer_name(value))
+            })
+            || self.labels.as_ref().is_some_and(|values| values.len() > 50)
+            || self
+                .due_date
+                .as_ref()
+                .is_some_and(|value| value.trim().is_empty() || value.len() > 64)
+        {
+            return Err(ForgejoError::InvalidPullRequestUpdateField);
+        }
+        Ok(())
+    }
+}
+
+impl RequestReviewersOptions {
+    pub fn from_body(body: Option<&str>) -> Result<Self, ForgejoError> {
+        let body = body.ok_or(ForgejoError::InvalidReviewerRequest)?;
+        let options =
+            serde_json::from_str::<Self>(body).map_err(|_| ForgejoError::InvalidReviewerRequest)?;
+        options.validate()?;
+        Ok(options)
+    }
+
+    fn validate(&self) -> Result<(), ForgejoError> {
+        let total = self
+            .reviewers
+            .len()
+            .saturating_add(self.team_reviewers.len());
+        if total == 0
+            || total > 50
+            || self
+                .reviewers
+                .iter()
+                .chain(self.team_reviewers.iter())
+                .any(|value| !valid_reviewer_name(value))
+        {
+            return Err(ForgejoError::InvalidReviewerRequest);
+        }
+        Ok(())
+    }
+}
+
+fn valid_reviewer_name(value: &str) -> bool {
+    let value = value.trim();
+    !value.is_empty()
+        && value.len() <= 255
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
+
 impl CreateBranchOptions {
     pub fn from_body(body: Option<&str>) -> Result<Self, ForgejoError> {
         let Some(body) = body.map(str::trim).filter(|body| !body.is_empty()) else {
@@ -2308,6 +3074,130 @@ impl BranchTarget {
     }
 }
 
+impl RepositoryFileTarget {
+    pub fn parse(value: &str) -> Result<Self, ForgejoError> {
+        let value = value.trim();
+        let (repository, path) = if let Some(rest) = value.strip_prefix("forgejo://file/") {
+            let mut parts = rest.splitn(3, '/');
+            let owner = parts.next().unwrap_or_default();
+            let repo = parts.next().unwrap_or_default();
+            let path = parts.next().unwrap_or_default();
+            (
+                RepositoryTarget::parse(&format!("{owner}/{repo}"))?,
+                path.to_string(),
+            )
+        } else {
+            let (repository, path) = value
+                .split_once(':')
+                .ok_or(ForgejoError::InvalidRepositoryFileTarget)?;
+            (RepositoryTarget::parse(repository)?, path.to_string())
+        };
+        if !valid_repository_path(&path) {
+            return Err(ForgejoError::InvalidRepositoryFileTarget);
+        }
+        Ok(Self { repository, path })
+    }
+
+    pub fn resource_uri(&self) -> String {
+        format!(
+            "forgejo://file/{}/{}/{}",
+            self.repository.owner, self.repository.repo, self.path
+        )
+    }
+}
+
+impl RepositoryFileWriteOptions {
+    pub fn from_body(body: Option<&str>, update: bool) -> Result<Self, ForgejoError> {
+        let body = body.ok_or(ForgejoError::InvalidRepositoryFileOptions)?;
+        let options = serde_json::from_str::<Self>(body)
+            .map_err(|_| ForgejoError::InvalidRepositoryFileOptions)?;
+        options.validate(update)?;
+        Ok(options)
+    }
+
+    fn validate(&self, update: bool) -> Result<(), ForgejoError> {
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(self.content.trim())
+            .map_err(|_| ForgejoError::InvalidRepositoryFileOptions)?;
+        if decoded.len() > 1024 * 1024
+            || update
+                != self
+                    .sha
+                    .as_ref()
+                    .is_some_and(|sha| !sha.trim().is_empty() && sha.len() <= 128)
+            || self
+                .branch
+                .as_ref()
+                .is_some_and(|branch| !valid_branch_name(branch))
+            || self
+                .new_branch
+                .as_ref()
+                .is_some_and(|branch| !valid_branch_name(branch))
+            || self
+                .message
+                .as_ref()
+                .is_some_and(|message| message.trim().is_empty() || message.len() > 4096)
+        {
+            return Err(ForgejoError::InvalidRepositoryFileOptions);
+        }
+        Ok(())
+    }
+}
+
+impl UpdateRepositoryOptions {
+    pub fn from_body(body: Option<&str>) -> Result<Self, ForgejoError> {
+        let body = body.ok_or(ForgejoError::InvalidRepositoryUpdate)?;
+        let options = serde_json::from_str::<Self>(body)
+            .map_err(|_| ForgejoError::InvalidRepositoryUpdate)?;
+        options.validate()?;
+        Ok(options)
+    }
+
+    fn validate(&self) -> Result<(), ForgejoError> {
+        let any = self.name.is_some()
+            || self.description.is_some()
+            || self.website.is_some()
+            || self.private.is_some()
+            || self.archived.is_some()
+            || self.default_branch.is_some()
+            || self.has_issues.is_some()
+            || self.has_wiki.is_some()
+            || self.has_pull_requests.is_some()
+            || self.has_actions.is_some();
+        if !any
+            || self
+                .name
+                .as_ref()
+                .is_some_and(|value| value.trim().is_empty() || value.len() > 255)
+            || self
+                .description
+                .as_ref()
+                .is_some_and(|value| value.len() > 4096)
+            || self
+                .website
+                .as_ref()
+                .is_some_and(|value| value.len() > 2048)
+            || self
+                .default_branch
+                .as_ref()
+                .is_some_and(|value| !valid_branch_name(value))
+        {
+            return Err(ForgejoError::InvalidRepositoryUpdate);
+        }
+        Ok(())
+    }
+}
+
+fn valid_repository_path(value: &str) -> bool {
+    let value = value.trim_matches('/');
+    !value.is_empty()
+        && value.len() <= 1024
+        && !value.contains('\\')
+        && !value.split('/').any(|segment| {
+            segment.is_empty() || matches!(segment, "." | "..") || segment.contains('\0')
+        })
+}
+
 fn valid_branch_name(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 255
@@ -2453,6 +3343,72 @@ impl CommitStatusReadiness {
     }
 }
 
+impl PullRequestChecksSummary {
+    fn from_combined_status(
+        combined: ForgejoCombinedStatus,
+        target: &NumberedTarget,
+        pull_request_uri: &str,
+        head_sha: String,
+    ) -> Self {
+        let declared_total = combined
+            .total_count
+            .and_then(|value| usize::try_from(value).ok());
+        let combined_state = combined.state.map(|value| bounded_string(value, 32));
+        let mut statuses = combined
+            .statuses
+            .unwrap_or_default()
+            .into_iter()
+            .map(CommitStatusSummary::from_status_bounded)
+            .collect::<Vec<_>>();
+        let observed_total = statuses.len();
+        let total_status_count = declared_total.unwrap_or(observed_total).max(observed_total);
+        let statuses_truncated = statuses.len() > ForgejoClient::MAX_BRANCH_STATUSES
+            || total_status_count > ForgejoClient::MAX_BRANCH_STATUSES;
+        statuses.truncate(ForgejoClient::MAX_BRANCH_STATUSES);
+        Self {
+            resource_uri: format!(
+                "forgejo://pull-checks/{}/{}/{}",
+                target.repository.owner, target.repository.repo, target.number
+            ),
+            pull_request_uri: pull_request_uri.to_string(),
+            number: target.number,
+            head_sha: bounded_string(head_sha, 128),
+            combined_state,
+            total_status_count,
+            returned_status_count: statuses.len(),
+            statuses_truncated,
+            statuses,
+        }
+    }
+}
+
+impl ActionRunSummary {
+    fn from_run(run: ForgejoActionRun, target: &RepositoryTarget) -> Self {
+        Self {
+            resource_uri: format!(
+                "forgejo://action-run/{}/{}/{}",
+                target.owner, target.repo, run.id
+            ),
+            id: run.id,
+            index_in_repo: run.index_in_repo,
+            title: run.title.map(|value| bounded_string(value, 512)),
+            status: run.status.map(|value| bounded_string(value, 32)),
+            event: run.event.map(|value| bounded_string(value, 64)),
+            trigger_event: run.trigger_event.map(|value| bounded_string(value, 64)),
+            workflow_id: run.workflow_id.map(|value| bounded_string(value, 512)),
+            commit_sha: run.commit_sha.map(|value| bounded_string(value, 128)),
+            ref_name: run.prettyref.map(|value| bounded_string(value, 512)),
+            html_url: run.html_url.map(|value| bounded_string(value, 2048)),
+            created: run.created.map(|value| bounded_string(value, 64)),
+            started: run.started.map(|value| bounded_string(value, 64)),
+            stopped: run.stopped.map(|value| bounded_string(value, 64)),
+            updated: run.updated.map(|value| bounded_string(value, 64)),
+            need_approval: run.need_approval,
+            approved_by: run.approved_by,
+        }
+    }
+}
+
 impl BranchStatusSummary {
     fn from_forgejo(
         branch: ForgejoBranch,
@@ -2515,6 +3471,32 @@ impl BranchStatusSummary {
             returned_status_count: statuses.len(),
             statuses_truncated,
             statuses,
+        }
+    }
+}
+
+impl RequiredChecksSummary {
+    fn from_forgejo(branch: ForgejoBranch, target: &BranchTarget) -> Self {
+        let mut required_contexts = branch
+            .status_check_contexts
+            .unwrap_or_default()
+            .into_iter()
+            .map(|value| bounded_string(value, 256))
+            .collect::<Vec<_>>();
+        let required_contexts_truncated =
+            required_contexts.len() > ForgejoClient::MAX_BRANCH_CONTEXTS;
+        required_contexts.truncate(ForgejoClient::MAX_BRANCH_CONTEXTS);
+        Self {
+            resource_uri: format!(
+                "forgejo://required-checks/{}/{}/{}",
+                target.repository.owner, target.repository.repo, target.branch
+            ),
+            repository_uri: target.repository.resource_uri(),
+            branch: bounded_string(branch.name, 255),
+            protected: branch.protected,
+            enable_status_check: branch.enable_status_check,
+            required_contexts,
+            required_contexts_truncated,
         }
     }
 }
@@ -2728,6 +3710,14 @@ fn percent_encode_path_segment(value: &str) -> String {
         }
     }
     encoded
+}
+
+fn percent_encode_path(value: &str) -> String {
+    value
+        .split('/')
+        .map(percent_encode_path_segment)
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 impl RepositoryMetadata {
@@ -3265,6 +4255,168 @@ mod tests {
         }
     }
 
+    #[test]
+    fn parses_repository_file_targets_and_bounded_write_options() {
+        let target = RepositoryFileTarget::parse("rawholding/example:docs/read me.md").unwrap();
+        assert_eq!(target.path, "docs/read me.md");
+        assert_eq!(
+            target.resource_uri(),
+            "forgejo://file/rawholding/example/docs/read me.md"
+        );
+        let uri =
+            RepositoryFileTarget::parse("forgejo://file/rawholding/example/src/lib.rs").unwrap();
+        assert_eq!(uri.path, "src/lib.rs");
+        assert!(RepositoryFileTarget::parse("rawholding/example:../secret").is_err());
+        assert!(RepositoryFileTarget::parse("rawholding/example:").is_err());
+
+        let create = RepositoryFileWriteOptions::from_body(
+            Some(r#"{"content":"aGVsbG8=","branch":"main","message":"Create file"}"#),
+            false,
+        )
+        .unwrap();
+        assert_eq!(create.branch.as_deref(), Some("main"));
+        assert!(
+            RepositoryFileWriteOptions::from_body(
+                Some(r#"{"content":"aGVsbG8=","sha":"abc"}"#),
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            RepositoryFileWriteOptions::from_body(Some(r#"{"content":"not base64"}"#), false)
+                .is_err()
+        );
+        assert!(UpdateRepositoryOptions::from_body(Some("{}")).is_err());
+        assert!(UpdateRepositoryOptions::from_body(Some(r#"{"description":"Updated"}"#)).is_ok());
+    }
+
+    #[tokio::test]
+    async fn executes_governed_file_branch_and_repository_mutations() {
+        let file_response = serde_json::json!({"commit":{"sha":"commit123"}}).to_string();
+        let repository = serde_json::json!({
+            "full_name": "rawholding/example",
+            "name": "example",
+            "owner": {"login": "rawholding"},
+            "private": true,
+            "default_branch": "main"
+        })
+        .to_string();
+        let updated_repository = serde_json::json!({
+            "full_name": "rawholding/example",
+            "name": "example",
+            "owner": {"login": "rawholding"},
+            "private": true,
+            "default_branch": "main",
+            "description": "Updated"
+        })
+        .to_string();
+        let (address, server) = spawn_json_sequence(vec![
+            ("201 Created", file_response.clone()),
+            ("200 OK", file_response),
+            ("200 OK", repository),
+            ("204 No Content", String::new()),
+            ("200 OK", updated_repository),
+            ("204 No Content", String::new()),
+        ]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let file = RepositoryFileTarget::parse("rawholding/example:docs/read me.md").unwrap();
+        let create = RepositoryFileWriteOptions::from_body(
+            Some(r#"{"content":"aGVsbG8=","branch":"feature"}"#),
+            false,
+        )
+        .unwrap();
+        let update = RepositoryFileWriteOptions::from_body(
+            Some(r#"{"content":"dXBkYXRlZA==","sha":"blob123","branch":"feature"}"#),
+            true,
+        )
+        .unwrap();
+        let branch = BranchTarget::parse("rawholding/example@feature").unwrap();
+        let repository_target = RepositoryTarget::parse("rawholding/example").unwrap();
+        let repository_update =
+            UpdateRepositoryOptions::from_body(Some(r#"{"description":"Updated"}"#)).unwrap();
+
+        assert_eq!(
+            client
+                .write_repository_file("token", &file, &create, false)
+                .await
+                .unwrap()
+                .0
+                .commit_sha
+                .as_deref(),
+            Some("commit123")
+        );
+        client
+            .write_repository_file("token", &file, &update, true)
+            .await
+            .unwrap();
+        assert_eq!(client.delete_branch("token", &branch).await.unwrap(), 204);
+        client
+            .update_repository("token", &repository_target, &repository_update)
+            .await
+            .unwrap();
+        assert_eq!(
+            client
+                .delete_repository("token", &repository_target)
+                .await
+                .unwrap(),
+            204
+        );
+        assert_eq!(
+            server.join().unwrap(),
+            vec![
+                "POST /api/v1/repos/rawholding/example/contents/docs/read%20me.md HTTP/1.1\r\n",
+                "PUT /api/v1/repos/rawholding/example/contents/docs/read%20me.md HTTP/1.1\r\n",
+                "GET /api/v1/repos/rawholding/example HTTP/1.1\r\n",
+                "DELETE /api/v1/repos/rawholding/example/branches/feature HTTP/1.1\r\n",
+                "PATCH /api/v1/repos/rawholding/example HTTP/1.1\r\n",
+                "DELETE /api/v1/repos/rawholding/example HTTP/1.1\r\n",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn reads_one_bounded_repository_file_at_a_ref() {
+        let response = serde_json::json!({
+            "name": "read me.md",
+            "path": "docs/read me.md",
+            "sha": "blob123",
+            "type": "file",
+            "size": 5,
+            "encoding": "base64",
+            "content": "aGVsbG8=",
+            "html_url": "https://forgejo.example/rawholding/example/src/branch/main/docs/read%20me.md"
+        })
+        .to_string();
+        let (address, server) = spawn_json_sequence(vec![("200 OK", response)]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let target = RepositoryFileTarget::parse("rawholding/example:docs/read me.md").unwrap();
+
+        let (file, status) = client
+            .repository_file("token", &target, Some("main"))
+            .await
+            .unwrap();
+
+        assert_eq!(status, 200);
+        assert_eq!(file.sha, "blob123");
+        assert_eq!(file.content.as_deref(), Some("aGVsbG8="));
+        assert_eq!(
+            server.join().unwrap(),
+            vec![
+                "GET /api/v1/repos/rawholding/example/contents/docs/read%20me.md?ref=main HTTP/1.1\r\n"
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn branch_status_returns_typed_bounded_summary() {
         let branch = serde_json::json!({
@@ -3312,6 +4464,168 @@ mod tests {
         assert_eq!(
             requests[1],
             "GET /api/v1/repos/rawholding/example/commits/abc123/status HTTP/1.1\r\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn required_checks_returns_only_bounded_branch_protection_contexts() {
+        let contexts = (0..55)
+            .map(|index| format!("ci/check-{index}"))
+            .collect::<Vec<_>>();
+        let branch = serde_json::json!({
+            "name": "main",
+            "protected": true,
+            "enable_status_check": true,
+            "status_check_contexts": contexts,
+            "commit": {"id": "must-not-trigger-a-status-request"}
+        })
+        .to_string();
+        let (address, server) = spawn_json_sequence(vec![("200 OK", branch)]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let target = BranchTarget::parse("rawholding/example@main").unwrap();
+
+        let (summary, status) = client.required_checks("token", &target).await.unwrap();
+
+        assert_eq!(status, 200);
+        assert_eq!(summary.branch, "main");
+        assert_eq!(summary.protected, Some(true));
+        assert_eq!(summary.enable_status_check, Some(true));
+        assert_eq!(
+            summary.required_contexts.len(),
+            ForgejoClient::MAX_BRANCH_CONTEXTS
+        );
+        assert!(summary.required_contexts_truncated);
+        assert_eq!(
+            server.join().unwrap(),
+            vec!["GET /api/v1/repos/rawholding/example/branches/main HTTP/1.1\r\n"]
+        );
+    }
+
+    #[tokio::test]
+    async fn pull_request_checks_resolves_head_and_caps_statuses() {
+        let pull = serde_json::json!({
+            "number": 42,
+            "title": "Ready",
+            "state": "open",
+            "html_url": "https://forgejo.example/rawholding/example/pulls/42",
+            "head": {"ref": "feature", "sha": "abc123"},
+            "base": {"ref": "main", "sha": "def456"}
+        })
+        .to_string();
+        let statuses = (0..55)
+            .map(|index| {
+                serde_json::json!({
+                    "context": format!("ci/check-{index}"),
+                    "status": "success"
+                })
+            })
+            .collect::<Vec<_>>();
+        let combined = serde_json::json!({
+            "sha": "abc123",
+            "state": "success",
+            "total_count": 55,
+            "statuses": statuses
+        })
+        .to_string();
+        let (address, server) = spawn_json_sequence(vec![("200 OK", pull), ("200 OK", combined)]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let target = NumberedTarget::parse("rawholding/example#42").unwrap();
+
+        let (summary, status) = client.pull_request_checks("token", &target).await.unwrap();
+
+        assert_eq!(status, 200);
+        assert_eq!(summary.number, 42);
+        assert_eq!(summary.head_sha, "abc123");
+        assert_eq!(summary.total_status_count, 55);
+        assert_eq!(
+            summary.returned_status_count,
+            ForgejoClient::MAX_BRANCH_STATUSES
+        );
+        assert!(summary.statuses_truncated);
+        assert_eq!(
+            server.join().unwrap(),
+            vec![
+                "GET /api/v1/repos/rawholding/example/pulls/42 HTTP/1.1\r\n",
+                "GET /api/v1/repos/rawholding/example/commits/abc123/status HTTP/1.1\r\n"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn action_run_list_is_paginated_bounded_and_omits_event_payloads() {
+        let runs = (1..=50)
+            .map(|id| {
+                serde_json::json!({
+                    "id": id,
+                    "index_in_repo": id,
+                    "title": format!("Run {id}"),
+                    "status": "success",
+                    "event": "push",
+                    "commit_sha": "abc123",
+                    "prettyref": "refs/heads/main",
+                    "event_payload": "must not be returned",
+                    "repository": {"full_name": "rawholding/example"},
+                    "trigger_user": {"login": "alice"}
+                })
+            })
+            .collect::<Vec<_>>();
+        let response = serde_json::json!({
+            "total_count": 75,
+            "workflow_runs": runs
+        })
+        .to_string();
+        let (address, server) = spawn_json_sequence(vec![("200 OK", response)]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let target = RepositoryTarget::parse("rawholding/example").unwrap();
+
+        let (page, status) = client
+            .list_action_runs(
+                "token",
+                &target,
+                Some("success"),
+                PageRequest { page: 1, limit: 50 },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(status, 200);
+        assert_eq!(page.items.len(), 50);
+        assert_eq!(page.total_count, 75);
+        assert_eq!(page.next_cursor.as_deref(), Some("2"));
+        let serialized = serde_json::to_string(&page).unwrap();
+        assert!(!serialized.contains("event_payload"));
+        assert!(!serialized.contains("trigger_user"));
+        assert_eq!(
+            server.join().unwrap(),
+            vec![
+                "GET /api/v1/repos/rawholding/example/actions/runs?page=1&limit=50&status=success HTTP/1.1\r\n"
+            ]
+        );
+        assert!(
+            client
+                .list_action_runs(
+                    "token",
+                    &target,
+                    Some("not-a-status"),
+                    PageRequest { page: 1, limit: 50 },
+                )
+                .await
+                .is_err()
         );
     }
 
@@ -3571,6 +4885,74 @@ mod tests {
         assert!(CreateReleaseOptions::from_body(Some("not json")).is_err());
         assert!(CreateReleaseOptions::from_body(Some(r#"{"name":"missing tag"}"#)).is_err());
         assert!(CreateReleaseOptions::from_body(None).is_err());
+    }
+
+    #[test]
+    fn parses_bounded_pull_request_mutations_and_rejects_empty_or_unknown_fields() {
+        let update = UpdatePullRequestOptions::from_body(Some(
+            r#"{"title":"Updated","state":"open","labels":[1,2]}"#,
+        ))
+        .unwrap();
+        assert_eq!(update.title.as_deref(), Some("Updated"));
+        assert!(UpdatePullRequestOptions::from_body(Some("{}")).is_err());
+        assert!(UpdatePullRequestOptions::from_body(Some(r#"{"unsupported":true}"#)).is_err());
+        assert!(UpdatePullRequestOptions::from_body(Some(r#"{"state":"invalid"}"#)).is_err());
+
+        let reviewers = RequestReviewersOptions::from_body(Some(
+            r#"{"reviewers":["alice"],"team_reviewers":["core-team"]}"#,
+        ))
+        .unwrap();
+        assert_eq!(reviewers.reviewers, vec!["alice"]);
+        assert!(RequestReviewersOptions::from_body(Some("{}")).is_err());
+        assert!(RequestReviewersOptions::from_body(Some(r#"{"reviewers":["bad name"]}"#)).is_err());
+    }
+
+    #[tokio::test]
+    async fn executes_bounded_pull_request_update_and_reviewer_request() {
+        let pull = serde_json::json!({
+            "number": 42,
+            "title": "Updated",
+            "state": "open",
+            "html_url": "https://forgejo.example/rawholding/example/pulls/42",
+            "head": {"ref": "feature", "sha": "abc123"},
+            "base": {"ref": "main", "sha": "def456"}
+        })
+        .to_string();
+        let (address, server) = spawn_json_sequence(vec![
+            ("201 Created", pull),
+            ("201 Created", "[]".to_string()),
+        ]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let target = NumberedTarget::parse("rawholding/example#42").unwrap();
+        let update = UpdatePullRequestOptions::from_body(Some(r#"{"title":"Updated"}"#)).unwrap();
+        let reviewers =
+            RequestReviewersOptions::from_body(Some(r#"{"reviewers":["alice"]}"#)).unwrap();
+
+        let (pull, update_status) = client
+            .update_pull_request("token", &target, &update)
+            .await
+            .unwrap();
+        let (requested, reviewer_status) = client
+            .request_reviewers("token", &target, &reviewers)
+            .await
+            .unwrap();
+
+        assert_eq!(update_status, 201);
+        assert_eq!(pull.title, "Updated");
+        assert_eq!(reviewer_status, 201);
+        assert_eq!(requested.reviewers, vec!["alice"]);
+        assert_eq!(
+            server.join().unwrap(),
+            vec![
+                "PATCH /api/v1/repos/rawholding/example/pulls/42 HTTP/1.1\r\n",
+                "POST /api/v1/repos/rawholding/example/pulls/42/requested_reviewers HTTP/1.1\r\n"
+            ]
+        );
     }
 
     #[test]

@@ -13,7 +13,9 @@ use clap::Parser;
 use forgejo::{
     BranchTarget, CreateBranchOptions, CreateIssueOptions, CreatePullRequestOptions,
     CreateReleaseOptions, ForgejoClient, ForgejoError, MergePullRequestOptions, NumberedTarget,
-    PageRequest, REQUIRED_FORGEJO_VERSION, RepositoryMetadata, RepositoryTarget, WikiPageOptions,
+    PageRequest, REQUIRED_FORGEJO_VERSION, RepositoryFileTarget, RepositoryFileWriteOptions,
+    RepositoryMetadata, RepositoryTarget, RequestReviewersOptions, UpdatePullRequestOptions,
+    UpdateRepositoryOptions, WikiPageOptions,
 };
 use identity::JwtValidator;
 use policy::OperationRegistry;
@@ -427,36 +429,7 @@ async fn protected_resource(State(state): State<AppState>) -> Json<ProtectedReso
 async fn capabilities(State(state): State<AppState>) -> Json<Capabilities> {
     Json(Capabilities {
         operations: state.registry.operations().cloned().collect(),
-        disabled_but_planned: vec![
-            PlannedOperation {
-                name: "update_pull_request",
-                scope: "forgejo:pr:write",
-                risk: "write_mutating",
-                approval_required: true,
-                reason: "planned PR lifecycle operation; not reviewed as an executable semantic overlay yet",
-            },
-            PlannedOperation {
-                name: "request_reviewers",
-                scope: "forgejo:pr:write",
-                risk: "write_mutating",
-                approval_required: true,
-                reason: "reviewer requests are currently available only inside create_pull_request",
-            },
-            PlannedOperation {
-                name: "get_required_checks",
-                scope: "forgejo:repo:read",
-                risk: "read_private",
-                approval_required: false,
-                reason: "planned read operation for merge readiness",
-            },
-            PlannedOperation {
-                name: "get_pr_checks",
-                scope: "forgejo:pr:read",
-                risk: "read_private",
-                approval_required: false,
-                reason: "planned read operation for PR readiness",
-            },
-        ],
+        disabled_but_planned: Vec::new(),
     })
 }
 
@@ -863,6 +836,20 @@ async fn execute_mcp_operation(
                 return create_pull_request_response(request_id, state, principal, body, decision)
                     .await;
             }
+            "update_pull_request" | "request_reviewers" => {
+                return pull_request_mutation_response(
+                    request_id, state, principal, body, decision,
+                )
+                .await;
+            }
+            "create_repository_file"
+            | "update_repository_file"
+            | "delete_branch"
+            | "update_repository"
+            | "delete_repository" => {
+                return repository_mutation_response(request_id, state, principal, body, decision)
+                    .await;
+            }
             "merge_pull_request" => {
                 return merge_pull_request_response(request_id, state, principal, body, decision)
                     .await;
@@ -895,6 +882,18 @@ async fn execute_mcp_operation(
             "get_branch_status" => {
                 return branch_status_response(request_id, state, principal, body, decision).await;
             }
+            "get_required_checks" => {
+                return required_checks_response(request_id, state, principal, body, decision)
+                    .await;
+            }
+            "get_repository_file" => {
+                return repository_file_response(request_id, state, principal, body, decision)
+                    .await;
+            }
+            "get_pr_checks" => {
+                return pull_request_checks_response(request_id, state, principal, body, decision)
+                    .await;
+            }
             "create_branch" => {
                 return create_branch_response(request_id, state, principal, body, decision).await;
             }
@@ -916,6 +915,7 @@ async fn execute_mcp_operation(
             "list_pull_requests"
             | "list_pull_request_reviews"
             | "list_releases"
+            | "list_action_runs"
             | "list_notifications"
             | "list_wiki_pages" => {
                 return phase2_list_response(request_id, state, principal, body, decision).await;
@@ -1124,6 +1124,438 @@ async fn create_pull_request_response(
             target: body.target,
             repository: None,
             result: Some(result),
+            limit: None,
+            next_cursor: None,
+        }),
+    )
+        .into_response()
+}
+
+enum PullRequestMutation {
+    Update(UpdatePullRequestOptions),
+    Reviewers(RequestReviewersOptions),
+}
+
+enum RepositoryMutation {
+    CreateFile(RepositoryFileTarget, RepositoryFileWriteOptions),
+    UpdateFile(RepositoryFileTarget, RepositoryFileWriteOptions),
+    DeleteBranch(BranchTarget),
+    UpdateRepository(RepositoryTarget, UpdateRepositoryOptions),
+    DeleteRepository(RepositoryTarget),
+}
+
+async fn repository_mutation_response(
+    request_id: Uuid,
+    state: AppState,
+    principal: identity::Principal,
+    body: McpProbeRequest,
+    decision: policy::PolicyDecision,
+) -> axum::response::Response {
+    let mutation = match body.operation.as_str() {
+        "create_repository_file" | "update_repository_file" => {
+            let Some(target) = body.target.as_deref() else {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    request_id,
+                    "repository file target is required",
+                );
+            };
+            let target = match RepositoryFileTarget::parse(target) {
+                Ok(target) => target,
+                Err(err) => {
+                    return error_response(StatusCode::BAD_REQUEST, request_id, &err.to_string());
+                }
+            };
+            let update = body.operation == "update_repository_file";
+            match RepositoryFileWriteOptions::from_body(body.body.as_deref(), update) {
+                Ok(options) if update => RepositoryMutation::UpdateFile(target, options),
+                Ok(options) => RepositoryMutation::CreateFile(target, options),
+                Err(err) => {
+                    return error_response(StatusCode::BAD_REQUEST, request_id, &err.to_string());
+                }
+            }
+        }
+        "delete_branch" => {
+            let Some(target) = body.target.as_deref() else {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    request_id,
+                    "branch target is required",
+                );
+            };
+            match BranchTarget::parse(target) {
+                Ok(target) => RepositoryMutation::DeleteBranch(target),
+                Err(err) => {
+                    return error_response(StatusCode::BAD_REQUEST, request_id, &err.to_string());
+                }
+            }
+        }
+        "update_repository" => {
+            let target = match parse_repository_target(&body, request_id) {
+                Ok(target) => target,
+                Err(response) => return response,
+            };
+            match UpdateRepositoryOptions::from_body(body.body.as_deref()) {
+                Ok(options) => RepositoryMutation::UpdateRepository(target, options),
+                Err(err) => {
+                    return error_response(StatusCode::BAD_REQUEST, request_id, &err.to_string());
+                }
+            }
+        }
+        "delete_repository" => match parse_repository_target(&body, request_id) {
+            Ok(target) => RepositoryMutation::DeleteRepository(target),
+            Err(response) => return response,
+        },
+        _ => unreachable!("only registered repository mutations call this handler"),
+    };
+    if body.dry_run {
+        let mapping = state
+            .principal_mapper
+            .as_ref()
+            .and_then(|mapper| mapper.resolve(&principal).ok().cloned());
+        audit_decision(
+            request_id,
+            &principal,
+            mapping.as_ref(),
+            &body,
+            &decision,
+            AuditDecision::Allow,
+            None,
+        );
+        return (
+            StatusCode::OK,
+            Json(McpResponse {
+                request_id,
+                subject: principal.subject,
+                oauth_client: principal.oauth_client,
+                preferred_username: principal.preferred_username,
+                forgejo_login: mapping
+                    .as_ref()
+                    .map(|mapping| mapping.forgejo_login.clone()),
+                forgejo_user_id: mapping.as_ref().and_then(|mapping| mapping.forgejo_user_id),
+                trusted_delegation_headers: mapping
+                    .as_ref()
+                    .map(|mapping| state.trusted_headers.delegated_headers(mapping))
+                    .unwrap_or_default(),
+                operation: body.operation.clone(),
+                allowed: true,
+                reason: "dry-run preview only; no Forgejo mutation executed".to_string(),
+                required_scope: decision.required_scope.to_string(),
+                approval_required: true,
+                target: body.target,
+                repository: None,
+                result: Some(serde_json::json!({
+                    "dry_run": true,
+                    "would_execute": false,
+                    "operation": body.operation,
+                    "approval_required": true,
+                    "approval_store_configured": state.approval_store.is_some(),
+                })),
+                limit: None,
+                next_cursor: None,
+            }),
+        )
+            .into_response();
+    }
+    let access = match forgejo_access(&state, &principal, request_id) {
+        Ok(access) => access,
+        Err(response) => return response,
+    };
+    let Some(store) = state.approval_store.as_ref() else {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            request_id,
+            &ApprovalError::NotConfigured.to_string(),
+        );
+    };
+    let approval = match store.consume(&body, &principal, &access.mapping) {
+        Ok(approval) => approval,
+        Err(err) => {
+            audit_decision(
+                request_id,
+                &principal,
+                Some(&access.mapping),
+                &body,
+                &decision,
+                AuditDecision::Deny,
+                None,
+            );
+            return error_response(StatusCode::FORBIDDEN, request_id, &err.to_string());
+        }
+    };
+    let executed = match mutation {
+        RepositoryMutation::CreateFile(target, options) => access
+            .forgejo
+            .write_repository_file(&access.token, &target, &options, false)
+            .await
+            .map(|(summary, status)| (serde_json::json!({"file": summary}), status)),
+        RepositoryMutation::UpdateFile(target, options) => access
+            .forgejo
+            .write_repository_file(&access.token, &target, &options, true)
+            .await
+            .map(|(summary, status)| (serde_json::json!({"file": summary}), status)),
+        RepositoryMutation::DeleteBranch(target) => access
+            .forgejo
+            .delete_branch(&access.token, &target)
+            .await
+            .map(|status| (serde_json::json!({"deleted": true}), status)),
+        RepositoryMutation::UpdateRepository(target, options) => access
+            .forgejo
+            .update_repository(&access.token, &target, &options)
+            .await
+            .map(|(repository, status)| (serde_json::json!({"repository": repository}), status)),
+        RepositoryMutation::DeleteRepository(target) => access
+            .forgejo
+            .delete_repository(&access.token, &target)
+            .await
+            .map(|status| (serde_json::json!({"deleted": true}), status)),
+    };
+    let (result, forgejo_status) = match executed {
+        Ok(result) => result,
+        Err(err) => {
+            audit_decision(
+                request_id,
+                &principal,
+                Some(&access.mapping),
+                &body,
+                &decision,
+                AuditDecision::DownstreamFailure,
+                forgejo_status_from_error(&err),
+            );
+            return forgejo_error_response(request_id, "Forgejo repository mutation failed", err);
+        }
+    };
+    audit_success(
+        request_id,
+        &principal,
+        &access.mapping,
+        &body,
+        &decision,
+        forgejo_status,
+    );
+    (
+        StatusCode::OK,
+        Json(McpResponse {
+            request_id,
+            subject: principal.subject,
+            oauth_client: principal.oauth_client,
+            preferred_username: principal.preferred_username,
+            forgejo_login: Some(access.mapping.forgejo_login.clone()),
+            forgejo_user_id: access.mapping.forgejo_user_id,
+            trusted_delegation_headers: state.trusted_headers.delegated_headers(&access.mapping),
+            operation: body.operation,
+            allowed: true,
+            reason: "approval consumed and governed Forgejo repository mutation completed"
+                .to_string(),
+            required_scope: decision.required_scope.to_string(),
+            approval_required: true,
+            target: body.target,
+            repository: None,
+            result: Some(serde_json::json!({"approval": approval, "result": result})),
+            limit: None,
+            next_cursor: None,
+        }),
+    )
+        .into_response()
+}
+
+async fn pull_request_mutation_response(
+    request_id: Uuid,
+    state: AppState,
+    principal: identity::Principal,
+    body: McpProbeRequest,
+    decision: policy::PolicyDecision,
+) -> axum::response::Response {
+    let target = match parse_numbered_target(&body, request_id) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let mutation = match body.operation.as_str() {
+        "update_pull_request" => UpdatePullRequestOptions::from_body(body.body.as_deref())
+            .map(PullRequestMutation::Update),
+        "request_reviewers" => RequestReviewersOptions::from_body(body.body.as_deref())
+            .map(PullRequestMutation::Reviewers),
+        _ => unreachable!("only registered pull-request mutations call this handler"),
+    };
+    let mutation = match mutation {
+        Ok(mutation) => mutation,
+        Err(err) => return error_response(StatusCode::BAD_REQUEST, request_id, &err.to_string()),
+    };
+    if body.dry_run {
+        let mapping = state
+            .principal_mapper
+            .as_ref()
+            .and_then(|mapper| mapper.resolve(&principal).ok().cloned());
+        audit_decision(
+            request_id,
+            &principal,
+            mapping.as_ref(),
+            &body,
+            &decision,
+            AuditDecision::Allow,
+            None,
+        );
+        let preview = match &mutation {
+            PullRequestMutation::Update(options) => {
+                serde_json::json!({"update_options": options})
+            }
+            PullRequestMutation::Reviewers(options) => {
+                serde_json::json!({"reviewer_options": options})
+            }
+        };
+        return (
+            StatusCode::OK,
+            Json(McpResponse {
+                request_id,
+                subject: principal.subject,
+                oauth_client: principal.oauth_client,
+                preferred_username: principal.preferred_username,
+                forgejo_login: mapping
+                    .as_ref()
+                    .map(|mapping| mapping.forgejo_login.clone()),
+                forgejo_user_id: mapping.as_ref().and_then(|mapping| mapping.forgejo_user_id),
+                trusted_delegation_headers: mapping
+                    .as_ref()
+                    .map(|mapping| state.trusted_headers.delegated_headers(mapping))
+                    .unwrap_or_default(),
+                operation: body.operation.clone(),
+                allowed: true,
+                reason: "dry-run preview only; no Forgejo mutation executed".to_string(),
+                required_scope: decision.required_scope.to_string(),
+                approval_required: true,
+                target: body.target,
+                repository: None,
+                result: Some(serde_json::json!({
+                    "dry_run": true,
+                    "would_execute": false,
+                    "operation": body.operation,
+                    "resource_uri": format!(
+                        "forgejo://pull/{}/{}/{}",
+                        target.repository.owner, target.repository.repo, target.number
+                    ),
+                    "mutation": preview,
+                    "approval_required": true,
+                    "approval_store_configured": state.approval_store.is_some(),
+                })),
+                limit: None,
+                next_cursor: None,
+            }),
+        )
+            .into_response();
+    }
+    let access = match forgejo_access(&state, &principal, request_id) {
+        Ok(access) => access,
+        Err(response) => return response,
+    };
+    let Some(store) = state.approval_store.as_ref() else {
+        audit_decision(
+            request_id,
+            &principal,
+            Some(&access.mapping),
+            &body,
+            &decision,
+            AuditDecision::Deny,
+            None,
+        );
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            request_id,
+            &ApprovalError::NotConfigured.to_string(),
+        );
+    };
+    audit_decision(
+        request_id,
+        &principal,
+        Some(&access.mapping),
+        &body,
+        &decision,
+        AuditDecision::Allow,
+        None,
+    );
+    let approval = match store.consume(&body, &principal, &access.mapping) {
+        Ok(approval) => approval,
+        Err(err) => {
+            audit_decision(
+                request_id,
+                &principal,
+                Some(&access.mapping),
+                &body,
+                &decision,
+                AuditDecision::Deny,
+                None,
+            );
+            return error_response(StatusCode::FORBIDDEN, request_id, &err.to_string());
+        }
+    };
+    let operation = body.operation.clone();
+    let mutation_result = match mutation {
+        PullRequestMutation::Update(options) => access
+            .forgejo
+            .update_pull_request(&access.token, &target, &options)
+            .await
+            .map(|(pull_request, status)| {
+                (
+                    serde_json::json!({"pull_request": pull_request}),
+                    status,
+                    "approval consumed and pull request updated by Forgejo",
+                )
+            }),
+        PullRequestMutation::Reviewers(options) => access
+            .forgejo
+            .request_reviewers(&access.token, &target, &options)
+            .await
+            .map(|(reviewers, status)| {
+                (
+                    serde_json::json!({"requested_reviewers": reviewers}),
+                    status,
+                    "approval consumed and reviewers requested through Forgejo",
+                )
+            }),
+    };
+    let (result, forgejo_status, reason) = match mutation_result {
+        Ok(result) => result,
+        Err(err) => {
+            audit_decision(
+                request_id,
+                &principal,
+                Some(&access.mapping),
+                &body,
+                &decision,
+                AuditDecision::DownstreamFailure,
+                forgejo_status_from_error(&err),
+            );
+            return forgejo_error_response(request_id, "Forgejo pull-request mutation failed", err);
+        }
+    };
+    audit_success(
+        request_id,
+        &principal,
+        &access.mapping,
+        &body,
+        &decision,
+        forgejo_status,
+    );
+    (
+        StatusCode::OK,
+        Json(McpResponse {
+            request_id,
+            subject: principal.subject,
+            oauth_client: principal.oauth_client,
+            preferred_username: principal.preferred_username,
+            forgejo_login: Some(access.mapping.forgejo_login.clone()),
+            forgejo_user_id: access.mapping.forgejo_user_id,
+            trusted_delegation_headers: state.trusted_headers.delegated_headers(&access.mapping),
+            operation,
+            allowed: true,
+            reason: reason.to_string(),
+            required_scope: decision.required_scope.to_string(),
+            approval_required: true,
+            target: body.target,
+            repository: None,
+            result: Some(serde_json::json!({
+                "approval": approval,
+                "result": result,
+            })),
             limit: None,
             next_cursor: None,
         }),
@@ -2322,6 +2754,350 @@ fn branch_status_request_error(body: &McpProbeRequest) -> Option<&'static str> {
     .then_some("get_branch_status accepts only operation and target fields")
 }
 
+async fn required_checks_response(
+    request_id: Uuid,
+    state: AppState,
+    principal: identity::Principal,
+    body: McpProbeRequest,
+    decision: policy::PolicyDecision,
+) -> axum::response::Response {
+    let mapping = state
+        .principal_mapper
+        .as_ref()
+        .and_then(|mapper| mapper.resolve(&principal).ok());
+    if branch_status_request_error(&body).is_some() {
+        audit_decision(
+            request_id,
+            &principal,
+            mapping,
+            &body,
+            &decision,
+            AuditDecision::Deny,
+            None,
+        );
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            request_id,
+            "get_required_checks accepts only operation and target fields",
+        );
+    }
+    let Some(target_text) = body.target.as_deref() else {
+        audit_decision(
+            request_id,
+            &principal,
+            mapping,
+            &body,
+            &decision,
+            AuditDecision::Deny,
+            None,
+        );
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            request_id,
+            "target is required for get_required_checks",
+        );
+    };
+    let target = match BranchTarget::parse(target_text) {
+        Ok(target) => target,
+        Err(err) => {
+            audit_decision(
+                request_id,
+                &principal,
+                mapping,
+                &body,
+                &decision,
+                AuditDecision::Deny,
+                None,
+            );
+            return error_response(StatusCode::BAD_REQUEST, request_id, &err.to_string());
+        }
+    };
+    let access = match forgejo_access(&state, &principal, request_id) {
+        Ok(access) => access,
+        Err(response) => return response,
+    };
+    let (summary, forgejo_status) = match access
+        .forgejo
+        .required_checks(&access.token, &target)
+        .await
+    {
+        Ok(result) => result,
+        Err(err) => {
+            audit_decision(
+                request_id,
+                &principal,
+                Some(&access.mapping),
+                &body,
+                &decision,
+                AuditDecision::DownstreamFailure,
+                forgejo_status_from_error(&err),
+            );
+            return forgejo_error_response(request_id, "Forgejo required-check lookup failed", err);
+        }
+    };
+    let result = serde_json::to_value(summary).unwrap_or_default();
+    let response_bytes = serde_json::to_vec(&result).map_or(0, |value| value.len());
+    if response_bytes > ForgejoClient::MAX_BRANCH_OUTPUT_BYTES {
+        audit_decision(
+            request_id,
+            &principal,
+            Some(&access.mapping),
+            &body,
+            &decision,
+            AuditDecision::DownstreamFailure,
+            Some(forgejo_status),
+        );
+        return error_response(
+            StatusCode::BAD_GATEWAY,
+            request_id,
+            "bounded required-check output exceeded the operation limit",
+        );
+    }
+    audit_success(
+        request_id,
+        &principal,
+        &access.mapping,
+        &body,
+        &decision,
+        forgejo_status,
+    );
+    (
+        StatusCode::OK,
+        Json(McpResponse {
+            request_id,
+            subject: principal.subject,
+            oauth_client: principal.oauth_client,
+            preferred_username: principal.preferred_username,
+            forgejo_login: Some(access.mapping.forgejo_login.clone()),
+            forgejo_user_id: access.mapping.forgejo_user_id,
+            trusted_delegation_headers: state.trusted_headers.delegated_headers(&access.mapping),
+            operation: body.operation,
+            allowed: true,
+            reason: "required scope present and bounded Forgejo required checks returned"
+                .to_string(),
+            required_scope: decision.required_scope.to_string(),
+            approval_required: false,
+            target: body.target,
+            repository: None,
+            result: Some(result),
+            limit: Some(ForgejoClient::MAX_BRANCH_CONTEXTS as u32),
+            next_cursor: None,
+        }),
+    )
+        .into_response()
+}
+
+async fn repository_file_response(
+    request_id: Uuid,
+    state: AppState,
+    principal: identity::Principal,
+    body: McpProbeRequest,
+    decision: policy::PolicyDecision,
+) -> axum::response::Response {
+    if body.requested_operation.is_some()
+        || body.limit.is_some()
+        || body.cursor.is_some()
+        || body.state.is_some()
+        || body.body.is_some()
+        || body.approval_id.is_some()
+        || body.dry_run
+        || !body.unknown_fields.is_empty()
+    {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            request_id,
+            "get_repository_file accepts only operation, target, and query fields",
+        );
+    }
+    let Some(target_text) = body.target.as_deref() else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            request_id,
+            "repository file target is required",
+        );
+    };
+    let target = match RepositoryFileTarget::parse(target_text) {
+        Ok(target) => target,
+        Err(err) => return error_response(StatusCode::BAD_REQUEST, request_id, &err.to_string()),
+    };
+    let access = match forgejo_access(&state, &principal, request_id) {
+        Ok(access) => access,
+        Err(response) => return response,
+    };
+    let (summary, forgejo_status) = match access
+        .forgejo
+        .repository_file(&access.token, &target, body.query.as_deref())
+        .await
+    {
+        Ok(result) => result,
+        Err(err) => {
+            audit_decision(
+                request_id,
+                &principal,
+                Some(&access.mapping),
+                &body,
+                &decision,
+                AuditDecision::DownstreamFailure,
+                forgejo_status_from_error(&err),
+            );
+            return forgejo_error_response(request_id, "Forgejo repository file read failed", err);
+        }
+    };
+    audit_success(
+        request_id,
+        &principal,
+        &access.mapping,
+        &body,
+        &decision,
+        forgejo_status,
+    );
+    (
+        StatusCode::OK,
+        Json(McpResponse {
+            request_id,
+            subject: principal.subject,
+            oauth_client: principal.oauth_client,
+            preferred_username: principal.preferred_username,
+            forgejo_login: Some(access.mapping.forgejo_login.clone()),
+            forgejo_user_id: access.mapping.forgejo_user_id,
+            trusted_delegation_headers: state.trusted_headers.delegated_headers(&access.mapping),
+            operation: body.operation,
+            allowed: true,
+            reason: "required scope present and bounded Forgejo repository file returned"
+                .to_string(),
+            required_scope: decision.required_scope.to_string(),
+            approval_required: false,
+            target: body.target,
+            repository: None,
+            result: Some(serde_json::to_value(summary).unwrap_or_default()),
+            limit: None,
+            next_cursor: None,
+        }),
+    )
+        .into_response()
+}
+
+async fn pull_request_checks_response(
+    request_id: Uuid,
+    state: AppState,
+    principal: identity::Principal,
+    body: McpProbeRequest,
+    decision: policy::PolicyDecision,
+) -> axum::response::Response {
+    let mapping = state
+        .principal_mapper
+        .as_ref()
+        .and_then(|mapper| mapper.resolve(&principal).ok());
+    if branch_status_request_error(&body).is_some() {
+        audit_decision(
+            request_id,
+            &principal,
+            mapping,
+            &body,
+            &decision,
+            AuditDecision::Deny,
+            None,
+        );
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            request_id,
+            "get_pr_checks accepts only operation and target fields",
+        );
+    }
+    let target = match parse_numbered_target(&body, request_id) {
+        Ok(target) => target,
+        Err(response) => {
+            audit_decision(
+                request_id,
+                &principal,
+                mapping,
+                &body,
+                &decision,
+                AuditDecision::Deny,
+                None,
+            );
+            return response;
+        }
+    };
+    let access = match forgejo_access(&state, &principal, request_id) {
+        Ok(access) => access,
+        Err(response) => return response,
+    };
+    let (summary, forgejo_status) = match access
+        .forgejo
+        .pull_request_checks(&access.token, &target)
+        .await
+    {
+        Ok(result) => result,
+        Err(err) => {
+            audit_decision(
+                request_id,
+                &principal,
+                Some(&access.mapping),
+                &body,
+                &decision,
+                AuditDecision::DownstreamFailure,
+                forgejo_status_from_error(&err),
+            );
+            return forgejo_error_response(
+                request_id,
+                "Forgejo pull-request check lookup failed",
+                err,
+            );
+        }
+    };
+    let result = serde_json::to_value(summary).unwrap_or_default();
+    let response_bytes = serde_json::to_vec(&result).map_or(0, |value| value.len());
+    if response_bytes > ForgejoClient::MAX_BRANCH_OUTPUT_BYTES {
+        audit_decision(
+            request_id,
+            &principal,
+            Some(&access.mapping),
+            &body,
+            &decision,
+            AuditDecision::DownstreamFailure,
+            Some(forgejo_status),
+        );
+        return error_response(
+            StatusCode::BAD_GATEWAY,
+            request_id,
+            "bounded pull-request check output exceeded the operation limit",
+        );
+    }
+    audit_success(
+        request_id,
+        &principal,
+        &access.mapping,
+        &body,
+        &decision,
+        forgejo_status,
+    );
+    (
+        StatusCode::OK,
+        Json(McpResponse {
+            request_id,
+            subject: principal.subject,
+            oauth_client: principal.oauth_client,
+            preferred_username: principal.preferred_username,
+            forgejo_login: Some(access.mapping.forgejo_login.clone()),
+            forgejo_user_id: access.mapping.forgejo_user_id,
+            trusted_delegation_headers: state.trusted_headers.delegated_headers(&access.mapping),
+            operation: body.operation,
+            allowed: true,
+            reason: "required scope present and bounded Forgejo pull-request checks returned"
+                .to_string(),
+            required_scope: decision.required_scope.to_string(),
+            approval_required: false,
+            target: body.target,
+            repository: None,
+            result: Some(result),
+            limit: Some(ForgejoClient::MAX_BRANCH_STATUSES as u32),
+            next_cursor: None,
+        }),
+    )
+        .into_response()
+}
+
 fn forgejo_status_from_error(error: &ForgejoError) -> Option<u16> {
     match error {
         ForgejoError::Api { status, .. } => Some(status.as_u16()),
@@ -2507,6 +3283,38 @@ async fn phase2_list_response(
                 }
             }
         }
+        "list_action_runs" => {
+            if let Some(error) = action_runs_request_error(&body) {
+                audit_decision(
+                    request_id,
+                    &principal,
+                    Some(&access.mapping),
+                    &body,
+                    &decision,
+                    AuditDecision::Deny,
+                    None,
+                );
+                return error_response(StatusCode::BAD_REQUEST, request_id, error);
+            }
+            let target = match parse_repository_target(&body, request_id) {
+                Ok(target) => target,
+                Err(response) => return response,
+            };
+            match access
+                .forgejo
+                .list_action_runs(&access.token, &target, body.state.as_deref(), page)
+                .await
+            {
+                Ok((page, status)) => (serde_json::to_value(&page).unwrap_or_default(), status),
+                Err(err) => {
+                    return forgejo_error_response(
+                        request_id,
+                        "Forgejo action-run list failed",
+                        err,
+                    );
+                }
+            }
+        }
         "list_wiki_pages" => {
             let target = match parse_repository_target(&body, request_id) {
                 Ok(target) => target,
@@ -2581,6 +3389,16 @@ async fn phase2_list_response(
         }),
     )
         .into_response()
+}
+
+fn action_runs_request_error(body: &McpProbeRequest) -> Option<&'static str> {
+    (body.requested_operation.is_some()
+        || body.query.is_some()
+        || body.body.is_some()
+        || body.approval_id.is_some()
+        || body.dry_run
+        || !body.unknown_fields.is_empty())
+    .then_some("list_action_runs accepts only operation, target, state, limit, and cursor fields")
 }
 
 async fn pull_request_diff_response(
@@ -3261,6 +4079,8 @@ mod tests {
 
         assert!(names.contains("gateway_probe"));
         assert!(names.contains("list_repository_metadata"));
+        assert!(names.contains("get_required_checks"));
+        assert!(!names.contains("get_pr_checks"));
         assert!(!names.contains("create_branch"));
         assert!(!names.contains("merge_pull_request"));
         assert!(tools.iter().all(|tool| {

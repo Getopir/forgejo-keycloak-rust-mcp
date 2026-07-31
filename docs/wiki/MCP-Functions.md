@@ -1,6 +1,6 @@
 # MCP Functions
 
-Release `2.2.0` targets Forgejo `16.0.0` only. When a Forgejo URL is configured,
+Release `3.0.0` targets Forgejo `16.0.0` only. When a Forgejo URL is configured,
 the daemon verifies `/api/v1/version` before listening. `GET /health` reports
 both `required_forgejo_version` and `verified_forgejo_version`.
 
@@ -23,15 +23,25 @@ The endpoint validates the token and evaluates policy for these registered opera
 - `gateway_probe`
 - `list_repository_metadata`
 - `get_branch_status`
+- `get_required_checks`
+- `get_repository_file`
 - `create_branch`
+- `create_repository_file`
+- `update_repository_file`
+- `delete_branch`
+- `update_repository`
 - `list_repository_issues`
 - `create_issue`
 - `create_issue_comment`
 - `list_pull_requests`
 - `create_pull_request`
+- `update_pull_request`
+- `request_reviewers`
 - `list_pull_request_reviews`
 - `submit_pull_request_review`
 - `get_pull_request_diff`
+- `get_pr_checks`
+- `list_action_runs`
 - `list_releases`
 - `list_notifications`
 - `list_wiki_pages`
@@ -55,6 +65,13 @@ Branch and status documents are capped at 64 KiB and 256 KiB respectively.
 `create_branch` accepts an `owner/repository` target and a JSON body with
 required `new_branch_name` and optional `old_branch_name` (default `main`).
 It uses the mapped Forgejo identity and never returns its token.
+
+Repository file targets use `owner/repository:path` or
+`forgejo://file/owner/repository/path`. `get_repository_file` returns at most
+1 MiB decoded content. Approval-backed create/update bodies use base64
+`content`, optional `branch`, `new_branch`, `message`, and `signoff`; updates
+also require the current file `sha`. These calls create commits directly on
+Forgejo, so there is no separate REST `push` step.
 
 Phase 2 baseline tools:
 
@@ -80,7 +97,7 @@ Phase 3 generated coverage tool:
 
 Capability discovery:
 
-- `GET /capabilities` lists registered operation names, required scopes, risk classes, approval requirements, and planned disabled operations such as standalone PR update and check-readback tools.
+- `GET /capabilities` lists registered operation names, required scopes, risk classes, and approval requirements.
 
 List operations accept `limit` and `cursor`. The server caps `limit` with `FORGEJO_MCPD_MAX_PAGE_LIMIT` and returns `next_cursor` when another page may exist.
 

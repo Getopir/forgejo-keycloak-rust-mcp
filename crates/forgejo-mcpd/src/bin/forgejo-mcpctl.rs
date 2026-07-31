@@ -25,6 +25,13 @@ enum Command {
     GatewayProbe(TargetArgs),
     RepositoryMetadata(TargetArgs),
     BranchStatus(TargetArgs),
+    RequiredChecks(TargetArgs),
+    RepositoryFile(RepositoryFileReadArgs),
+    CreateRepositoryFile(PullMutationArgs),
+    UpdateRepositoryFile(PullMutationArgs),
+    DeleteBranch(ApprovalTargetArgs),
+    UpdateRepository(PullMutationArgs),
+    DeleteRepository(ApprovalTargetArgs),
     RepositoryIssues(ListTargetArgs),
     CreateIssue(CreateIssueArgs),
     IssueComment(CommentArgs),
@@ -32,6 +39,9 @@ enum Command {
     CreatePullRequest(CreatePullRequestArgs),
     PullReviews(NumberedListArgs),
     PullRequestDiff(DiffArgs),
+    PullRequestChecks(TargetArgs),
+    UpdatePullRequest(PullMutationArgs),
+    RequestReviewers(ReviewerRequestArgs),
     Releases(ListTargetArgs),
     WikiPages(NumberedListArgs),
     WikiPage(WikiPageReadArgs),
@@ -41,6 +51,7 @@ enum Command {
     ApiCoverage(ApiCoverageArgs),
     CreateRelease(CreateReleaseArgs),
     Notifications(NotificationArgs),
+    ActionRuns(ListTargetArgs),
     CreateApproval(ApprovalArgs),
     MergePullRequest(MergePullRequestArgs),
 }
@@ -172,6 +183,46 @@ struct MergePullRequestArgs {
     status_check_wait_seconds: Option<u64>,
     #[arg(long)]
     status_check_poll_seconds: Option<u64>,
+}
+
+#[derive(Debug, Parser)]
+struct RepositoryFileReadArgs {
+    target: String,
+    #[arg(long, name = "REF")]
+    reference: Option<String>,
+}
+
+#[derive(Debug, Parser)]
+struct PullMutationArgs {
+    target: String,
+    #[arg(long)]
+    body: String,
+    #[arg(long)]
+    approval_id: Option<String>,
+    #[arg(long)]
+    dry_run: bool,
+}
+
+#[derive(Debug, Parser)]
+struct ApprovalTargetArgs {
+    target: String,
+    #[arg(long)]
+    approval_id: Option<String>,
+    #[arg(long)]
+    dry_run: bool,
+}
+
+#[derive(Debug, Parser)]
+struct ReviewerRequestArgs {
+    target: String,
+    #[arg(long)]
+    reviewer: Vec<String>,
+    #[arg(long)]
+    team_reviewer: Vec<String>,
+    #[arg(long)]
+    approval_id: Option<String>,
+    #[arg(long)]
+    dry_run: bool,
 }
 
 #[derive(Debug, Parser)]
@@ -319,6 +370,28 @@ impl Command {
                 target_request("list_repository_metadata", args.target)
             }
             Command::BranchStatus(args) => target_request("get_branch_status", args.target),
+            Command::RequiredChecks(args) => target_request("get_required_checks", args.target),
+            Command::RepositoryFile(args) => McpRequest {
+                operation: "get_repository_file",
+                requested_operation: None,
+                target: Some(args.target),
+                query: args.reference,
+                limit: None,
+                cursor: None,
+                state: None,
+                body: None,
+                approval_id: None,
+                dry_run: false,
+            },
+            Command::CreateRepositoryFile(args) => {
+                governed_body_request("create_repository_file", args)
+            }
+            Command::UpdateRepositoryFile(args) => {
+                governed_body_request("update_repository_file", args)
+            }
+            Command::DeleteBranch(args) => governed_target_request("delete_branch", args),
+            Command::UpdateRepository(args) => governed_body_request("update_repository", args),
+            Command::DeleteRepository(args) => governed_target_request("delete_repository", args),
             Command::RepositoryIssues(args) => list_request(
                 "list_repository_issues",
                 Some(args.target),
@@ -382,6 +455,37 @@ impl Command {
                 body: None,
                 approval_id: None,
                 dry_run: false,
+            },
+            Command::PullRequestChecks(args) => target_request("get_pr_checks", args.target),
+            Command::UpdatePullRequest(args) => McpRequest {
+                operation: "update_pull_request",
+                requested_operation: None,
+                target: Some(args.target),
+                query: None,
+                limit: None,
+                cursor: None,
+                state: None,
+                body: Some(args.body),
+                approval_id: args.approval_id,
+                dry_run: args.dry_run,
+            },
+            Command::RequestReviewers(args) => McpRequest {
+                operation: "request_reviewers",
+                requested_operation: None,
+                target: Some(args.target),
+                query: None,
+                limit: None,
+                cursor: None,
+                state: None,
+                body: Some(
+                    serde_json::json!({
+                        "reviewers": args.reviewer,
+                        "team_reviewers": args.team_reviewer,
+                    })
+                    .to_string(),
+                ),
+                approval_id: args.approval_id,
+                dry_run: args.dry_run,
             },
             Command::Releases(args) => list_request(
                 "list_releases",
@@ -462,6 +566,13 @@ impl Command {
                 args.limit,
                 args.cursor,
             ),
+            Command::ActionRuns(args) => list_request(
+                "list_action_runs",
+                Some(args.target),
+                args.state,
+                args.limit,
+                args.cursor,
+            ),
             Command::CreateApproval(args) => McpRequest {
                 operation: "create_approval",
                 requested_operation: Some(args.requested_operation),
@@ -494,6 +605,36 @@ impl Command {
                 dry_run: args.dry_run,
             },
         }
+    }
+}
+
+fn governed_body_request(operation: &'static str, args: PullMutationArgs) -> McpRequest {
+    McpRequest {
+        operation,
+        requested_operation: None,
+        target: Some(args.target),
+        query: None,
+        limit: None,
+        cursor: None,
+        state: None,
+        body: Some(args.body),
+        approval_id: args.approval_id,
+        dry_run: args.dry_run,
+    }
+}
+
+fn governed_target_request(operation: &'static str, args: ApprovalTargetArgs) -> McpRequest {
+    McpRequest {
+        operation,
+        requested_operation: None,
+        target: Some(args.target),
+        query: None,
+        limit: None,
+        cursor: None,
+        state: None,
+        body: None,
+        approval_id: args.approval_id,
+        dry_run: args.dry_run,
     }
 }
 

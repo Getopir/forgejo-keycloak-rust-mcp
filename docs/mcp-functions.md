@@ -1,6 +1,6 @@
 # MCP Functions
 
-`2.2.0` exposes a hardened, curated MCP endpoint for Forgejo `16.0.0`. It includes bounded branch creation through the mapped Forgejo identity without exposing downstream credentials.
+`3.0.0` exposes a hardened, curated MCP endpoint for Forgejo `16.0.0`, including bounded source/check/action reads and approval-backed source, PR, branch, and repository lifecycle writes.
 
 Merge readiness treats Forgejo `skipped` contexts as terminal and non-blocking. This permits event-specific workflows where, for example, a push-only job is intentionally skipped on a pull-request run, while pending, error, and failure contexts continue to block the merge.
 
@@ -168,14 +168,24 @@ Resource summaries include `resource_uri` values. Current forms are:
 | `gateway_probe` | `forgejo:repo:read` | Read private | No | Authenticates caller and returns policy decision metadata. |
 | `list_repository_metadata` | `forgejo:repo:read` | Read private | No | Maps the Keycloak principal to a Forgejo account and fetches bounded repository metadata through Forgejo API when Phase 1 config is present. |
 | `get_branch_status` | `forgejo:repo:read` | Read private | No | Returns one typed branch target, protection metadata, at most 50 required contexts, and at most 50 combined commit-status summaries. |
+| `get_required_checks` | `forgejo:repo:read` | Read private | No | Returns at most 50 required status-check contexts for one branch. |
+| `get_repository_file` | `forgejo:repo:read` | Read private | No | Reads one file with a 1 MiB decoded-content limit; `query` selects an optional ref. |
 | `create_branch` | `forgejo:pr:write` | Write additive | No | Creates one validated branch from `old_branch_name` (default `main`) and returns authoritative branch metadata. |
+| `create_repository_file` | `forgejo:repo:write` | Write mutating | Yes | Creates one file and server-side commit from bounded base64 content. |
+| `update_repository_file` | `forgejo:repo:write` | Write mutating | Yes | Updates one file using its current blob SHA and creates a server-side commit. |
+| `delete_branch` | `forgejo:pr:write` | Destructive | Yes | Deletes one non-default branch after approval. |
+| `update_repository` | `forgejo:org:admin` | Write mutating | Yes | Updates only the documented bounded repository fields. |
 | `list_repository_issues` | `forgejo:issue:read` | Read private | No | Lists bounded issue summaries for `owner/repository`. |
 | `create_issue` | `forgejo:issue:write` | Write additive | No | Creates a bounded Forgejo issue for `owner/repository`. |
 | `create_issue_comment` | `forgejo:issue:write` | Write additive | No | Creates an issue or pull-request conversation comment for `owner/repository#number`. |
 | `list_pull_requests` | `forgejo:pr:read` | Read private | No | Lists bounded pull-request summaries for `owner/repository`. |
 | `create_pull_request` | `forgejo:pr:write` | Write mutating | Yes | Dry-run preview without approval, or approval-backed pull-request creation for `owner/repository`. Optional reviewer requests run after PR creation and are reported separately. |
+| `update_pull_request` | `forgejo:pr:write` | Write mutating | Yes | Updates supported PR fields after exact-payload approval. |
+| `request_reviewers` | `forgejo:pr:write` | Write mutating | Yes | Requests at most 50 user/team reviewers after exact-payload approval. |
 | `list_pull_request_reviews` | `forgejo:pr:read` | Read private | No | Lists bounded review summaries for `owner/repository#number`. |
 | `get_pull_request_diff` | `forgejo:pr:read` | Read private | No | Reads pull-request metadata, bounded changed-file summaries, and diff text for `owner/repository#number`. `limit` caps returned changed files at the server maximum; `FORGEJO_MCPD_MAX_DIFF_BYTES` caps diff text. |
+| `get_pr_checks` | `forgejo:pr:read` | Read private | No | Returns at most 50 bounded check summaries for the PR head SHA. |
+| `list_action_runs` | `forgejo:repo:read` | Read private | No | Lists at most 50 bounded action-run summaries with pagination and an optional status filter. |
 | `list_releases` | `forgejo:release:read` | Read private | No | Lists bounded release summaries for `owner/repository`. |
 | `list_notifications` | `forgejo:notification:read` | Read private | No | Lists bounded notification summaries for the mapped Forgejo principal. |
 | `list_wiki_pages` | `forgejo:wiki:read` | Read private | No | Lists bounded wiki page metadata for `owner/repository`. |
@@ -187,7 +197,7 @@ Resource summaries include `resource_uri` values. Current forms are:
 | `create_approval` | `forgejo:approval:grant` | Write mutating | No | Creates a short-lived approval record for one exact approval-gated operation payload. |
 | `create_release` | `forgejo:release:write` | Write mutating | Yes | Dry-run preview without approval, or approval-backed release creation with single-use approval consumption. |
 | `merge_pull_request` | `forgejo:pr:merge` | Write mutating | Yes | Dry-run preview without approval, or approval-backed merge execution with single-use approval consumption. |
-| `delete_repository` | `forgejo:org:admin` | Destructive | Yes | Approval-gated and not implemented as an executable tool. |
+| `delete_repository` | `forgejo:org:admin` | Destructive | Yes | Deletes one repository after exact-payload, different-principal, single-use approval and Forgejo ACL enforcement. |
 
 Unknown operations return `400`. Missing or invalid tokens return `401`. Missing required scope returns `403`.
 

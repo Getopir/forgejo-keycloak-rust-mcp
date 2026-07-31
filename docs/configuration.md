@@ -65,6 +65,7 @@ Create a dedicated client or audience for the gateway. The access token presente
 For the current release, useful scopes are:
 
 - `forgejo:repo:read`
+- `forgejo:repo:write`
 - `forgejo:issue:read`
 - `forgejo:issue:write`
 - `forgejo:pr:read`
