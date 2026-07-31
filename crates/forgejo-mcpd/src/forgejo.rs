@@ -968,7 +968,7 @@ pub enum ForgejoError {
     #[error("Forgejo returned an invalid server version {reported:?}: {reason}")]
     InvalidServerVersion { reported: String, reason: String },
     #[error(
-        "unsupported Forgejo server version {reported}; version 2.x requires Forgejo {required}"
+        "unsupported Forgejo server version {reported}; the gateway requires Forgejo {required} or a compatible stable patch"
     )]
     UnsupportedServerVersion {
         required: &'static str,
@@ -2999,7 +2999,7 @@ fn validate_server_version(reported: &str) -> Result<(), ForgejoError> {
     let required = Version::parse(REQUIRED_FORGEJO_VERSION).expect("required version is valid");
     if parsed.major != required.major
         || parsed.minor != required.minor
-        || parsed.patch != required.patch
+        || parsed.patch < required.patch
         || !parsed.pre.is_empty()
     {
         return Err(ForgejoError::UnsupportedServerVersion {
@@ -4040,10 +4040,12 @@ mod tests {
     }
 
     #[test]
-    fn forgejo_16_version_contract_accepts_build_metadata_only() {
+    fn forgejo_16_version_contract_accepts_stable_patches_and_build_metadata() {
         assert!(validate_server_version("16.0.0").is_ok());
         assert!(validate_server_version("16.0.0+gitea-1.22.0").is_ok());
-        for unsupported in ["15.0.3", "16.0.1", "16.1.0", "17.0.0", "16.0.0-rc.1"] {
+        assert!(validate_server_version("16.0.1").is_ok());
+        assert!(validate_server_version("16.0.2+gitea-1.22.0").is_ok());
+        for unsupported in ["15.0.3", "16.1.0", "17.0.0", "16.0.0-rc.1"] {
             assert!(matches!(
                 validate_server_version(unsupported),
                 Err(ForgejoError::UnsupportedServerVersion { .. })
@@ -4090,6 +4092,63 @@ mod tests {
                 required: "16.0.0",
                 reported
             } if reported == "15.0.3"
+        ));
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn compatibility_probe_accepts_a_stable_patch_release() {
+        let (address, server) =
+            spawn_version_server("200 OK", r#"{"version":"16.0.2+gitea-1.22.0"}"#);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+
+        let version = client.verify_server_version().await.unwrap();
+
+        assert_eq!(version, "16.0.2+gitea-1.22.0");
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn compatibility_probe_rejects_a_different_minor_release() {
+        let (address, server) = spawn_version_server("200 OK", r#"{"version":"16.1.0"}"#);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+
+        assert!(matches!(
+            client.verify_server_version().await.unwrap_err(),
+            ForgejoError::UnsupportedServerVersion {
+                required: "16.0.0",
+                reported
+            } if reported == "16.1.0"
+        ));
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn compatibility_probe_rejects_a_prerelease() {
+        let (address, server) = spawn_version_server("200 OK", r#"{"version":"16.0.3-rc.1"}"#);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+
+        assert!(matches!(
+            client.verify_server_version().await.unwrap_err(),
+            ForgejoError::UnsupportedServerVersion {
+                required: "16.0.0",
+                reported
+            } if reported == "16.0.3-rc.1"
         ));
         server.join().unwrap();
     }

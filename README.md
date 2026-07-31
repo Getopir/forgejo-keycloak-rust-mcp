@@ -20,13 +20,15 @@ Clean-room Rust MCP gateway for Forgejo with Keycloak identity and Forgejo ACL e
 | --- | --- |
 | `1.x` through `1.3.1` | Forgejo versions before `16.0.0` |
 | `2.x` starting with `2.0.0` | Forgejo `16.0.0` only |
+| `3.x` starting with `3.0.1` | Stable Forgejo `16.0.x` patch releases |
 
+Version `3.0.1` accepts stable Forgejo `16.0.x` security and bug-fix patches.
 Version `3.0.0` adds bounded source/check/action reads and approval-backed
 source, pull-request, branch, and repository lifecycle writes. Version `2.1.0`
 verifies the configured Forgejo server through
-`/api/v1/version` before listening. It requires an exact `16.0.0` semantic core
-version and accepts Forgejo build metadata such as
-`16.0.0+gitea-1.22.0`.
+`/api/v1/version` before listening. The `3.x` line requires the reviewed
+`16.0.0` semantic baseline or a later stable `16.0.x` patch and accepts Forgejo
+build metadata such as `16.0.2+gitea-1.22.0`.
 
 Each new semantic operation receives one `2.x.0` minor release. Compatible
 repairs increment the patch component, such as `2.2.1`. See the
@@ -107,7 +109,7 @@ includes:
 - Adds `forgejo-mcpctl api-coverage` for operator and agent readback.
 - Keeps every non-reviewed generated endpoint disabled until a semantic overlay is reviewed.
 - Fails startup before binding when a configured Forgejo server is unavailable
-  or does not report the required `16.0.0` core version.
+  or does not report the required stable `16.0.x` compatibility line.
 - Reports the required and verified Forgejo versions from `GET /health`.
 
 Unrelated Forgejo administrator endpoints remain disabled. Pull-request,

@@ -1,5 +1,24 @@
 ## ADDED Requirements
 
+### Requirement: Forgejo Patch Compatibility
+
+The gateway SHALL accept stable Forgejo releases whose semantic version has
+major `16`, minor `0`, and a patch component greater than or equal to the
+reviewed `16.0.0` API baseline. It SHALL reject older releases, prereleases,
+and different major or minor release lines before opening its listener.
+
+#### Scenario: Supported security patch
+
+- **WHEN** Forgejo reports `16.0.2+gitea-1.22.0`
+- **THEN** gateway startup SHALL succeed
+- **AND** health readback SHALL preserve the full reported version.
+
+#### Scenario: Unreviewed release line
+
+- **WHEN** Forgejo reports `16.1.0`, `17.0.0`, or a prerelease
+- **THEN** gateway startup SHALL fail
+- **AND** no Forgejo-backed MCP operation SHALL be exposed.
+
 ### Requirement: Keycloak Resource-Bound Authentication
 
 The gateway SHALL validate Keycloak access tokens for the configured MCP resource audience before executing any MCP operation.

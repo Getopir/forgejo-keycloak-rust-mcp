@@ -28,14 +28,15 @@
 
 ## Forgejo 16 Compatibility Check
 
-The `2.x` line supports Forgejo `16.0.0` only. When `--forgejo-url` is set, the
-daemon requests `<forgejo-url>/api/v1/version` before opening its listener. The
-reported semantic core version must be exactly `16.0.0`; build metadata such as
-`16.0.0+gitea-1.22.0` is accepted.
+The `3.x` line supports stable Forgejo `16.0.x` releases at or above the
+reviewed `16.0.0` baseline. When `--forgejo-url` is set, the daemon requests
+`<forgejo-url>/api/v1/version` before opening its listener. Build metadata such
+as `16.0.2+gitea-1.22.0` is accepted.
 
-An older, newer, prerelease, malformed, unreachable, or non-successful response
-fails startup. This check uses the configured Forgejo connect and request
-timeouts and does not send a mapped user token. A deployment without
+An older version, a different major or minor release line, a prerelease,
+malformed version, unreachable endpoint, or non-successful response fails
+startup. This check uses the configured Forgejo connect and request timeouts
+and does not send a mapped user token. A deployment without
 `--forgejo-url` can expose policy and metadata endpoints, but Forgejo-backed
 operations remain unavailable and `/health` reports a null verified version.
 

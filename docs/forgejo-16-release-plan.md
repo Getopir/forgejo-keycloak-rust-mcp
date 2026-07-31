@@ -5,9 +5,10 @@
 The `1.x` release line is the compatibility line for Forgejo versions before
 `16.0.0`. Its final published release is `1.3.1`.
 
-The `2.x` release line targets Forgejo `16.0.0` only. Version `2.0.0` establishes
-that compatibility boundary and verifies the existing curated operations against
-Forgejo 16 before any new semantic operation is enabled.
+The `2.x` release line targets Forgejo `16.0.0` only. Version `3.0.1` expands
+that compatibility boundary to stable Forgejo `16.0.x` patches at or above the
+reviewed `16.0.0` baseline while continuing to reject other release lines and
+prereleases.
 
 Users must not assume that a `2.x` binary supports an older Forgejo server. The
 gateway must fail clearly when a required Forgejo 16 contract is unavailable.

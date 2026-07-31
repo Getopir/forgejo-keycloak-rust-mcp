@@ -22,11 +22,12 @@ Use environment variables or a deployment secret file outside the repository. Ne
 
 ## Forgejo 16 Compatibility
 
-Release `2.x` supports Forgejo `16.0.0` only. When the Forgejo base URL is
-configured, startup requests `/api/v1/version` without a user token and requires
-an exact `16.0.0` semantic core version. Build metadata such as
-`16.0.0+gitea-1.22.0` is accepted. Older, newer, prerelease, malformed,
-unreachable, or unsuccessful responses fail before the daemon listens.
+Release `3.x` supports stable Forgejo `16.0.x` releases at or above the
+reviewed `16.0.0` baseline. When the Forgejo base URL is configured, startup
+requests `/api/v1/version` without a user token. Build metadata such as
+`16.0.2+gitea-1.22.0` is accepted. Older versions, different major or minor
+release lines, prereleases, malformed versions, unreachable endpoints, or
+unsuccessful responses fail before the daemon listens.
 
 `GET /health` reports the required and verified version. A null verified
 version means no Forgejo URL was configured and Forgejo-backed tools are not
