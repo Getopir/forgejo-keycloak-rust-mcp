@@ -205,6 +205,19 @@ The gateway SHALL provide a curated set of named Forgejo tools instead of arbitr
 - **THEN** the gateway SHALL default to `COMMENT`, not `APPROVED`.
 - **AND** a future dedicated review scope MAY replace this compatibility mapping only after governed Keycloak client-scope assignment is available.
 
+#### Scenario: Pull-request review dry-run is authorized and non-mutating
+
+- **WHEN** a mapped repository reviewer submits `COMMENT` or `REQUEST_CHANGES` with `dry_run: true`
+- **THEN** the gateway SHALL require `forgejo:pr:write`
+- **AND** SHALL return an allowed preview with `would_execute: false` and the canonical review state
+- **AND** SHALL NOT send a review request or any other mutation to Forgejo.
+- **WHEN** a mapped caller with only `forgejo:pr:write` submits `APPROVED` with `dry_run: true`
+- **THEN** the gateway SHALL deny the request because preview mode does not bypass state-specific authorization
+- **AND** SHALL NOT send a review request or any other mutation to Forgejo.
+- **WHEN** a mapped caller with `forgejo:approval:grant` submits `APPROVED` with `dry_run: true`
+- **THEN** the gateway SHALL return an allowed non-executing preview with `would_execute: false` and canonical review state `APPROVED`
+- **AND** SHALL NOT send a review request or any other mutation to Forgejo.
+
 #### Scenario: Approval-required mutation attempt
 
 - **WHEN** a caller requests an approval-required mutation without an approval ID
