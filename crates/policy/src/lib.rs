@@ -8,6 +8,9 @@ const FORGEJO_API_SPEC_JSON: &str =
 const FORGEJO_API_SPEC_SHA256: &str =
     "a41f976f1d616e273c0a1855a625928e59e758f324f0b02fc247a25a5469be84";
 
+pub const PULL_REQUEST_REVIEW_SCOPE: &str = "forgejo:pr:review";
+pub const APPROVAL_GRANT_SCOPE: &str = "forgejo:approval:grant";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RiskClass {
@@ -109,6 +112,8 @@ pub struct PolicyDecision {
 pub enum PolicyError {
     #[error("unknown operation: {0}")]
     UnknownOperation(String),
+    #[error("pull request review state must be COMMENT, REQUEST_CHANGES, or APPROVED")]
+    InvalidPullRequestReviewState,
 }
 
 #[derive(Debug, Clone)]
@@ -257,10 +262,10 @@ impl OperationRegistry {
             },
             Operation {
                 name: "submit_pull_request_review",
-                scope: "forgejo:approval:grant",
+                scope: PULL_REQUEST_REVIEW_SCOPE,
                 risk: RiskClass::WriteMutating,
                 approval_required: false,
-                description: "Submit an evidence-backed pull-request review as the mapped reviewer identity.",
+                description: "Submit an evidence-backed pull-request comment or change request as the mapped reviewer identity; approval verdicts require approval-grant authority.",
             },
             Operation {
                 name: "get_pull_request_diff",
@@ -400,6 +405,42 @@ impl OperationRegistry {
             risk: operation.risk,
             approval_required: operation.approval_required,
         })
+    }
+
+    pub fn decide_pull_request_review(
+        &self,
+        state: &str,
+        scopes: &BTreeSet<String>,
+    ) -> Result<PolicyDecision, PolicyError> {
+        let operation = self.operation("submit_pull_request_review")?;
+        let normalized = normalize_pull_request_review_state(state)?;
+        let required_scope = if normalized == "APPROVED" {
+            APPROVAL_GRANT_SCOPE
+        } else {
+            PULL_REQUEST_REVIEW_SCOPE
+        };
+        let allowed = scopes.contains(required_scope);
+        let reason = if allowed {
+            format!("required scope present for {normalized} review")
+        } else {
+            format!("missing required scope {required_scope} for {normalized} review")
+        };
+        Ok(PolicyDecision {
+            allowed,
+            reason,
+            required_scope,
+            risk: operation.risk,
+            approval_required: operation.approval_required,
+        })
+    }
+}
+
+pub fn normalize_pull_request_review_state(state: &str) -> Result<&'static str, PolicyError> {
+    match state.trim().to_ascii_uppercase().as_str() {
+        "COMMENT" | "COMMENTED" => Ok("COMMENT"),
+        "REQUEST_CHANGES" | "REQUEST_CHANGES_REQUIRED" => Ok("REQUEST_CHANGES"),
+        "APPROVED" | "APPROVE" => Ok("APPROVED"),
+        _ => Err(PolicyError::InvalidPullRequestReviewState),
     }
 }
 
@@ -722,21 +763,42 @@ mod tests {
     }
 
     #[test]
-    fn pull_request_review_submission_is_monitor_approval_scoped() {
+    fn pull_request_review_submission_uses_state_specific_least_privilege_scope() {
         let registry = OperationRegistry::current();
-        let mut scopes = BTreeSet::new();
+        let review_scopes = BTreeSet::from([PULL_REQUEST_REVIEW_SCOPE.to_string()]);
+        let approval_scopes = BTreeSet::from([APPROVAL_GRANT_SCOPE.to_string()]);
+
+        for state in ["COMMENT", "commented", "REQUEST_CHANGES"] {
+            let decision = registry
+                .decide_pull_request_review(state, &review_scopes)
+                .unwrap();
+            assert!(decision.allowed);
+            assert_eq!(decision.required_scope, PULL_REQUEST_REVIEW_SCOPE);
+            assert!(!decision.approval_required);
+        }
         assert!(
             !registry
-                .decide("submit_pull_request_review", &scopes)
+                .decide_pull_request_review("APPROVED", &review_scopes)
                 .unwrap()
                 .allowed
         );
-        scopes.insert("forgejo:approval:grant".to_string());
-        let decision = registry
-            .decide("submit_pull_request_review", &scopes)
+        let approval = registry
+            .decide_pull_request_review("approve", &approval_scopes)
             .unwrap();
-        assert!(decision.allowed);
-        assert!(!decision.approval_required);
+        assert!(approval.allowed);
+        assert_eq!(approval.required_scope, APPROVAL_GRANT_SCOPE);
+        assert!(!approval.approval_required);
+        assert!(
+            !registry
+                .decide_pull_request_review("REQUEST_CHANGES", &approval_scopes)
+                .unwrap()
+                .allowed
+        );
+        assert!(
+            registry
+                .decide_pull_request_review("dismissed", &review_scopes)
+                .is_err()
+        );
     }
 
     #[test]

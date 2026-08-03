@@ -588,9 +588,13 @@ fn mcp_tool_descriptors(
 ) -> Vec<serde_json::Value> {
     registry
         .operations()
-        .filter(|operation| scopes.contains(operation.scope))
+        .filter(|operation| {
+            scopes.contains(operation.scope)
+                || (operation.name == "submit_pull_request_review"
+                    && scopes.contains(policy::APPROVAL_GRANT_SCOPE))
+        })
         .map(|operation| {
-            serde_json::json!({
+            let mut descriptor = serde_json::json!({
                 "name": operation.name,
                 "description": operation.description,
                 "inputSchema": {
@@ -622,9 +626,29 @@ fn mcp_tool_descriptors(
                     "forgejo/risk": operation.risk,
                     "forgejo/approvalRequired": operation.approval_required
                 }
-            })
+            });
+            if operation.name == "submit_pull_request_review" {
+                descriptor["_meta"]["forgejo/reviewStateScopes"] = serde_json::json!({
+                    "COMMENT": policy::PULL_REQUEST_REVIEW_SCOPE,
+                    "REQUEST_CHANGES": policy::PULL_REQUEST_REVIEW_SCOPE,
+                    "APPROVED": policy::APPROVAL_GRANT_SCOPE
+                });
+            }
+            descriptor
         })
         .collect()
+}
+
+fn policy_decision_for_request(
+    registry: &OperationRegistry,
+    body: &McpProbeRequest,
+    scopes: &BTreeSet<String>,
+) -> Result<policy::PolicyDecision, policy::PolicyError> {
+    if body.operation == "submit_pull_request_review" {
+        registry.decide_pull_request_review(body.state.as_deref().unwrap_or("COMMENT"), scopes)
+    } else {
+        registry.decide(&body.operation, scopes)
+    }
 }
 
 fn mcp_operation_from_tool_call(params: ToolsCallParams) -> Result<McpProbeRequest, String> {
@@ -759,7 +783,7 @@ async fn execute_mcp_operation(
                 .into_response();
         }
     };
-    let decision = match state.registry.decide(&body.operation, &principal.scopes) {
+    let decision = match policy_decision_for_request(&state.registry, &body, &principal.scopes) {
         Ok(decision) => decision,
         Err(err) => {
             return (
@@ -3482,7 +3506,7 @@ async fn submit_pull_request_review_response(
             &ForgejoError::MissingPullRequestReviewBody.to_string(),
         );
     };
-    let review_state = body.state.as_deref().unwrap_or("APPROVED");
+    let review_state = body.state.as_deref().unwrap_or("COMMENT");
     let access = match forgejo_access(&state, &principal, request_id) {
         Ok(access) => access,
         Err(response) => return response,
@@ -3990,8 +4014,8 @@ fn error_response(status: StatusCode, request_id: Uuid, error: &str) -> axum::re
 mod tests {
     use super::{
         McpProbeRequest, ToolsCallParams, branch_status_request_error,
-        mcp_operation_from_tool_call, mcp_tool_descriptors, validate_forgejo_timeout_config,
-        validate_rate_limit_config, validate_tls_urls,
+        mcp_operation_from_tool_call, mcp_tool_descriptors, policy_decision_for_request,
+        validate_forgejo_timeout_config, validate_rate_limit_config, validate_tls_urls,
     };
     use policy::OperationRegistry;
     use std::collections::BTreeSet;
@@ -4089,6 +4113,64 @@ mod tests {
                 .and_then(|value| value.as_bool())
                 == Some(false)
         }));
+    }
+
+    #[test]
+    fn pull_request_review_tool_is_visible_to_reviewers_and_approval_authorities() {
+        for scope in [
+            policy::PULL_REQUEST_REVIEW_SCOPE,
+            policy::APPROVAL_GRANT_SCOPE,
+        ] {
+            let tools = mcp_tool_descriptors(
+                &OperationRegistry::current(),
+                &BTreeSet::from([scope.to_string()]),
+            );
+            let review = tools
+                .iter()
+                .find(|tool| tool["name"] == "submit_pull_request_review")
+                .expect("review tool should be visible");
+            assert_eq!(
+                review["_meta"]["forgejo/reviewStateScopes"]["REQUEST_CHANGES"],
+                policy::PULL_REQUEST_REVIEW_SCOPE
+            );
+            assert_eq!(
+                review["_meta"]["forgejo/reviewStateScopes"]["APPROVED"],
+                policy::APPROVAL_GRANT_SCOPE
+            );
+        }
+    }
+
+    #[test]
+    fn pull_request_review_request_policy_routes_by_verdict() {
+        let registry = OperationRegistry::current();
+        let review_scopes = BTreeSet::from([policy::PULL_REQUEST_REVIEW_SCOPE.to_string()]);
+        let approval_scopes = BTreeSet::from([policy::APPROVAL_GRANT_SCOPE.to_string()]);
+        let request = |state: Option<&str>| {
+            serde_json::from_value::<McpProbeRequest>(serde_json::json!({
+                "operation": "submit_pull_request_review",
+                "target": "Rawholding/smoothie#3",
+                "state": state,
+                "body": "independent review evidence"
+            }))
+            .unwrap()
+        };
+
+        for state in [None, Some("COMMENT"), Some("REQUEST_CHANGES")] {
+            let decision =
+                policy_decision_for_request(&registry, &request(state), &review_scopes).unwrap();
+            assert!(decision.allowed);
+            assert_eq!(decision.required_scope, policy::PULL_REQUEST_REVIEW_SCOPE);
+        }
+        let denied_approval =
+            policy_decision_for_request(&registry, &request(Some("APPROVED")), &review_scopes)
+                .unwrap();
+        assert!(!denied_approval.allowed);
+        assert_eq!(denied_approval.required_scope, policy::APPROVAL_GRANT_SCOPE);
+        assert!(
+            policy_decision_for_request(&registry, &request(Some("APPROVED")), &approval_scopes)
+                .unwrap()
+                .allowed
+        );
     }
 
     #[test]

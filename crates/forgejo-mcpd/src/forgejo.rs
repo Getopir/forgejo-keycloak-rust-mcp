@@ -882,7 +882,7 @@ pub enum ForgejoError {
     MissingCommentBody,
     #[error("pull request review body is required")]
     MissingPullRequestReviewBody,
-    #[error("pull request review state must be APPROVED or REQUEST_CHANGES")]
+    #[error("pull request review state must be COMMENT, REQUEST_CHANGES, or APPROVED")]
     InvalidPullRequestReviewState,
     #[error("pull request review readback state mismatch: expected {expected}, got {actual}")]
     PullRequestReviewStateMismatch { expected: String, actual: String },
@@ -3907,11 +3907,8 @@ impl PullRequestReviewSummary {
 }
 
 fn normalized_pull_request_review_state(state: &str) -> Result<&'static str, ForgejoError> {
-    match state.trim().to_ascii_uppercase().as_str() {
-        "APPROVED" | "APPROVE" => Ok("APPROVED"),
-        "REQUEST_CHANGES" | "REQUEST_CHANGES_REQUIRED" => Ok("REQUEST_CHANGES"),
-        _ => Err(ForgejoError::InvalidPullRequestReviewState),
-    }
+    policy::normalize_pull_request_review_state(state)
+        .map_err(|_| ForgejoError::InvalidPullRequestReviewState)
 }
 
 impl ReleaseSummary {
@@ -4265,6 +4262,10 @@ mod tests {
     #[test]
     fn normalizes_supported_pull_request_review_states() {
         assert_eq!(
+            normalized_pull_request_review_state("commented").unwrap(),
+            "COMMENT"
+        );
+        assert_eq!(
             normalized_pull_request_review_state("approve").unwrap(),
             "APPROVED"
         );
@@ -4272,7 +4273,7 @@ mod tests {
             normalized_pull_request_review_state("REQUEST_CHANGES_REQUIRED").unwrap(),
             "REQUEST_CHANGES"
         );
-        assert!(normalized_pull_request_review_state("comment").is_err());
+        assert!(normalized_pull_request_review_state("dismissed").is_err());
     }
 
     #[test]
