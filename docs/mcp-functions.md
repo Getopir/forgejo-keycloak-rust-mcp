@@ -6,8 +6,8 @@ Merge readiness treats Forgejo `skipped` contexts as terminal and non-blocking. 
 
 `submit_pull_request_review` records an evidence-backed `COMMENT`,
 `REQUEST_CHANGES`, or `APPROVED` review as the mapped reviewer identity.
-`COMMENT` and `REQUEST_CHANGES` require the least-privilege
-`forgejo:pr:review` scope. `APPROVED` retains the stronger
+`COMMENT` and `REQUEST_CHANGES` use the already provisioned
+`forgejo:pr:write` scope. `APPROVED` retains the stronger
 `forgejo:approval:grant` scope. The operation never accepts a caller-supplied
 Forgejo token and returns a bounded review summary for authoritative readback.
 It is not approval-gated, so `create_approval` is neither required nor
@@ -187,7 +187,7 @@ Resource summaries include `resource_uri` values. Current forms are:
 | `update_pull_request` | `forgejo:pr:write` | Write mutating | Yes | Updates supported PR fields after exact-payload approval. |
 | `request_reviewers` | `forgejo:pr:write` | Write mutating | Yes | Requests at most 50 user/team reviewers after exact-payload approval. |
 | `list_pull_request_reviews` | `forgejo:pr:read` | Read private | No | Lists bounded review summaries for `owner/repository#number`. |
-| `submit_pull_request_review` | State-specific: `forgejo:pr:review` for `COMMENT`/`REQUEST_CHANGES`; `forgejo:approval:grant` for `APPROVED` | Write mutating | No | Submits one evidence-backed review as the mapped Forgejo reviewer. Missing `state` defaults to the least-privilege `COMMENT` verdict. |
+| `submit_pull_request_review` | State-specific: provisioned `forgejo:pr:write` for `COMMENT`/`REQUEST_CHANGES`; `forgejo:approval:grant` for `APPROVED` | Write mutating | No | Submits one evidence-backed review as the mapped Forgejo reviewer. Missing `state` defaults to `COMMENT`. |
 | `get_pull_request_diff` | `forgejo:pr:read` | Read private | No | Reads pull-request metadata, bounded changed-file summaries, and diff text for `owner/repository#number`. `limit` caps returned changed files at the server maximum; `FORGEJO_MCPD_MAX_DIFF_BYTES` caps diff text. |
 | `get_pr_checks` | `forgejo:pr:read` | Read private | No | Returns at most 50 bounded check summaries for the PR head SHA. |
 | `list_action_runs` | `forgejo:repo:read` | Read private | No | Lists at most 50 bounded action-run summaries with pagination and an optional status filter. |

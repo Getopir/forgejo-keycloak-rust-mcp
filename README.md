@@ -77,7 +77,7 @@ includes:
 - Updates repositories and deletes non-default branches or repositories only after exact-payload approval.
 - Builds trusted reverse-proxy identity headers from the mapped principal for deployments that use Forgejo reverse-proxy authentication.
 - Rejects duplicate or malformed principal-map entries and caller-supplied trusted identity headers.
-- Lists bounded issue, pull-request, pull-request review, release, and notification summaries, and submits evidence-backed PR reviews as the mapped reviewer identity. `COMMENT` and `REQUEST_CHANGES` use the least-privilege `forgejo:pr:review` scope; `APPROVED` retains `forgejo:approval:grant`.
+- Lists bounded issue, pull-request, pull-request review, release, and notification summaries, and submits evidence-backed PR reviews as the mapped reviewer identity. `COMMENT` and `REQUEST_CHANGES` use the already provisioned `forgejo:pr:write` capability; `APPROVED` retains `forgejo:approval:grant`.
 - Reads bounded pull-request metadata, changed-file summaries, and diff text for independent review without exposing a Forgejo token to the caller.
 - Creates additive issue or pull-request comments through the mapped Forgejo principal.
 - Creates approval-backed pull requests and returns a normalized PR directly at `result.pull_request`.

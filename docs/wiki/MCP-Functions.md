@@ -81,7 +81,7 @@ Phase 2 baseline tools:
 - `list_pull_requests`: bounded pull-request summaries.
 - `create_pull_request`: approval-backed PR creation from a pushed branch, with optional assignee and reviewer request inputs. Successful responses return the normalized PR at `result.pull_request`.
 - `list_pull_request_reviews`: bounded review summaries for `owner/repository#number`.
-- `submit_pull_request_review`: submit an evidence-backed `COMMENT`, `REQUEST_CHANGES`, or `APPROVED` review as the mapped reviewer identity; pass the review text in `body` and the verdict in `state`. `COMMENT` and `REQUEST_CHANGES` require `forgejo:pr:review`; `APPROVED` requires `forgejo:approval:grant`. Missing `state` defaults to `COMMENT`.
+- `submit_pull_request_review`: submit an evidence-backed `COMMENT`, `REQUEST_CHANGES`, or `APPROVED` review as the mapped reviewer identity; pass the review text in `body` and the verdict in `state`. `COMMENT` and `REQUEST_CHANGES` require the provisioned `forgejo:pr:write`; `APPROVED` requires `forgejo:approval:grant`. Missing `state` defaults to `COMMENT`.
 - `get_pull_request_diff`: bounded pull-request metadata, changed-file summaries, and diff text for `owner/repository#number`.
 - `list_releases`: bounded release summaries.
 - `list_notifications`: bounded notification summaries for the mapped Forgejo principal.
@@ -119,8 +119,9 @@ For pull-request merge readiness, `skipped` Forgejo contexts are terminal and no
 
 `submit_pull_request_review` is state-scoped but not approval-gated.
 `create_approval` therefore correctly rejects it as a requested operation;
-ordinary reviewers should receive `forgejo:pr:review`, not broad
-`forgejo:approval:grant`.
+ordinary reviewers use the already provisioned `forgejo:pr:write`, not broad
+`forgejo:approval:grant`. A future dedicated review scope may replace this
+compatibility mapping after governed Keycloak client-scope assignment exists.
 
 PR creation body fields:
 

@@ -193,16 +193,17 @@ The gateway SHALL provide a curated set of named Forgejo tools instead of arbitr
 - **THEN** the gateway SHALL create the issue or pull-request conversation comment using the mapped Forgejo principal
 - **AND** SHALL audit the operation.
 
-#### Scenario: Least-privilege pull-request review verdicts
+#### Scenario: Provisioned pull-request review verdicts
 
 - **WHEN** a mapped repository reviewer submits `COMMENT` or `REQUEST_CHANGES`
-- **THEN** the gateway SHALL require `forgejo:pr:review`
+- **THEN** the gateway SHALL require the provisioned `forgejo:pr:write` capability
 - **AND** SHALL submit the review through that mapped Forgejo principal without requiring an approval record.
 - **WHEN** the review state is `APPROVED`
 - **THEN** the gateway SHALL require `forgejo:approval:grant`
-- **AND** SHALL NOT allow `forgejo:pr:review` alone to grant approval.
+- **AND** SHALL NOT allow `forgejo:pr:write` alone to grant approval.
 - **WHEN** `state` is omitted
 - **THEN** the gateway SHALL default to `COMMENT`, not `APPROVED`.
+- **AND** a future dedicated review scope MAY replace this compatibility mapping only after governed Keycloak client-scope assignment is available.
 
 #### Scenario: Approval-required mutation attempt
 

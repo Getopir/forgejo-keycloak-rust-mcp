@@ -61,7 +61,7 @@ Enabled mapped agents use bounded in-memory token buckets keyed by normalized Ke
 List tools use server-capped `limit` and page-token `cursor` values. Summaries return stable `forgejo://...` resource URIs.
 
 Pull-request review submission is state-scoped: `COMMENT` and
-`REQUEST_CHANGES` require `forgejo:pr:review`, while `APPROVED` retains
+`REQUEST_CHANGES` require the provisioned `forgejo:pr:write`, while `APPROVED` retains
 `forgejo:approval:grant`. Review submission is not an approval-gated operation,
 so it does not use `create_approval`.
 
