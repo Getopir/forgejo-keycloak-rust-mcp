@@ -11,7 +11,8 @@ Merge readiness treats Forgejo `skipped` contexts as terminal and non-blocking. 
 `forgejo:approval:grant` scope. The operation never accepts a caller-supplied
 Forgejo token and returns a bounded review summary for authoritative readback.
 It is not approval-gated, so `create_approval` is neither required nor
-applicable.
+applicable. `dry_run=true` returns a non-executing preview and never submits a
+Forgejo review.
 
 ## HTTP Surface
 

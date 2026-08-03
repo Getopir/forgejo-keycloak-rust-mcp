@@ -3507,6 +3507,49 @@ async fn submit_pull_request_review_response(
         );
     };
     let review_state = body.state.as_deref().unwrap_or("COMMENT");
+    if body.dry_run {
+        let mapping = state
+            .principal_mapper
+            .as_ref()
+            .and_then(|mapper| mapper.resolve(&principal).ok().cloned());
+        audit_decision(
+            request_id,
+            &principal,
+            mapping.as_ref(),
+            &body,
+            &decision,
+            AuditDecision::Allow,
+            None,
+        );
+        return (
+            StatusCode::OK,
+            Json(McpResponse {
+                request_id,
+                subject: principal.subject,
+                oauth_client: principal.oauth_client,
+                preferred_username: principal.preferred_username,
+                forgejo_login: mapping
+                    .as_ref()
+                    .map(|mapping| mapping.forgejo_login.clone()),
+                forgejo_user_id: mapping.as_ref().and_then(|mapping| mapping.forgejo_user_id),
+                trusted_delegation_headers: mapping
+                    .as_ref()
+                    .map(|mapping| state.trusted_headers.delegated_headers(mapping))
+                    .unwrap_or_default(),
+                operation: body.operation.clone(),
+                allowed: true,
+                reason: "dry-run preview only; no Forgejo review submitted".to_string(),
+                required_scope: decision.required_scope.to_string(),
+                approval_required: false,
+                target: body.target,
+                repository: None,
+                result: Some(pull_request_review_preview(&target, review_state)),
+                limit: None,
+                next_cursor: None,
+            }),
+        )
+            .into_response();
+    }
     let access = match forgejo_access(&state, &principal, request_id) {
         Ok(access) => access,
         Err(response) => return response,
@@ -3552,6 +3595,20 @@ async fn submit_pull_request_review_response(
         }),
     )
         .into_response()
+}
+
+fn pull_request_review_preview(target: &NumberedTarget, review_state: &str) -> serde_json::Value {
+    serde_json::json!({
+        "dry_run": true,
+        "would_execute": false,
+        "review_state": review_state,
+        "resource_uri": format!(
+            "forgejo://pull/{}/{}/{}",
+            target.repository.owner,
+            target.repository.repo,
+            target.number
+        ),
+    })
 }
 
 async fn create_issue_comment_response(
@@ -4015,8 +4072,10 @@ mod tests {
     use super::{
         McpProbeRequest, ToolsCallParams, branch_status_request_error,
         mcp_operation_from_tool_call, mcp_tool_descriptors, policy_decision_for_request,
-        validate_forgejo_timeout_config, validate_rate_limit_config, validate_tls_urls,
+        pull_request_review_preview, validate_forgejo_timeout_config, validate_rate_limit_config,
+        validate_tls_urls,
     };
+    use crate::forgejo::NumberedTarget;
     use policy::OperationRegistry;
     use std::collections::BTreeSet;
 
@@ -4170,6 +4229,20 @@ mod tests {
             policy_decision_for_request(&registry, &request(Some("APPROVED")), &approval_scopes)
                 .unwrap()
                 .allowed
+        );
+    }
+
+    #[test]
+    fn pull_request_review_dry_run_is_a_non_executing_preview() {
+        let target = NumberedTarget::parse("Rawholding/smoothie#4").unwrap();
+        assert_eq!(
+            pull_request_review_preview(&target, "REQUEST_CHANGES"),
+            serde_json::json!({
+                "dry_run": true,
+                "would_execute": false,
+                "review_state": "REQUEST_CHANGES",
+                "resource_uri": "forgejo://pull/Rawholding/smoothie/4"
+            })
         );
     }
 
