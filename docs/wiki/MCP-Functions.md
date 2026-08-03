@@ -81,7 +81,7 @@ Phase 2 baseline tools:
 - `list_pull_requests`: bounded pull-request summaries.
 - `create_pull_request`: approval-backed PR creation from a pushed branch, with optional assignee and reviewer request inputs. Successful responses return the normalized PR at `result.pull_request`.
 - `list_pull_request_reviews`: bounded review summaries for `owner/repository#number`.
-- `submit_pull_request_review`: submit an evidence-backed `APPROVED` or `REQUEST_CHANGES` review as the mapped reviewer identity; pass the review text in `body` and the verdict in `state`.
+- `submit_pull_request_review`: submit an evidence-backed `COMMENT`, `REQUEST_CHANGES`, or `APPROVED` review as the mapped reviewer identity; pass the review text in `body` and the verdict in `state`. `COMMENT` and `REQUEST_CHANGES` require `forgejo:pr:review`; `APPROVED` requires `forgejo:approval:grant`. Missing `state` defaults to `COMMENT`.
 - `get_pull_request_diff`: bounded pull-request metadata, changed-file summaries, and diff text for `owner/repository#number`.
 - `list_releases`: bounded release summaries.
 - `list_notifications`: bounded notification summaries for the mapped Forgejo principal.
@@ -116,6 +116,11 @@ High-risk mutations such as repository deletion and admin actions require approv
 For pull-request merge readiness, `skipped` Forgejo contexts are terminal and non-blocking. Pending, error, and failure contexts remain blocking, so event-specific workflows can skip an inapplicable job without weakening required checks.
 
 `create_approval` creates a short-lived record for one exact approval-gated operation payload. The gateway binds that record to the requested operation, target, state, SHA-256 body hash, and approving principal. Execution requires a different mapped principal, consumes the approval before the Forgejo call, and denies replay. `create_pull_request`, `merge_pull_request`, `create_release`, `create_wiki_page`, and `update_wiki_page` also support dry-run preview with no Forgejo mutation.
+
+`submit_pull_request_review` is state-scoped but not approval-gated.
+`create_approval` therefore correctly rejects it as a requested operation;
+ordinary reviewers should receive `forgejo:pr:review`, not broad
+`forgejo:approval:grant`.
 
 PR creation body fields:
 
