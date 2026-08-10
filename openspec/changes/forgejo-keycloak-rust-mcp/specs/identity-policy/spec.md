@@ -1,5 +1,159 @@
 ## ADDED Requirements
 
+### Requirement: MCP 2026-07-28 Stateless Protocol
+
+The gateway SHALL implement final MCP protocol version `2026-07-28` as its
+primary protocol contract. Every modern request SHALL carry
+`io.modelcontextprotocol/protocolVersion` and
+`io.modelcontextprotocol/clientCapabilities` in `params._meta`; the gateway
+SHALL process each request independently and SHALL NOT infer protocol version,
+client capabilities, or client identity from an earlier request.
+
+#### Scenario: Valid modern request
+
+- **WHEN** an authenticated caller sends a supported MCP request with the
+  required per-request metadata
+- **THEN** the gateway SHALL process it without an initialization handshake
+- **AND** the result SHALL identify the server in response `_meta`.
+
+#### Scenario: Missing modern metadata
+
+- **WHEN** a request selects modern HTTP behavior but omits a required
+  per-request metadata field
+- **THEN** the gateway SHALL return HTTP `400` with JSON-RPC code `-32602`
+- **AND** SHALL NOT execute a Forgejo operation.
+
+#### Scenario: Modern request identifier is required
+
+- **WHEN** a modern request omits `id` or supplies `null`, a boolean, an array,
+  or an object as its JSON-RPC identifier
+- **THEN** the gateway SHALL return HTTP `400` with JSON-RPC code `-32600`
+- **AND** SHALL NOT execute a Forgejo operation.
+- **WHEN** a modern request supplies a string or number `id`
+- **THEN** the identifier SHALL be eligible for normal request dispatch.
+
+#### Scenario: Unsupported protocol version
+
+- **WHEN** a modern request declares an unsupported protocol version
+- **THEN** the gateway SHALL return HTTP `400` with JSON-RPC code `-32022`
+- **AND** the error data SHALL list `2026-07-28` and the supported legacy
+  compatibility version.
+
+### Requirement: MCP Streamable HTTP Metadata Integrity
+
+The gateway SHALL require modern HTTP clients to accept both
+`application/json` and `text/event-stream`, and SHALL validate
+`MCP-Protocol-Version`, `Mcp-Method`, and the conditionally required
+`Mcp-Name` header against the request body before dispatch. Encoded
+`Mcp-Name` values SHALL use the MCP Base64 sentinel format.
+
+#### Scenario: Accept media ranges are exact
+
+- **WHEN** `Accept` contains exact `application/json` and
+  `text/event-stream` media ranges, optionally with parameters
+- **THEN** the gateway SHALL continue modern request validation.
+- **WHEN** either media range is absent or only a prefix such as
+  `application/jsonx` or `text/event-streaming` is present
+- **THEN** the gateway SHALL return HTTP `400` with JSON-RPC code `-32600`
+- **AND** SHALL NOT execute a Forgejo operation.
+
+#### Scenario: Header and body agree
+
+- **WHEN** a modern `tools/call` request carries routing headers that match its
+  protocol version, method, and tool name
+- **THEN** the gateway SHALL continue to authentication and operation policy.
+
+#### Scenario: Header mismatch
+
+- **WHEN** a required routing header is absent, invalid, or differs from the
+  corresponding request-body value
+- **THEN** the gateway SHALL return HTTP `400` with JSON-RPC code `-32020`
+- **AND** SHALL NOT execute a Forgejo operation.
+
+#### Scenario: Unknown modern method
+
+- **WHEN** an otherwise valid modern request names an unsupported method
+- **THEN** the gateway SHALL return HTTP `404` with JSON-RPC code `-32601`.
+
+### Requirement: HTTP Origin Protection
+
+The gateway SHALL validate every supplied `Origin` header on `/mcp` against
+the configured public MCP resource origin.
+
+#### Scenario: Matching public origin
+
+- **WHEN** the caller supplies an `Origin` with the same scheme, host, and
+  effective port as the configured MCP resource
+- **THEN** the gateway SHALL continue request processing.
+
+#### Scenario: Untrusted origin
+
+- **WHEN** the supplied `Origin` is malformed, opaque, or differs from the
+  configured public MCP resource origin
+- **THEN** the gateway SHALL return HTTP `403`
+- **AND** SHALL NOT authenticate or execute the request.
+
+### Requirement: MCP Discovery And Private Caching
+
+The gateway SHALL implement `server/discover`. Discovery SHALL report the
+modern and supported legacy protocol versions, server identity, tool
+capability, instructions, and bounded cache metadata. Because `tools/list` is
+filtered by authenticated scopes, its cache scope SHALL be `private`.
+
+#### Scenario: Server discovery
+
+- **WHEN** an authenticated modern client invokes `server/discover`
+- **THEN** the gateway SHALL return `2026-07-28` and `2025-03-26` as supported
+  versions
+- **AND** SHALL advertise the tools capability without advertising unsupported
+  Tasks or Apps extensions.
+
+#### Scenario: Cache-aware tool discovery
+
+- **WHEN** an authenticated modern client invokes `tools/list`
+- **THEN** the gateway SHALL return only tools allowed by the caller scopes
+- **AND** SHALL return a finite `ttlMs` with `cacheScope` set to `private`.
+
+### Requirement: Bounded Legacy Compatibility
+
+The gateway SHALL retain the existing `2025-03-26` `initialize`,
+`notifications/initialized`, `ping`, `tools/list`, and `tools/call` behavior
+for callers that do not select modern per-request semantics. Legacy support
+SHALL NOT create a protocol session or weaken modern validation.
+
+#### Scenario: Legacy initialization
+
+- **WHEN** a legacy authenticated client invokes `initialize` without modern
+  per-request metadata
+- **THEN** the gateway SHALL return the `2025-03-26` compatibility contract
+- **AND** SHALL NOT issue or require an `Mcp-Session-Id`.
+
+#### Scenario: Modern initialization attempt
+
+- **WHEN** a client sends `initialize` using modern metadata and headers
+- **THEN** the gateway SHALL reject it as an unsupported modern method
+- **AND** SHALL preserve the stateless modern protocol boundary.
+
+### Requirement: MCP Schema And Observability Metadata
+
+Tool schemas SHALL use JSON Schema 2020-12 semantics without automatically
+dereferencing external `$ref` URIs. Modern request trace-context metadata SHALL
+be accepted only as bounded strings and SHALL remain non-authoritative for
+identity and policy decisions.
+
+#### Scenario: Trace metadata is present
+
+- **WHEN** `_meta` includes `traceparent`, `tracestate`, or `baggage`
+- **THEN** the gateway SHALL reject non-string or oversized values
+- **AND** SHALL NOT use those values to select a principal or authorize an
+  operation.
+
+#### Scenario: Tool schema discovery
+
+- **WHEN** a client lists tools
+- **THEN** each tool input schema SHALL declare the JSON Schema 2020-12 dialect
+- **AND** SHALL retain closed, bounded request properties.
+
 ### Requirement: Forgejo Patch Compatibility
 
 The gateway SHALL accept stable Forgejo releases whose semantic version has

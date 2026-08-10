@@ -6,6 +6,8 @@ The `1.x` line supports the pre-Forgejo-16 contract and ends at `1.3.1`. The
 Version `2.0.0` established and verified the Forgejo 16-only baseline. Version
 `3.0.1` accepts stable Forgejo `16.0.x` patches at or above the reviewed
 `16.0.0` baseline while rejecting other release lines and prereleases.
+`4.0.0` retains that Forgejo boundary and adopts final stateless MCP
+`2026-07-28`, with bounded `2025-03-26` initialization compatibility.
 `2.1.0` adds the bounded `get_branch_status` operation. Each new
 semantic operation is delivered alone as a minor release beginning with
 `2.1.0`. Compatible repairs use patch releases such as `2.2.1`. Work stops after

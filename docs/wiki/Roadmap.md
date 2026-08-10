@@ -1,17 +1,20 @@
 # Project Status
 
 The original Phase 0–3 roadmap is complete as a product-baseline plan. The
-gateway is on the stable `2.1.0` line; current capability and security posture
+gateway source is on the `4.0.0` line; current capability and security posture
 are documented in the pages linked below rather than repeated as historical
 phase prose.
 
-The `1.x` line is the pre-Forgejo-16 compatibility line. The current `2.x`
-line targets Forgejo `16.0.0` only, beginning with the compatibility baseline
-in `2.0.0` and then one reviewed semantic operation per later minor release. See the
+The `1.x` line is the pre-Forgejo-16 compatibility line. Release `4.0.0`
+supports stable Forgejo `16.0.x` and final stateless MCP `2026-07-28`, while
+retaining bounded `2025-03-26` initialization compatibility. See the
 [Forgejo 16 Release Plan](Forgejo-16-Release-Plan.md).
 
 ## Shipped
 
+- Stateless MCP `2026-07-28` request metadata, routing-header integrity,
+  discovery, private caching, JSON Schema 2020-12 declarations, and Origin
+  protection.
 - Keycloak authentication, explicit Keycloak-to-Forgejo principal mapping,
   policy enforcement, OAuth protected-resource metadata, and token-free audit
   events.

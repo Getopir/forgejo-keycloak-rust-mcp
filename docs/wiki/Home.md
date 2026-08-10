@@ -34,8 +34,9 @@ The canonical wiki source lives in `docs/wiki` in the repository. Hosted Forgejo
 
 ## Release
 
-Current public release: `2.1.0`.
+Current source release: `4.0.0`. Publication and deployment are verified as
+separate release operations.
 
-The `1.x` line is the pre-Forgejo-16 compatibility line. The current `2.x` line
-targets Forgejo `16.0.0` only and advances one reviewed semantic operation per
-later minor release.
+The `1.x` line is the pre-Forgejo-16 compatibility line. Release `4.0.0`
+supports stable Forgejo `16.0.x`, final stateless MCP `2026-07-28`, and a
+bounded `2025-03-26` client-migration profile.

@@ -22,7 +22,7 @@ Use environment variables or a deployment secret file outside the repository. Ne
 
 ## Forgejo 16 Compatibility
 
-Release `3.x` supports stable Forgejo `16.0.x` releases at or above the
+Release `4.x` supports stable Forgejo `16.0.x` releases at or above the
 reviewed `16.0.0` baseline. When the Forgejo base URL is configured, startup
 requests `/api/v1/version` without a user token. Build metadata such as
 `16.0.2+gitea-1.22.0` is accepted. Older versions, different major or minor

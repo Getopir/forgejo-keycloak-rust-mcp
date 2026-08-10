@@ -28,7 +28,7 @@
 
 ## Forgejo 16 Compatibility Check
 
-The `3.x` line supports stable Forgejo `16.0.x` releases at or above the
+The `4.x` line supports stable Forgejo `16.0.x` releases at or above the
 reviewed `16.0.0` baseline. When `--forgejo-url` is set, the daemon requests
 `<forgejo-url>/api/v1/version` before opening its listener. Build metadata such
 as `16.0.2+gitea-1.22.0` is accepted.

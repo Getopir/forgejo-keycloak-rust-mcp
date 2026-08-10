@@ -3,6 +3,11 @@
 Clean-room Rust MCP gateway for Forgejo with Keycloak identity and Forgejo ACL
 enforcement.
 
+Release `4.0.0` implements final stateless MCP `2026-07-28`, including
+`server/discover`, per-request protocol metadata, Streamable HTTP routing-header
+validation, private scope-aware discovery caching, and bounded legacy
+`2025-03-26` initialization compatibility.
+
 Keycloak authenticates the caller. The Rust gateway authorizes the requested
 operation class. Forgejo remains the final authority for repository and
 organization access.
