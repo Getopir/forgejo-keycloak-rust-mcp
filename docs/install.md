@@ -123,11 +123,9 @@ per-request headers and metadata.
 ## Roll Back To 3.0.1
 
 Stop the service, restore the backed-up `3.0.1` executable, and restart it with
-the unchanged configuration and state files. For a crates.io installation:
-
-```sh
-cargo install forgejo-keycloak-rust-mcp --version 3.0.1 --locked --force
-```
+the unchanged configuration and state files. Version `3.0.1` was not published
+to crates.io, so keep the verified pre-upgrade executable until the acceptance
+window closes; it is the supported rollback artifact.
 
 Confirm health, capability metadata, an expected denial, and an authorized
 read before restoring normal traffic. Rolling back the gateway does not roll

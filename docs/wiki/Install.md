@@ -68,12 +68,9 @@ reports the required and verified Forgejo versions. Then verify modern
 `2026-07-28` discovery, the documented negative protocol cases, an authorized
 read, and a legacy `2025-03-26` client canary.
 
-There is no state or configuration migration. To roll back, restore the
-`3.0.1` executable or run:
-
-```sh
-cargo install forgejo-keycloak-rust-mcp --version 3.0.1 --locked --force
-```
+There is no state or configuration migration. Version `3.0.1` was not
+published to crates.io, so keep the verified pre-upgrade executable until the
+acceptance window closes and restore that executable to roll back.
 
 Restart and repeat the health, capability, denial, and authorized-read checks.
 Rolling back the gateway does not roll back Forgejo.
