@@ -59,20 +59,18 @@ forgejo-keycloak-rust-mcpd \
 
 Keep Forgejo token values in runtime environment variables named by the principal map. Do not store token values in the map or in source control.
 
-## Upgrade And Rollback
+## Upgrade To 4.0.0 And Roll Back
 
-Before upgrading from `1.3.1`, upgrade Forgejo to `16.0.0` and verify its
+Confirm Forgejo is on the supported stable `16.0.x` line and verify its
 `/api/v1/version` response. Back up the gateway binary, service configuration,
-approval store, and audit log, install `2.1.0`, restart, and confirm `/health`
-reports the required and verified Forgejo versions. Then verify capabilities,
-an expected denial, and an authorized read.
+approval store, and audit log, install `4.0.0`, restart, and confirm `/health`
+reports the required and verified Forgejo versions. Then verify modern
+`2026-07-28` discovery, the documented negative protocol cases, an authorized
+read, and a legacy `2025-03-26` client canary.
 
-There is no state or configuration migration. To roll back, restore the
-`1.3.1` executable or run:
-
-```sh
-cargo install forgejo-keycloak-rust-mcp --version 1.3.1 --locked --force
-```
+There is no state or configuration migration. Version `3.0.1` was not
+published to crates.io, so keep the verified pre-upgrade executable until the
+acceptance window closes and restore that executable to roll back.
 
 Restart and repeat the health, capability, denial, and authorized-read checks.
 Rolling back the gateway does not roll back Forgejo.
