@@ -1,12 +1,21 @@
 # Features
 
 The completed `1.x` line is the compatibility line for Forgejo versions before
-`16.0.0`. The current `2.x` line targets Forgejo `16.0.0` only and enables one
-reviewed semantic operation per later minor release. See the
+`16.0.0`. Release `4.0.0` supports stable Forgejo `16.0.x` and final MCP
+`2026-07-28`; the historical `2.x` line introduced one reviewed semantic
+operation per minor release. See the
 [Forgejo 16 Release Plan](Forgejo-16-Release-Plan.md).
 
 When a Forgejo URL is configured, `2.1.0` verifies `/api/v1/version` before
 listening and exposes the required and verified versions in `/health`.
+
+## MCP Protocol
+
+- Stateless final MCP `2026-07-28` with per-request metadata.
+- Authenticated `server/discover` and private cache-aware `tools/list`.
+- Streamable HTTP routing-header, Accept, and Origin validation.
+- Bounded `2025-03-26` initialization compatibility without session IDs.
+- JSON Schema 2020-12 tool input declarations.
 
 ## Identity And Policy
 

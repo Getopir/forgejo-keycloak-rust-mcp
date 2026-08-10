@@ -13,6 +13,13 @@ Agents need structured Forgejo access without sharing a process-wide Forgejo tok
 - Use trusted reverse-proxy Forgejo API delegation as the preferred backend, with sudo/PAT fallback interfaces isolated and disabled by default.
 - Provide curated MCP tools first, then generated full API coverage after every endpoint is classified.
 - Provide deployment packaging for a blank Forgejo VM lab using local Keycloak.
+- Adopt the final MCP `2026-07-28` protocol as the primary stateless transport
+  contract while retaining bounded `2025-03-26` initialization compatibility.
+- Validate modern per-request metadata and Streamable HTTP routing headers
+  before dispatch so gateways and the application execute the same operation.
+- Expose `server/discover`, cache-aware discovery, and scope-private tool
+  discovery without adding optional Tasks or Apps extensions that this service
+  does not use.
 
 ## Source Inputs
 
@@ -30,3 +37,9 @@ Agents need structured Forgejo access without sharing a process-wide Forgejo tok
 - Every exposed operation has a risk class, required scope, output budget, and approval policy.
 - Audit records contain issuer, subject, OAuth client, operation, target, risk, decision, and no tokens or secrets.
 - The lab VM proves Keycloak human or agent token to Rust policy to mapped Forgejo ACL to audit event.
+- Modern MCP requests prove protocol version, capability, routing-header, and
+  origin validation before any Forgejo operation executes.
+- Legacy MCP clients can continue to use the existing initialization profile
+  without creating server-side protocol session state.
+- `server/discover` and `tools/list` return bounded cache metadata and server
+  identity; user-scope-filtered tool discovery is marked private.

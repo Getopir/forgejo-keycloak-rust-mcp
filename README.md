@@ -21,12 +21,16 @@ Clean-room Rust MCP gateway for Forgejo with Keycloak identity and Forgejo ACL e
 | `1.x` through `1.3.1` | Forgejo versions before `16.0.0` |
 | `2.x` starting with `2.0.0` | Forgejo `16.0.0` only |
 | `3.x` starting with `3.0.1` | Stable Forgejo `16.0.x` patch releases |
+| `4.x` starting with `4.0.0` | Stable Forgejo `16.0.x`; MCP `2026-07-28` with bounded `2025-03-26` compatibility |
 
+Version `4.0.0` makes final MCP `2026-07-28` the primary stateless protocol,
+adds `server/discover` and Streamable HTTP metadata validation, and retains the
+existing `2025-03-26` initialization profile for migration compatibility.
 Version `3.0.1` accepts stable Forgejo `16.0.x` security and bug-fix patches.
 Version `3.0.0` adds bounded source/check/action reads and approval-backed
 source, pull-request, branch, and repository lifecycle writes. Version `2.1.0`
 verifies the configured Forgejo server through
-`/api/v1/version` before listening. The `3.x` line requires the reviewed
+`/api/v1/version` before listening. The `4.x` line requires the reviewed
 `16.0.0` semantic baseline or a later stable `16.0.x` patch and accepts Forgejo
 build metadata such as `16.0.2+gitea-1.22.0`.
 
@@ -58,11 +62,18 @@ This project does not copy or translate GPL implementation code from other Forge
 
 ## Current Scope
 
-`3.0.0` adds a governed end-to-end source workflow. The stable release line
+`4.0.0` adds the stateless MCP `2026-07-28` protocol boundary to the governed
+end-to-end source workflow. The stable release line
 includes:
 
 - Validates Keycloak-issued bearer tokens with issuer, audience, expiry, and JWKS checks.
 - Serves OAuth protected-resource metadata for MCP clients.
+- Processes modern MCP requests without a handshake using required per-request
+  protocol and capability metadata.
+- Validates `MCP-Protocol-Version`, `Mcp-Method`, conditional `Mcp-Name`,
+  `Accept`, and supplied `Origin` headers before operation dispatch.
+- Exposes authenticated `server/discover` and private, cache-aware
+  scope-filtered `tools/list` responses.
 - Adds `--tls` and `--ssl` HTTPS setup guards for deployments where Forgejo or the MCP public route is served over HTTPS.
 - Provides a deterministic operation policy registry.
 - Emits structured audit records without tokens or secret values.
@@ -182,8 +193,12 @@ forgejo-keycloak-rust-mcpd
 - `GET /capabilities`
 - `POST /mcp`
 
-`POST /mcp` requires `Authorization: Bearer <keycloak access token>`. It accepts
-standard MCP JSON-RPC (`initialize`, `ping`, `tools/list`, and `tools/call`).
+`POST /mcp` requires `Authorization: Bearer <keycloak access token>`. Its
+primary protocol is stateless MCP `2026-07-28` (`server/discover`, `ping`,
+`tools/list`, and `tools/call`). Modern requests carry protocol metadata in
+`params._meta` and matching Streamable HTTP headers on every call. The legacy
+`2025-03-26` `initialize` and `notifications/initialized` profile remains
+available for migration compatibility without server-issued session IDs.
 `tools/list` is filtered to the scopes in the validated token, and
 `tools/call` executes the same policy, principal mapping, Forgejo ACL,
 approval, response-bound, rate-limit, and audit path as the compatibility API.
@@ -225,6 +240,7 @@ curl -sS \
 - [Codeberg Publishing](docs/codeberg-publishing.md)
 - [Crates.io Publishing](docs/crates-io-publishing.md)
 - [Promotion Checklist](docs/promotion/README.md)
+- [Release Notes 4.0.0](docs/release-notes/4.0.0.md)
 - [Release Notes 3.0.0](docs/release-notes/3.0.0.md)
 - [Release Notes 2.2.1](docs/release-notes/2.2.1.md)
 - [Release Notes 2.1.0](docs/release-notes/2.1.0.md)

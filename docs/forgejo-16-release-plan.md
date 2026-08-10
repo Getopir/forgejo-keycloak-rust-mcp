@@ -32,6 +32,12 @@ source workflow. The `2.x` one-operation-per-minor rule remains the history and
 maintenance rule for the `2.x` line; it is not used to mislabel the intentional
 `3.0.0` surface expansion as a patch.
 
+Version `4.0.0` is a separately reviewed protocol-boundary release. It keeps
+the stable Forgejo `16.0.x` compatibility contract and governed operation
+surface while adopting final MCP `2026-07-28` as the primary stateless
+protocol. Its `2025-03-26` initialization behavior is a bounded migration
+profile, not a second authorization or operation implementation.
+
 ## Semantic Operation Contract
 
 Every new operation must satisfy all of these requirements before release:

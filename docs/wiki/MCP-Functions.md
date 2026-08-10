@@ -1,6 +1,7 @@
 # MCP Functions
 
-Release `3.0.0` targets Forgejo `16.0.0` only. When a Forgejo URL is configured,
+Release `4.0.0` targets stable Forgejo `16.0.x` and final MCP `2026-07-28`.
+When a Forgejo URL is configured,
 the daemon verifies `/api/v1/version` before listening. `GET /health` reports
 both `required_forgejo_version` and `verified_forgejo_version`.
 
@@ -12,11 +13,20 @@ The current release exposes:
 - `GET /capabilities`
 - `POST /mcp`
 
-`POST /mcp` speaks standard MCP JSON-RPC and supports `initialize`,
-`notifications/initialized`, `ping`, `tools/list`, and `tools/call`. Discovery
-is scope-filtered. Calls reuse the existing Keycloak principal mapping, policy,
-Forgejo ACL, approval, bounded-response, rate-limit, and audit path. The legacy
-typed `{"operation":"..."}` request remains supported for existing scripts.
+`POST /mcp` uses stateless MCP `2026-07-28` and supports `server/discover`,
+`ping`, `tools/list`, and `tools/call`. Each request carries protocol version
+and client capabilities in `params._meta`, plus matching
+`MCP-Protocol-Version`, `Mcp-Method`, and conditional `Mcp-Name` headers.
+Modern clients must accept both JSON and SSE responses. Discovery is
+scope-filtered, private, and cache-aware. Supplied browser origins must match
+the configured MCP resource origin.
+
+The bounded `2025-03-26` compatibility profile retains `initialize`,
+`notifications/initialized`, `ping`, `tools/list`, and `tools/call` without
+server-issued session IDs. Calls in both profiles reuse the existing Keycloak
+principal mapping, policy, Forgejo ACL, approval, bounded-response, rate-limit,
+and audit path. The legacy typed `{"operation":"..."}` request remains
+supported for existing scripts.
 
 The endpoint validates the token and evaluates policy for these registered operations:
 
@@ -111,7 +121,16 @@ Resource summaries include stable `forgejo://...` resource URIs. Examples:
 - `forgejo://notification/123`
 - `forgejo://wiki-page/GetOpir/forgejo-keycloak-rust-mcp/Home`
 
-High-risk mutations such as repository deletion and admin actions require approval and remain disabled. The stable `2.1.0` release supports bounded branch-status readback, per-agent admission control, pull-request diff inspection, evidence-backed review submission, additive issue creation, atomic approval consumption for approval-backed mutations, pull-request creation with normalized readback, pull-request merge with status-context reporting, stale no-diff PR closure, release creation, approval-backed wiki publication, bounded outbound Forgejo requests, safe credential-reference status, generated API classification coverage, capability discovery, Forgejo 16 startup verification, and HTTPS setup guards while keeping non-reviewed generated endpoints disabled.
+High-risk mutations such as repository deletion require explicit reviewed policy
+and approval; unrelated administrator operations remain disabled. Release
+`4.0.0` supports stateless MCP `2026-07-28`, bounded branch-status readback,
+per-agent admission control, pull-request diff inspection, evidence-backed
+review submission, additive issue creation, atomic approval consumption,
+normalized PR readback, merge status reporting, stale no-diff PR closure,
+release creation, approval-backed wiki publication, bounded outbound Forgejo
+requests, safe credential-reference status, generated API classification,
+Forgejo 16 startup verification, and HTTPS setup guards while keeping
+non-reviewed generated endpoints disabled.
 
 For pull-request merge readiness, `skipped` Forgejo contexts are terminal and non-blocking. Pending, error, and failure contexts remain blocking, so event-specific workflows can skip an inapplicable job without weakening required checks.
 

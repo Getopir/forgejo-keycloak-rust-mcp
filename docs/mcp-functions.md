@@ -1,6 +1,8 @@
 # MCP Functions
 
-`3.0.0` exposes a hardened, curated MCP endpoint for Forgejo `16.0.0`, including bounded source/check/action reads and approval-backed source, PR, branch, and repository lifecycle writes.
+`4.0.0` exposes a hardened, curated MCP endpoint for stable Forgejo `16.0.x`
+using final MCP `2026-07-28`. It includes bounded source/check/action reads and
+approval-backed source, PR, branch, and repository lifecycle writes.
 
 Merge readiness treats Forgejo `skipped` contexts as terminal and non-blocking. This permits event-specific workflows where, for example, a push-only job is intentionally skipped on a pull-request run, while pending, error, and failure contexts continue to block the merge.
 
@@ -72,13 +74,27 @@ This endpoint does not expose secrets and does not prove access to Forgejo data.
 
 ### `POST /mcp`
 
-The primary protocol is standard MCP JSON-RPC. The protected endpoint supports:
+The primary protocol is stateless MCP `2026-07-28` JSON-RPC. The protected
+endpoint supports:
 
-- `initialize`
-- `notifications/initialized`
+- `server/discover`
 - `ping`
 - `tools/list`
 - `tools/call`
+
+Every modern request is a self-contained HTTP POST and must include:
+
+- `Accept: application/json, text/event-stream`
+- `MCP-Protocol-Version: 2026-07-28`
+- `Mcp-Method` matching the JSON-RPC `method`
+- `Mcp-Name` matching `params.name` for `tools/call`
+- `params._meta.io.modelcontextprotocol/protocolVersion`
+- `params._meta.io.modelcontextprotocol/clientCapabilities`
+
+The gateway returns `-32020` for missing or mismatched routing headers,
+`-32022` for unsupported versions, and `-32602` for malformed per-request
+metadata. Unknown modern methods return HTTP `404` with `-32601`. A supplied
+`Origin` must match the configured public MCP resource origin.
 
 Every request is authenticated. `tools/list` returns only operations allowed by
 the validated Keycloak token's scopes. Tool arguments never accept an
@@ -87,18 +103,46 @@ the validated Keycloak token's scopes. Tool arguments never accept an
 approval, rate-limit, response-bound, and audit implementation as the typed
 operation API.
 
-Example discovery request:
+Example server discovery request:
+
+```http
+POST /mcp HTTP/1.1
+Authorization: Bearer <keycloak-access-token>
+Accept: application/json, text/event-stream
+Content-Type: application/json
+MCP-Protocol-Version: 2026-07-28
+Mcp-Method: server/discover
+```
 
 ```json
 {
   "jsonrpc": "2.0",
   "id": 1,
-  "method": "tools/list",
-  "params": {}
+  "method": "server/discover",
+  "params": {
+    "_meta": {
+      "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+      "io.modelcontextprotocol/clientInfo": {
+        "name": "example-client",
+        "version": "1.0.0"
+      },
+      "io.modelcontextprotocol/clientCapabilities": {}
+    }
+  }
 }
 ```
 
 Example tool call:
+
+```http
+POST /mcp HTTP/1.1
+Authorization: Bearer <keycloak-access-token>
+Accept: application/json, text/event-stream
+Content-Type: application/json
+MCP-Protocol-Version: 2026-07-28
+Mcp-Method: tools/call
+Mcp-Name: list_repository_metadata
+```
 
 ```json
 {
@@ -109,10 +153,26 @@ Example tool call:
     "name": "list_repository_metadata",
     "arguments": {
       "target": "owner/repository"
+    },
+    "_meta": {
+      "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+      "io.modelcontextprotocol/clientCapabilities": {}
     }
   }
 }
 ```
+
+`server/discover` reports support for `2026-07-28` and the bounded legacy
+`2025-03-26` compatibility profile. Discovery and scope-filtered `tools/list`
+return a finite `ttlMs` and `cacheScope: "private"`. Modern results include
+`resultType: "complete"` and
+`_meta.io.modelcontextprotocol/serverInfo`. Tool input schemas declare JSON
+Schema 2020-12 and never dereference external `$ref` URIs.
+
+For existing clients, `initialize`, `notifications/initialized`, `ping`,
+`tools/list`, and `tools/call` remain available under the `2025-03-26`
+compatibility profile when the request does not select modern metadata/header
+semantics. This profile does not issue or require `Mcp-Session-Id`.
 
 Successful and denied operation responses are returned in standard MCP
 `content`, `structuredContent`, and `isError` fields. Authentication failures

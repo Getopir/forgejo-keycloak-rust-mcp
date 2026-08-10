@@ -9,6 +9,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
 use axum::{Router, serve};
+use base64::Engine;
 use clap::Parser;
 use forgejo::{
     BranchTarget, CreateBranchOptions, CreateIssueOptions, CreatePullRequestOptions,
@@ -31,6 +32,11 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 static AUDIT_SINK: OnceLock<JsonlAuditSink> = OnceLock::new();
+
+const MODERN_MCP_PROTOCOL_VERSION: &str = "2026-07-28";
+const LEGACY_MCP_PROTOCOL_VERSION: &str = "2025-03-26";
+const MCP_DISCOVERY_TTL_MS: u64 = 300_000;
+const MAX_TRACE_METADATA_BYTES: usize = 8_192;
 
 mod approval;
 mod forgejo;
@@ -216,6 +222,13 @@ struct JsonRpcRequest {
     method: String,
     #[serde(default)]
     params: Option<serde_json::Value>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ModernProtocolError {
+    code: i64,
+    message: String,
+    data: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -438,6 +451,9 @@ async fn mcp_handler(
     headers: HeaderMap,
     Json(body): Json<serde_json::Value>,
 ) -> Response {
+    if let Err(message) = validate_origin(&state.resource, &headers) {
+        return json_rpc_error(None, StatusCode::FORBIDDEN, -32600, message);
+    }
     if body.get("jsonrpc").is_some() || body.get("method").is_some() {
         return json_rpc_handler(state, headers, body).await;
     }
@@ -459,7 +475,7 @@ async fn json_rpc_handler(
     headers: HeaderMap,
     body: serde_json::Value,
 ) -> Response {
-    let request = match serde_json::from_value::<JsonRpcRequest>(body) {
+    let request = match serde_json::from_value::<JsonRpcRequest>(body.clone()) {
         Ok(request) => request,
         Err(err) => {
             return json_rpc_error(
@@ -483,15 +499,19 @@ async fn json_rpc_handler(
         Ok(principal) => principal,
         Err(response) => return *response,
     };
-    if request.method == "notifications/initialized" {
+    let modern = is_modern_request(&headers, &body);
+    if modern && let Err(error) = validate_modern_http_request(&headers, &body, &request) {
+        return modern_protocol_error(request.id, error);
+    }
+    if !modern && request.method == "notifications/initialized" {
         return StatusCode::ACCEPTED.into_response();
     }
     let id = request.id;
     match request.method.as_str() {
-        "initialize" => json_rpc_result(
+        "initialize" if !modern => json_rpc_result(
             id,
             serde_json::json!({
-                "protocolVersion": "2025-03-26",
+                "protocolVersion": LEGACY_MCP_PROTOCOL_VERSION,
                 "capabilities": {
                     "tools": {
                         "listChanged": false
@@ -503,7 +523,30 @@ async fn json_rpc_handler(
                 }
             }),
         ),
+        "server/discover" if modern => modern_json_rpc_result(
+            id,
+            serde_json::json!({
+                "supportedVersions": [MODERN_MCP_PROTOCOL_VERSION, LEGACY_MCP_PROTOCOL_VERSION],
+                "capabilities": {
+                    "tools": {
+                        "listChanged": false
+                    }
+                },
+                "instructions": "Authenticated, policy-governed Forgejo operations. Tool availability is filtered to the caller's Keycloak scopes; Forgejo remains the final repository authorization authority.",
+                "ttlMs": MCP_DISCOVERY_TTL_MS,
+                "cacheScope": "private"
+            }),
+        ),
+        "ping" if modern => modern_json_rpc_result(id, serde_json::json!({})),
         "ping" => json_rpc_result(id, serde_json::json!({})),
+        "tools/list" if modern => modern_json_rpc_result(
+            id,
+            serde_json::json!({
+                "tools": mcp_tool_descriptors(&state.registry, &principal.scopes),
+                "ttlMs": MCP_DISCOVERY_TTL_MS,
+                "cacheScope": "private"
+            }),
+        ),
         "tools/list" => json_rpc_result(
             id,
             serde_json::json!({
@@ -529,15 +572,231 @@ async fn json_rpc_handler(
                 Err(err) => return json_rpc_error(id, StatusCode::OK, -32602, err),
             };
             let response = execute_mcp_operation(state, headers, operation).await;
-            wrap_operation_response(id, response).await
+            wrap_operation_response(id, response, modern).await
         }
         _ => json_rpc_error(
             id,
-            StatusCode::OK,
+            if modern {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::OK
+            },
             -32601,
             format!("method not found: {}", request.method),
         ),
     }
+}
+
+fn validate_origin(resource: &str, headers: &HeaderMap) -> Result<(), String> {
+    let Some(origin) = headers.get(header::ORIGIN) else {
+        return Ok(());
+    };
+    let origin = origin
+        .to_str()
+        .map_err(|_| "Origin header must be valid ASCII".to_string())?;
+    let resource_url = reqwest::Url::parse(resource)
+        .map_err(|_| "configured MCP resource URL is invalid".to_string())?;
+    let origin_url = reqwest::Url::parse(origin)
+        .map_err(|_| "Origin header is not a valid origin URL".to_string())?;
+    if origin_url.username().is_empty()
+        && origin_url.password().is_none()
+        && origin_url.path() == "/"
+        && origin_url.query().is_none()
+        && origin_url.fragment().is_none()
+        && origin_url.origin() == resource_url.origin()
+    {
+        Ok(())
+    } else {
+        Err("Origin header is not allowed for this MCP resource".to_string())
+    }
+}
+
+fn is_modern_request(headers: &HeaderMap, body: &serde_json::Value) -> bool {
+    let has_modern_meta = body
+        .pointer("/params/_meta")
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(|meta| {
+            meta.contains_key("io.modelcontextprotocol/protocolVersion")
+                || meta.contains_key("io.modelcontextprotocol/clientCapabilities")
+                || meta.contains_key("io.modelcontextprotocol/clientInfo")
+        });
+    let protocol_selects_modern = headers
+        .get("mcp-protocol-version")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|version| version != LEGACY_MCP_PROTOCOL_VERSION);
+    has_modern_meta || headers.contains_key("mcp-method") || protocol_selects_modern
+}
+
+fn validate_modern_http_request(
+    headers: &HeaderMap,
+    body: &serde_json::Value,
+    request: &JsonRpcRequest,
+) -> Result<(), ModernProtocolError> {
+    let invalid_params = |message: &str| ModernProtocolError {
+        code: -32602,
+        message: message.to_string(),
+        data: None,
+    };
+    let header_mismatch = |message: String| ModernProtocolError {
+        code: -32020,
+        message,
+        data: None,
+    };
+    let invalid_request = |message: String| ModernProtocolError {
+        code: -32600,
+        message,
+        data: None,
+    };
+
+    let accept = required_header(headers, header::ACCEPT.as_str()).map_err(&invalid_request)?;
+    if !accept
+        .split(',')
+        .map(str::trim)
+        .any(|value| value.starts_with("application/json"))
+        || !accept
+            .split(',')
+            .map(str::trim)
+            .any(|value| value.starts_with("text/event-stream"))
+    {
+        return Err(invalid_request(
+            "Accept header must include application/json and text/event-stream".to_string(),
+        ));
+    }
+
+    let meta = body
+        .pointer("/params/_meta")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| invalid_params("modern MCP requests require params._meta"))?;
+    let protocol_version = meta
+        .get("io.modelcontextprotocol/protocolVersion")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| {
+            invalid_params("params._meta.io.modelcontextprotocol/protocolVersion must be a string")
+        })?;
+    if !meta
+        .get("io.modelcontextprotocol/clientCapabilities")
+        .is_some_and(serde_json::Value::is_object)
+    {
+        return Err(invalid_params(
+            "params._meta.io.modelcontextprotocol/clientCapabilities must be an object",
+        ));
+    }
+    if let Some(client_info) = meta.get("io.modelcontextprotocol/clientInfo") {
+        let valid = client_info.as_object().is_some_and(|info| {
+            info.get("name")
+                .and_then(serde_json::Value::as_str)
+                .is_some()
+                && info
+                    .get("version")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some()
+        });
+        if !valid {
+            return Err(invalid_params(
+                "params._meta.io.modelcontextprotocol/clientInfo must contain string name and version fields",
+            ));
+        }
+    }
+    for key in ["traceparent", "tracestate", "baggage"] {
+        if let Some(value) = meta.get(key) {
+            let Some(value) = value.as_str() else {
+                return Err(invalid_params("trace context metadata must be a string"));
+            };
+            if value.len() > MAX_TRACE_METADATA_BYTES {
+                return Err(invalid_params(
+                    "trace context metadata exceeds the server bound",
+                ));
+            }
+        }
+    }
+
+    let protocol_header =
+        required_header(headers, "mcp-protocol-version").map_err(&header_mismatch)?;
+    if protocol_header != protocol_version {
+        return Err(header_mismatch(format!(
+            "Header mismatch: MCP-Protocol-Version header value '{protocol_header}' does not match body value '{protocol_version}'"
+        )));
+    }
+    if protocol_version != MODERN_MCP_PROTOCOL_VERSION {
+        return Err(ModernProtocolError {
+            code: -32022,
+            message: "Unsupported protocol version".to_string(),
+            data: Some(serde_json::json!({
+                "supported": [MODERN_MCP_PROTOCOL_VERSION, LEGACY_MCP_PROTOCOL_VERSION],
+                "requested": protocol_version
+            })),
+        });
+    }
+
+    let method_header = required_header(headers, "mcp-method").map_err(&header_mismatch)?;
+    if method_header != request.method {
+        return Err(header_mismatch(format!(
+            "Header mismatch: Mcp-Method header value '{method_header}' does not match body value '{}'",
+            request.method
+        )));
+    }
+
+    let name_pointer = match request.method.as_str() {
+        "tools/call" | "prompts/get" => Some("/params/name"),
+        "resources/read" => Some("/params/uri"),
+        _ => None,
+    };
+    if let Some(pointer) = name_pointer {
+        let body_name = body
+            .pointer(pointer)
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| invalid_params("request name or URI must be a string"))?;
+        let encoded_header = required_header(headers, "mcp-name").map_err(&header_mismatch)?;
+        let header_name = decode_mcp_header_value(encoded_header).map_err(&header_mismatch)?;
+        if header_name != body_name {
+            return Err(header_mismatch(format!(
+                "Header mismatch: Mcp-Name header value '{header_name}' does not match body value '{body_name}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn required_header<'a>(headers: &'a HeaderMap, name: &str) -> Result<&'a str, String> {
+    headers
+        .get(name)
+        .ok_or_else(|| format!("required {name} header is missing"))?
+        .to_str()
+        .map_err(|_| format!("{name} header is not valid ASCII"))
+}
+
+fn decode_mcp_header_value(value: &str) -> Result<String, String> {
+    if let Some(encoded) = value
+        .strip_prefix("=?base64?")
+        .and_then(|value| value.strip_suffix("?="))
+    {
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .map_err(|_| "Mcp-Name header contains invalid Base64 sentinel data".to_string())?;
+        String::from_utf8(decoded)
+            .map_err(|_| "Mcp-Name header Base64 data is not UTF-8".to_string())
+    } else {
+        Ok(value.to_string())
+    }
+}
+
+fn modern_protocol_error(id: Option<serde_json::Value>, error: ModernProtocolError) -> Response {
+    let mut error_value = serde_json::json!({
+        "code": error.code,
+        "message": error.message
+    });
+    if let Some(data) = error.data {
+        error_value["data"] = data;
+    }
+    (
+        StatusCode::BAD_REQUEST,
+        Json(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": error_value
+        })),
+    )
+        .into_response()
 }
 
 fn authenticate_mcp_request(
@@ -598,6 +857,7 @@ fn mcp_tool_descriptors(
                 "name": operation.name,
                 "description": operation.description,
                 "inputSchema": {
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
                     "type": "object",
                     "additionalProperties": false,
                     "properties": {
@@ -667,7 +927,11 @@ fn mcp_operation_from_tool_call(params: ToolsCallParams) -> Result<McpProbeReque
         .map_err(|err| format!("invalid tool arguments: {err}"))
 }
 
-async fn wrap_operation_response(id: Option<serde_json::Value>, response: Response) -> Response {
+async fn wrap_operation_response(
+    id: Option<serde_json::Value>,
+    response: Response,
+    modern: bool,
+) -> Response {
     let status = response.status();
     let body = match to_bytes(response.into_body(), 1_048_576).await {
         Ok(body) => body,
@@ -702,17 +966,43 @@ async fn wrap_operation_response(id: Option<serde_json::Value>, response: Respon
             .into_response();
     }
     let text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
-    json_rpc_result(
-        id,
-        serde_json::json!({
-            "content": [{
-                "type": "text",
-                "text": text
-            }],
-            "structuredContent": payload,
-            "isError": !status.is_success()
-        }),
-    )
+    let result = serde_json::json!({
+        "content": [{
+            "type": "text",
+            "text": text
+        }],
+        "structuredContent": payload,
+        "isError": !status.is_success()
+    });
+    if modern {
+        modern_json_rpc_result(id, result)
+    } else {
+        json_rpc_result(id, result)
+    }
+}
+
+fn modern_json_rpc_result(
+    id: Option<serde_json::Value>,
+    mut result: serde_json::Value,
+) -> Response<Body> {
+    if let Some(result) = result.as_object_mut() {
+        result
+            .entry("resultType")
+            .or_insert_with(|| serde_json::Value::String("complete".to_string()));
+        let meta = result
+            .entry("_meta")
+            .or_insert_with(|| serde_json::json!({}));
+        if let Some(meta) = meta.as_object_mut() {
+            meta.insert(
+                "io.modelcontextprotocol/serverInfo".to_string(),
+                serde_json::json!({
+                    "name": "forgejo-keycloak-rust-mcp",
+                    "version": env!("CARGO_PKG_VERSION")
+                }),
+            );
+        }
+    }
+    json_rpc_result(id, result)
 }
 
 fn json_rpc_result(id: Option<serde_json::Value>, result: serde_json::Value) -> Response<Body> {
@@ -4086,16 +4376,18 @@ fn error_response(status: StatusCode, request_id: Uuid, error: &str) -> axum::re
 #[cfg(test)]
 mod tests {
     use super::{
-        AppState, McpProbeRequest, ToolsCallParams, branch_status_request_error,
-        execute_mcp_operation_for_principal, mcp_operation_from_tool_call, mcp_tool_descriptors,
-        policy_decision_for_request, validate_forgejo_timeout_config, validate_rate_limit_config,
+        AppState, JsonRpcRequest, LEGACY_MCP_PROTOCOL_VERSION, MODERN_MCP_PROTOCOL_VERSION,
+        McpProbeRequest, ToolsCallParams, branch_status_request_error,
+        execute_mcp_operation_for_principal, is_modern_request, mcp_operation_from_tool_call,
+        mcp_tool_descriptors, policy_decision_for_request, validate_forgejo_timeout_config,
+        validate_modern_http_request, validate_origin, validate_rate_limit_config,
         validate_tls_urls,
     };
     use crate::forgejo::ForgejoClient;
     use crate::principal::{PrincipalMapper, TrustedHeaderConfig};
     use crate::rate_limit::AgentRateLimiter;
     use axum::body::to_bytes;
-    use axum::http::StatusCode;
+    use axum::http::{HeaderMap, StatusCode, header};
     use identity::Principal;
     use policy::OperationRegistry;
     use std::collections::BTreeSet;
@@ -4319,6 +4611,125 @@ mod tests {
                 .and_then(|value| value.as_bool())
                 == Some(false)
         }));
+        assert!(tools.iter().all(|tool| {
+            tool.pointer("/inputSchema/$schema")
+                .and_then(|value| value.as_str())
+                == Some("https://json-schema.org/draft/2020-12/schema")
+        }));
+    }
+
+    fn modern_tool_call() -> (HeaderMap, serde_json::Value, JsonRpcRequest) {
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "gateway_probe",
+                "arguments": {},
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": MODERN_MCP_PROTOCOL_VERSION,
+                    "io.modelcontextprotocol/clientInfo": {
+                        "name": "test-client",
+                        "version": "1.0.0"
+                    },
+                    "io.modelcontextprotocol/clientCapabilities": {},
+                    "traceparent": "00-0af7651916cd43dd8448eb211c80319c-00f067aa0ba902b7-01"
+                }
+            }
+        });
+        let request = serde_json::from_value(body.clone()).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::ACCEPT,
+            "application/json, text/event-stream".parse().unwrap(),
+        );
+        headers.insert(
+            "mcp-protocol-version",
+            MODERN_MCP_PROTOCOL_VERSION.parse().unwrap(),
+        );
+        headers.insert("mcp-method", "tools/call".parse().unwrap());
+        headers.insert("mcp-name", "gateway_probe".parse().unwrap());
+        (headers, body, request)
+    }
+
+    #[test]
+    fn modern_mcp_request_requires_matching_metadata_and_headers() {
+        let (headers, body, request) = modern_tool_call();
+        assert!(is_modern_request(&headers, &body));
+        assert!(validate_modern_http_request(&headers, &body, &request).is_ok());
+
+        let mut missing = headers.clone();
+        missing.remove("mcp-method");
+        let error = validate_modern_http_request(&missing, &body, &request).unwrap_err();
+        assert_eq!(error.code, -32020);
+
+        let mut mismatch = headers;
+        mismatch.insert("mcp-name", "delete_repository".parse().unwrap());
+        let error = validate_modern_http_request(&mismatch, &body, &request).unwrap_err();
+        assert_eq!(error.code, -32020);
+        assert!(error.message.contains("does not match"));
+    }
+
+    #[test]
+    fn legacy_protocol_header_does_not_select_modern_semantics() {
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/list",
+            "params": {}
+        });
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "mcp-protocol-version",
+            LEGACY_MCP_PROTOCOL_VERSION.parse().unwrap(),
+        );
+        assert!(!is_modern_request(&headers, &body));
+    }
+
+    #[test]
+    fn modern_mcp_request_rejects_missing_capabilities_and_unknown_version() {
+        let (headers, mut body, request) = modern_tool_call();
+        body.pointer_mut("/params/_meta")
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove("io.modelcontextprotocol/clientCapabilities");
+        let error = validate_modern_http_request(&headers, &body, &request).unwrap_err();
+        assert_eq!(error.code, -32602);
+
+        let (mut headers, mut body, request) = modern_tool_call();
+        headers.insert("mcp-protocol-version", "2099-01-01".parse().unwrap());
+        if let Some(value) =
+            body.pointer_mut("/params/_meta/io.modelcontextprotocol~1protocolVersion")
+        {
+            *value = serde_json::Value::String("2099-01-01".to_string());
+        }
+        let error = validate_modern_http_request(&headers, &body, &request).unwrap_err();
+        assert_eq!(error.code, -32022);
+        assert_eq!(
+            error.data.unwrap()["supported"],
+            serde_json::json!([MODERN_MCP_PROTOCOL_VERSION, LEGACY_MCP_PROTOCOL_VERSION])
+        );
+    }
+
+    #[test]
+    fn modern_mcp_name_supports_base64_sentinel_encoding() {
+        let (mut headers, body, request) = modern_tool_call();
+        headers.insert(
+            "mcp-name",
+            "=?base64?Z2F0ZXdheV9wcm9iZQ==?=".parse().unwrap(),
+        );
+        assert!(validate_modern_http_request(&headers, &body, &request).is_ok());
+    }
+
+    #[test]
+    fn mcp_origin_must_match_configured_resource_origin() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::ORIGIN, "https://mcp.example.org".parse().unwrap());
+        assert!(validate_origin("https://mcp.example.org/mcp", &headers).is_ok());
+
+        headers.insert(header::ORIGIN, "https://attacker.example".parse().unwrap());
+        assert!(validate_origin("https://mcp.example.org/mcp", &headers).is_err());
     }
 
     #[test]
