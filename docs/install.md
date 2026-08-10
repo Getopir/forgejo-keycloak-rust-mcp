@@ -103,28 +103,30 @@ WantedBy=multi-user.target
 
 Keep `/etc/forgejo-mcpd/forgejo-mcpd.env` out of source control.
 
-## Upgrade From 1.3.1
+## Upgrade To 4.0.0
 
-1. Upgrade the Forgejo server to `16.0.0` and confirm
-   `GET /api/v1/version` reports `16.0.0` with optional build metadata.
+1. Confirm Forgejo is on the supported stable `16.0.x` line and
+   `GET /api/v1/version` reports a version at or above `16.0.0`.
 2. Back up the gateway executable, service unit, non-secret configuration,
    approval store, and audit log according to their retention policies.
-3. Install `forgejo-keycloak-rust-mcp` `2.1.0` and restart the service.
+3. Install `forgejo-keycloak-rust-mcp` `4.0.0` and restart the service.
 4. Confirm `/health` reports `required_forgejo_version` as `16.0.0` and a
    non-null matching `verified_forgejo_version`.
-5. Verify capability metadata, one expected denial, and one authorized
-   read-only Forgejo operation before enabling normal traffic.
+5. Verify modern `2026-07-28` discovery, one authorized read, and the documented
+   negative protocol cases. Also run a legacy `2025-03-26` client canary before
+   enabling normal traffic.
 
-There is no configuration or state-file migration. The breaking change is the
-Forgejo server compatibility boundary.
+There is no configuration or state-file migration. Existing clients may remain
+on the bounded `2025-03-26` profile while their transport adopts the modern
+per-request headers and metadata.
 
-## Roll Back To 1.3.1
+## Roll Back To 3.0.1
 
-Stop the service, restore the backed-up `1.3.1` executable, and restart it with
+Stop the service, restore the backed-up `3.0.1` executable, and restart it with
 the unchanged configuration and state files. For a crates.io installation:
 
 ```sh
-cargo install forgejo-keycloak-rust-mcp --version 1.3.1 --locked --force
+cargo install forgejo-keycloak-rust-mcp --version 3.0.1 --locked --force
 ```
 
 Confirm health, capability metadata, an expected denial, and an authorized
