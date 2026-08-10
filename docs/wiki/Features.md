@@ -49,7 +49,7 @@ listening and exposes the required and verified versions in `/health`.
 - `create_release`
 - `merge_pull_request`
 
-Pull-request reviewers use `forgejo:pr:review` for `COMMENT` and
+Pull-request reviewers use the provisioned `forgejo:pr:write` for `COMMENT` and
 `REQUEST_CHANGES`. Only an `APPROVED` verdict requires
 `forgejo:approval:grant`; review submission itself is not routed through
 `create_approval`.

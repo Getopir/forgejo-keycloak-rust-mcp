@@ -81,9 +81,10 @@ With a valid token, test these operation decisions:
 | `gateway_probe` | no `forgejo:repo:read` | `403 allowed=false` |
 | `get_branch_status` | `forgejo:repo:read` | `200 allowed=true approval_required=false` |
 | `get_branch_status` | no `forgejo:repo:read` | `403 allowed=false` before Forgejo access |
-| `submit_pull_request_review` with `COMMENT` or `REQUEST_CHANGES` | `forgejo:pr:review` | `200 allowed=true approval_required=false` |
-| `submit_pull_request_review` with `APPROVED` | only `forgejo:pr:review` | `403 allowed=false`; approval authority is not implied |
+| `submit_pull_request_review` with `COMMENT` or `REQUEST_CHANGES` | `forgejo:pr:write` | `200 allowed=true approval_required=false` |
+| `submit_pull_request_review` with `APPROVED` | only `forgejo:pr:write` | `403 allowed=false`; approval authority is not implied |
 | `submit_pull_request_review` with `APPROVED` | `forgejo:approval:grant` | `200 allowed=true approval_required=false` |
+| `submit_pull_request_review` with `dry_run=true` | state-appropriate scope | `200 allowed=true result.would_execute=false`; no Forgejo review is submitted |
 | `create_pull_request` | `forgejo:pr:write` | `200 allowed=true approval_required=true` |
 | `merge_pull_request` | `forgejo:pr:merge` | `200 allowed=true approval_required=true` |
 | `delete_repository` | `forgejo:org:admin` | `200 allowed=true approval_required=true` |

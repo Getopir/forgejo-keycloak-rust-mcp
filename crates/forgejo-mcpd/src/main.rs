@@ -783,6 +783,15 @@ async fn execute_mcp_operation(
                 .into_response();
         }
     };
+    execute_mcp_operation_for_principal(request_id, state, principal, body).await
+}
+
+async fn execute_mcp_operation_for_principal(
+    request_id: Uuid,
+    state: AppState,
+    principal: identity::Principal,
+    body: McpProbeRequest,
+) -> Response {
     let decision = match policy_decision_for_request(&state.registry, &body, &principal.scopes) {
         Ok(decision) => decision,
         Err(err) => {
@@ -3506,7 +3515,57 @@ async fn submit_pull_request_review_response(
             &ForgejoError::MissingPullRequestReviewBody.to_string(),
         );
     };
-    let review_state = body.state.as_deref().unwrap_or("COMMENT");
+    let review_state = match policy::normalize_pull_request_review_state(
+        body.state.as_deref().unwrap_or("COMMENT"),
+    ) {
+        Ok(review_state) => review_state,
+        Err(err) => {
+            return error_response(StatusCode::BAD_REQUEST, request_id, &err.to_string());
+        }
+    };
+    if body.dry_run {
+        let mapping = state
+            .principal_mapper
+            .as_ref()
+            .and_then(|mapper| mapper.resolve(&principal).ok().cloned());
+        audit_decision(
+            request_id,
+            &principal,
+            mapping.as_ref(),
+            &body,
+            &decision,
+            AuditDecision::Allow,
+            None,
+        );
+        return (
+            StatusCode::OK,
+            Json(McpResponse {
+                request_id,
+                subject: principal.subject,
+                oauth_client: principal.oauth_client,
+                preferred_username: principal.preferred_username,
+                forgejo_login: mapping
+                    .as_ref()
+                    .map(|mapping| mapping.forgejo_login.clone()),
+                forgejo_user_id: mapping.as_ref().and_then(|mapping| mapping.forgejo_user_id),
+                trusted_delegation_headers: mapping
+                    .as_ref()
+                    .map(|mapping| state.trusted_headers.delegated_headers(mapping))
+                    .unwrap_or_default(),
+                operation: body.operation.clone(),
+                allowed: true,
+                reason: "dry-run preview only; no Forgejo review submitted".to_string(),
+                required_scope: decision.required_scope.to_string(),
+                approval_required: false,
+                target: body.target,
+                repository: None,
+                result: Some(pull_request_review_preview(&target, review_state)),
+                limit: None,
+                next_cursor: None,
+            }),
+        )
+            .into_response();
+    }
     let access = match forgejo_access(&state, &principal, request_id) {
         Ok(access) => access,
         Err(response) => return response,
@@ -3552,6 +3611,20 @@ async fn submit_pull_request_review_response(
         }),
     )
         .into_response()
+}
+
+fn pull_request_review_preview(target: &NumberedTarget, review_state: &str) -> serde_json::Value {
+    serde_json::json!({
+        "dry_run": true,
+        "would_execute": false,
+        "review_state": review_state,
+        "resource_uri": format!(
+            "forgejo://pull/{}/{}/{}",
+            target.repository.owner,
+            target.repository.repo,
+            target.number
+        ),
+    })
 }
 
 async fn create_issue_comment_response(
@@ -4013,12 +4086,145 @@ fn error_response(status: StatusCode, request_id: Uuid, error: &str) -> axum::re
 #[cfg(test)]
 mod tests {
     use super::{
-        McpProbeRequest, ToolsCallParams, branch_status_request_error,
-        mcp_operation_from_tool_call, mcp_tool_descriptors, policy_decision_for_request,
-        validate_forgejo_timeout_config, validate_rate_limit_config, validate_tls_urls,
+        AppState, McpProbeRequest, ToolsCallParams, branch_status_request_error,
+        execute_mcp_operation_for_principal, mcp_operation_from_tool_call, mcp_tool_descriptors,
+        policy_decision_for_request, validate_forgejo_timeout_config, validate_rate_limit_config,
+        validate_tls_urls,
     };
+    use crate::forgejo::ForgejoClient;
+    use crate::principal::{PrincipalMapper, TrustedHeaderConfig};
+    use crate::rate_limit::AgentRateLimiter;
+    use axum::body::to_bytes;
+    use axum::http::StatusCode;
+    use identity::Principal;
     use policy::OperationRegistry;
     use std::collections::BTreeSet;
+    use std::io::ErrorKind;
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use uuid::Uuid;
+
+    const TEST_ISSUER: &str = "https://issuer.example/realms/agents";
+    const TEST_SUBJECT: &str = "review-agent";
+
+    struct RecordingForgejoBoundary {
+        listener: TcpListener,
+    }
+
+    impl RecordingForgejoBoundary {
+        fn bind() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            Self { listener }
+        }
+
+        fn client(&self) -> ForgejoClient {
+            ForgejoClient::with_timeouts(
+                format!("http://{}", self.listener.local_addr().unwrap()),
+                Duration::from_millis(50),
+                Duration::from_millis(50),
+            )
+            .unwrap()
+        }
+
+        fn recorded_request_count(&self) -> usize {
+            let mut count = 0;
+            loop {
+                match self.listener.accept() {
+                    Ok((_stream, _address)) => count += 1,
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => return count,
+                    Err(err) => panic!("failed to inspect recording Forgejo boundary: {err}"),
+                }
+            }
+        }
+    }
+
+    fn review_test_state(boundary: &RecordingForgejoBoundary) -> AppState {
+        let jwks = serde_json::from_value(serde_json::json!({
+            "keys": [{
+                "kty": "EC",
+                "kid": "inc-466-test-signing",
+                "alg": "ES256",
+                "use": "sig",
+                "crv": "P-256",
+                "x": "Ob-JtvRn2qtopfCPTaRMyDp88Yy45yYjykrTvpeYBI8",
+                "y": "HdfFzF7RzXiKyxTWYdZ7A_HoQ6ux1R4uOxpgx6dD7I0"
+            }]
+        }))
+        .unwrap();
+        let mapping = serde_json::json!({
+            "mappings": [{
+                "issuer": TEST_ISSUER,
+                "subject": TEST_SUBJECT,
+                "forgejo_login": "review-agent",
+                "forgejo_user_id": 466,
+                "principal_type": "agent",
+                // A ubiquitous non-secret value ensures any accidental
+                // execution reaches the recording boundary instead of
+                // stopping at credential lookup.
+                "api_token_env": "PATH"
+            }]
+        });
+        AppState {
+            validator: Arc::new(identity::JwtValidator::from_jwks(
+                TEST_ISSUER,
+                "forgejo-mcp",
+                jwks,
+            )),
+            registry: OperationRegistry::current(),
+            issuer: TEST_ISSUER.to_string(),
+            resource: "https://mcp.example/mcp".to_string(),
+            principal_mapper: Some(Arc::new(
+                PrincipalMapper::from_json_str(&mapping.to_string()).unwrap(),
+            )),
+            forgejo: Some(boundary.client()),
+            forgejo_server_version: Some("16.0.0".to_string()),
+            trusted_headers: TrustedHeaderConfig::new("X-WEBAUTH-USER", None, None),
+            max_page_limit: 50,
+            max_diff_bytes: 65_536,
+            approval_store: None,
+            agent_rate_limiter: AgentRateLimiter::new(100, Duration::from_secs(60), 100),
+        }
+    }
+
+    async fn call_review_preview(
+        scope: &str,
+        review_state: &str,
+    ) -> (StatusCode, serde_json::Value, RecordingForgejoBoundary) {
+        let boundary = RecordingForgejoBoundary::bind();
+        let request = mcp_operation_from_tool_call(
+            serde_json::from_value::<ToolsCallParams>(serde_json::json!({
+                "name": "submit_pull_request_review",
+                "arguments": {
+                    "target": "Rawholding/smoothie#4",
+                    "body": "independent review evidence",
+                    "state": review_state,
+                    "dry_run": true
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let principal = Principal {
+            issuer: TEST_ISSUER.to_string(),
+            subject: TEST_SUBJECT.to_string(),
+            oauth_client: Some("review-test".to_string()),
+            scopes: BTreeSet::from([scope.to_string()]),
+            preferred_username: Some("review-agent".to_string()),
+        };
+        let response = execute_mcp_operation_for_principal(
+            Uuid::now_v7(),
+            review_test_state(&boundary),
+            principal,
+            request,
+        )
+        .await;
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 1_048_576).await.unwrap();
+        let payload = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap();
+        (status, payload, boundary)
+    }
 
     #[test]
     fn tls_flag_requires_https_resource() {
@@ -4171,6 +4377,63 @@ mod tests {
                 .unwrap()
                 .allowed
         );
+    }
+
+    #[tokio::test]
+    async fn ordinary_review_dry_runs_use_the_actual_non_mutating_mcp_path() {
+        for state in ["COMMENT", "REQUEST_CHANGES"] {
+            let (status, response, forgejo) =
+                call_review_preview(policy::PULL_REQUEST_REVIEW_SCOPE, state).await;
+
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(response["allowed"], true);
+            assert_eq!(
+                response["required_scope"],
+                policy::PULL_REQUEST_REVIEW_SCOPE
+            );
+            assert_eq!(response["forgejo_login"], "review-agent");
+            assert_eq!(response["result"]["dry_run"], true);
+            assert_eq!(response["result"]["would_execute"], false);
+            assert_eq!(response["result"]["review_state"], state);
+            assert_eq!(forgejo.recorded_request_count(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn approved_review_dry_run_preserves_state_specific_authorization() {
+        let (denied_status, denied, denied_forgejo) =
+            call_review_preview(policy::PULL_REQUEST_REVIEW_SCOPE, "APPROVED").await;
+        assert_eq!(denied_status, StatusCode::FORBIDDEN);
+        assert_eq!(denied["allowed"], false);
+        assert_eq!(denied["required_scope"], policy::APPROVAL_GRANT_SCOPE);
+        assert!(denied["result"].is_null());
+        assert_eq!(denied_forgejo.recorded_request_count(), 0);
+
+        let (allowed_status, allowed, allowed_forgejo) =
+            call_review_preview(policy::APPROVAL_GRANT_SCOPE, "APPROVED").await;
+        assert_eq!(allowed_status, StatusCode::OK);
+        assert_eq!(allowed["allowed"], true);
+        assert_eq!(allowed["required_scope"], policy::APPROVAL_GRANT_SCOPE);
+        assert_eq!(allowed["forgejo_login"], "review-agent");
+        assert_eq!(allowed["result"]["dry_run"], true);
+        assert_eq!(allowed["result"]["would_execute"], false);
+        assert_eq!(allowed["result"]["review_state"], "APPROVED");
+        assert_eq!(allowed_forgejo.recorded_request_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn review_dry_run_reports_the_canonical_execution_state() {
+        let (status, response, forgejo) = call_review_preview(
+            policy::PULL_REQUEST_REVIEW_SCOPE,
+            "REQUEST_CHANGES_REQUIRED",
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(response["allowed"], true);
+        assert_eq!(response["result"]["would_execute"], false);
+        assert_eq!(response["result"]["review_state"], "REQUEST_CHANGES");
+        assert_eq!(forgejo.recorded_request_count(), 0);
     }
 
     #[test]

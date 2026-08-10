@@ -8,7 +8,10 @@ const FORGEJO_API_SPEC_JSON: &str =
 const FORGEJO_API_SPEC_SHA256: &str =
     "a41f976f1d616e273c0a1855a625928e59e758f324f0b02fc247a25a5469be84";
 
-pub const PULL_REQUEST_REVIEW_SCOPE: &str = "forgejo:pr:review";
+// Ordinary reviews use the already provisioned PR-write capability until the
+// governed Keycloak integration can assign a dedicated review client scope.
+// APPROVED remains separated behind APPROVAL_GRANT_SCOPE.
+pub const PULL_REQUEST_REVIEW_SCOPE: &str = "forgejo:pr:write";
 pub const APPROVAL_GRANT_SCOPE: &str = "forgejo:approval:grant";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -763,8 +766,9 @@ mod tests {
     }
 
     #[test]
-    fn pull_request_review_submission_uses_state_specific_least_privilege_scope() {
+    fn pull_request_review_submission_uses_provisioned_state_specific_scope() {
         let registry = OperationRegistry::current();
+        assert_eq!(PULL_REQUEST_REVIEW_SCOPE, "forgejo:pr:write");
         let review_scopes = BTreeSet::from([PULL_REQUEST_REVIEW_SCOPE.to_string()]);
         let approval_scopes = BTreeSet::from([APPROVAL_GRANT_SCOPE.to_string()]);
 
