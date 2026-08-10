@@ -21,6 +21,11 @@ Modern clients must accept both JSON and SSE responses. Discovery is
 scope-filtered, private, and cache-aware. Supplied browser origins must match
 the configured MCP resource origin.
 
+Modern JSON-RPC requests require a string or number `id`; missing, `null`,
+boolean, array, and object IDs are rejected before dispatch. The `Accept`
+header uses exact comma-separated media ranges (parameters are allowed), so
+prefix lookalikes such as `application/jsonx` do not pass validation.
+
 The bounded `2025-03-26` compatibility profile retains `initialize`,
 `notifications/initialized`, `ping`, `tools/list`, and `tools/call` without
 server-issued session IDs. Calls in both profiles reuse the existing Keycloak

@@ -23,6 +23,15 @@ client capabilities, or client identity from an earlier request.
 - **THEN** the gateway SHALL return HTTP `400` with JSON-RPC code `-32602`
 - **AND** SHALL NOT execute a Forgejo operation.
 
+#### Scenario: Modern request identifier is required
+
+- **WHEN** a modern request omits `id` or supplies `null`, a boolean, an array,
+  or an object as its JSON-RPC identifier
+- **THEN** the gateway SHALL return HTTP `400` with JSON-RPC code `-32600`
+- **AND** SHALL NOT execute a Forgejo operation.
+- **WHEN** a modern request supplies a string or number `id`
+- **THEN** the identifier SHALL be eligible for normal request dispatch.
+
 #### Scenario: Unsupported protocol version
 
 - **WHEN** a modern request declares an unsupported protocol version
@@ -37,6 +46,16 @@ The gateway SHALL require modern HTTP clients to accept both
 `MCP-Protocol-Version`, `Mcp-Method`, and the conditionally required
 `Mcp-Name` header against the request body before dispatch. Encoded
 `Mcp-Name` values SHALL use the MCP Base64 sentinel format.
+
+#### Scenario: Accept media ranges are exact
+
+- **WHEN** `Accept` contains exact `application/json` and
+  `text/event-stream` media ranges, optionally with parameters
+- **THEN** the gateway SHALL continue modern request validation.
+- **WHEN** either media range is absent or only a prefix such as
+  `application/jsonx` or `text/event-streaming` is present
+- **THEN** the gateway SHALL return HTTP `400` with JSON-RPC code `-32600`
+- **AND** SHALL NOT execute a Forgejo operation.
 
 #### Scenario: Header and body agree
 

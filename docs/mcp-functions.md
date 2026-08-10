@@ -91,6 +91,12 @@ Every modern request is a self-contained HTTP POST and must include:
 - `params._meta.io.modelcontextprotocol/protocolVersion`
 - `params._meta.io.modelcontextprotocol/clientCapabilities`
 
+The JSON-RPC `id` is mandatory for modern requests and must be a string or
+number. The gateway rejects missing, `null`, boolean, array, and object IDs
+before tool dispatch. `Accept` is parsed as comma-separated media ranges:
+parameters are permitted, but lookalike prefixes such as `application/jsonx`
+and `text/event-streaming` do not satisfy the contract.
+
 The gateway returns `-32020` for missing or mismatched routing headers,
 `-32022` for unsupported versions, and `-32602` for malformed per-request
 metadata. Unknown modern methods return HTTP `404` with `-32601`. A supplied

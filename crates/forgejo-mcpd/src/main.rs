@@ -499,6 +499,16 @@ async fn json_rpc_handler(
         Ok(principal) => principal,
         Err(response) => return *response,
     };
+    json_rpc_handler_for_principal(state, headers, body, request, principal).await
+}
+
+async fn json_rpc_handler_for_principal(
+    state: AppState,
+    headers: HeaderMap,
+    body: serde_json::Value,
+    request: JsonRpcRequest,
+    principal: identity::Principal,
+) -> Response {
     let modern = is_modern_request(&headers, &body);
     if modern && let Err(error) = validate_modern_http_request(&headers, &body, &request) {
         return modern_protocol_error(request.id, error);
@@ -648,15 +658,19 @@ fn validate_modern_http_request(
         data: None,
     };
 
+    if !request
+        .id
+        .as_ref()
+        .is_some_and(|id| id.is_string() || id.is_number())
+    {
+        return Err(invalid_request(
+            "modern MCP requests require a string or number JSON-RPC id".to_string(),
+        ));
+    }
+
     let accept = required_header(headers, header::ACCEPT.as_str()).map_err(&invalid_request)?;
-    if !accept
-        .split(',')
-        .map(str::trim)
-        .any(|value| value.starts_with("application/json"))
-        || !accept
-            .split(',')
-            .map(str::trim)
-            .any(|value| value.starts_with("text/event-stream"))
+    if !accept_includes_media_type(accept, "application/json")
+        || !accept_includes_media_type(accept, "text/event-stream")
     {
         return Err(invalid_request(
             "Accept header must include application/json and text/event-stream".to_string(),
@@ -755,6 +769,15 @@ fn validate_modern_http_request(
         }
     }
     Ok(())
+}
+
+fn accept_includes_media_type(accept: &str, expected: &str) -> bool {
+    accept.split(',').any(|media_range| {
+        media_range
+            .split(';')
+            .next()
+            .is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case(expected))
+    })
 }
 
 fn required_header<'a>(headers: &'a HeaderMap, name: &str) -> Result<&'a str, String> {
@@ -4377,11 +4400,11 @@ fn error_response(status: StatusCode, request_id: Uuid, error: &str) -> axum::re
 mod tests {
     use super::{
         AppState, JsonRpcRequest, LEGACY_MCP_PROTOCOL_VERSION, MODERN_MCP_PROTOCOL_VERSION,
-        McpProbeRequest, ToolsCallParams, branch_status_request_error,
-        execute_mcp_operation_for_principal, is_modern_request, mcp_operation_from_tool_call,
-        mcp_tool_descriptors, policy_decision_for_request, validate_forgejo_timeout_config,
-        validate_modern_http_request, validate_origin, validate_rate_limit_config,
-        validate_tls_urls,
+        McpProbeRequest, ToolsCallParams, accept_includes_media_type, branch_status_request_error,
+        execute_mcp_operation_for_principal, is_modern_request, json_rpc_handler_for_principal,
+        mcp_operation_from_tool_call, mcp_tool_descriptors, policy_decision_for_request,
+        validate_forgejo_timeout_config, validate_modern_http_request, validate_origin,
+        validate_rate_limit_config, validate_tls_urls,
     };
     use crate::forgejo::ForgejoClient;
     use crate::principal::{PrincipalMapper, TrustedHeaderConfig};
@@ -4668,6 +4691,75 @@ mod tests {
         let error = validate_modern_http_request(&mismatch, &body, &request).unwrap_err();
         assert_eq!(error.code, -32020);
         assert!(error.message.contains("does not match"));
+    }
+
+    #[test]
+    fn modern_mcp_accept_header_matches_exact_media_ranges() {
+        assert!(accept_includes_media_type(
+            "application/json; charset=utf-8, text/event-stream; q=1",
+            "application/json"
+        ));
+        assert!(accept_includes_media_type(
+            "Application/JSON; charset=utf-8, Text/Event-Stream",
+            "text/event-stream"
+        ));
+        assert!(!accept_includes_media_type(
+            "application/jsonx, text/event-streaming",
+            "application/json"
+        ));
+
+        let (mut headers, body, request) = modern_tool_call();
+        headers.insert(
+            header::ACCEPT,
+            "application/jsonx, text/event-streaming".parse().unwrap(),
+        );
+        let error = validate_modern_http_request(&headers, &body, &request).unwrap_err();
+        assert_eq!(error.code, -32600);
+    }
+
+    #[tokio::test]
+    async fn modern_mcp_invalid_request_ids_never_reach_forgejo() {
+        let invalid_ids = [
+            None,
+            Some(serde_json::Value::Null),
+            Some(serde_json::json!(true)),
+            Some(serde_json::json!([])),
+            Some(serde_json::json!({})),
+        ];
+
+        for invalid_id in invalid_ids {
+            let boundary = RecordingForgejoBoundary::bind();
+            let mut state = review_test_state(&boundary);
+            state.agent_rate_limiter = AgentRateLimiter::new(100, Duration::from_secs(60), 100);
+            let (mut headers, mut body, _) = modern_tool_call();
+            body["params"]["name"] = serde_json::json!("list_repository_metadata");
+            body["params"]["arguments"] = serde_json::json!({
+                "target": "Rawholding/forgejo-keycloak-rust-mcp"
+            });
+            match invalid_id {
+                Some(id) => body["id"] = id,
+                None => {
+                    body.as_object_mut().unwrap().remove("id");
+                }
+            }
+            headers.insert("mcp-name", "list_repository_metadata".parse().unwrap());
+            let request = serde_json::from_value::<JsonRpcRequest>(body.clone()).unwrap();
+            let principal = Principal {
+                issuer: TEST_ISSUER.to_string(),
+                subject: TEST_SUBJECT.to_string(),
+                oauth_client: Some("modern-id-test".to_string()),
+                scopes: BTreeSet::from(["forgejo:repo:read".to_string()]),
+                preferred_username: Some("review-agent".to_string()),
+            };
+
+            let response =
+                json_rpc_handler_for_principal(state, headers, body, request, principal).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let bytes = to_bytes(response.into_body(), 1_048_576).await.unwrap();
+            let payload = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap();
+            assert_eq!(payload["error"]["code"], -32600);
+            assert_eq!(boundary.recorded_request_count(), 0);
+        }
     }
 
     #[test]
