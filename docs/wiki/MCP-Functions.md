@@ -137,7 +137,7 @@ requests, safe credential-reference status, generated API classification,
 Forgejo 16 startup verification, and HTTPS setup guards while keeping
 non-reviewed generated endpoints disabled.
 
-For pull-request merge readiness, `skipped` Forgejo contexts are terminal and non-blocking. Pending, error, and failure contexts remain blocking, so event-specific workflows can skip an inapplicable job without weakening required checks.
+For pull-request merge readiness, the gateway enforces only contexts configured as required on the pull request's base branch. Within that required set, `skipped` Forgejo contexts are terminal and non-blocking; pending, missing, error, and failure contexts remain blocking. Advisory checks do not become an additional merge policy.
 
 `create_approval` creates a short-lived record for one exact approval-gated operation payload. The gateway binds that record to the requested operation, target, state, SHA-256 body hash, and approving principal. Execution requires a different mapped principal, consumes the approval before the Forgejo call, and denies replay. `create_pull_request`, `merge_pull_request`, `create_release`, `create_wiki_page`, and `update_wiki_page` also support dry-run preview with no Forgejo mutation.
 

@@ -2477,21 +2477,47 @@ impl ForgejoClient {
         let Some(head_sha) = readback.head_sha.as_deref() else {
             return Ok(());
         };
+        let Some(base_branch) = readback
+            .pull_request
+            .base
+            .as_ref()
+            .and_then(|base| base.ref_name.as_deref())
+        else {
+            return Ok(());
+        };
+        let branch_url = format!(
+            "{}/api/v1/repos/{}/{}/branches/{}",
+            self.base_url,
+            target.owner,
+            target.repo,
+            percent_encode_path_segment(base_branch)
+        );
+        let (branch, _) = self
+            .get_json_bounded::<ForgejoBranch>(
+                token,
+                branch_url,
+                &[],
+                Self::MAX_BRANCH_RESPONSE_BYTES,
+            )
+            .await?;
+        let required_contexts = merge_required_contexts(branch);
+        if required_contexts.is_empty() {
+            return Ok(());
+        }
         let wait_seconds = options.status_check_wait_seconds.unwrap_or(0);
         let poll_seconds = options.status_check_poll_seconds.unwrap_or(5).max(1);
         let started = std::time::Instant::now();
         loop {
             let readiness = self.combined_status(token, target, head_sha).await?;
-            let Some(readiness) = readiness else {
-                return Ok(());
-            };
-            if readiness.is_success() {
+            let blocking_contexts =
+                blocking_required_contexts(readiness.as_ref(), &required_contexts);
+            if blocking_contexts.is_empty() {
                 return Ok(());
             }
             if started.elapsed().as_secs() >= wait_seconds {
                 return Err(ForgejoError::RequiredChecksFailed {
                     sha: head_sha.to_string(),
-                    contexts: readiness.context_report(),
+                    contexts: blocking_contexts.join("; "),
                 });
             }
             tokio::time::sleep(std::time::Duration::from_secs(poll_seconds)).await;
@@ -3319,12 +3345,14 @@ impl CommitStatusReadiness {
         }
     }
 
+    #[cfg(test)]
     fn is_success(&self) -> bool {
         self.state.as_deref() == Some("success")
             && self.failing_contexts.is_empty()
             && self.pending_contexts.is_empty()
     }
 
+    #[cfg(test)]
     fn context_report(&self) -> String {
         let report = self
             .statuses
@@ -3511,6 +3539,42 @@ fn commit_status_readiness(
     } else {
         Some(readiness)
     }
+}
+
+fn merge_required_contexts(branch: ForgejoBranch) -> Vec<String> {
+    if branch.enable_status_check != Some(true) {
+        return Vec::new();
+    }
+    branch
+        .status_check_contexts
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|context| !context.trim().is_empty())
+        .collect()
+}
+
+fn blocking_required_contexts(
+    readiness: Option<&CommitStatusReadiness>,
+    required_contexts: &[String],
+) -> Vec<String> {
+    required_contexts
+        .iter()
+        .filter_map(|required| {
+            let status = readiness.and_then(|value| {
+                value
+                    .statuses
+                    .iter()
+                    .find(|status| status.context.as_deref() == Some(required.as_str()))
+            });
+            match status {
+                Some(status) if status.is_non_blocking() => None,
+                Some(status) => Some(status.report()),
+                None => Some(format!(
+                    "context={required} status=missing target_url=none status_url=none description=required context has not reported"
+                )),
+            }
+        })
+        .collect()
 }
 
 impl CommitStatusSummary {
@@ -4207,6 +4271,67 @@ mod tests {
         .unwrap();
 
         assert!(commit_status_readiness(status, "fallback").is_none());
+    }
+
+    #[test]
+    fn merge_gate_ignores_advisory_failures_when_no_contexts_are_required() {
+        let branch = serde_json::from_value::<ForgejoBranch>(serde_json::json!({
+            "name": "main",
+            "protected": false,
+            "enable_status_check": false,
+            "status_check_contexts": []
+        }))
+        .unwrap();
+        let status = serde_json::from_value::<ForgejoCombinedStatus>(serde_json::json!({
+            "sha": "abc123",
+            "state": "failure",
+            "total_count": 1,
+            "statuses": [{"context": "ci/advisory", "status": "failure"}]
+        }))
+        .unwrap();
+        let readiness = commit_status_readiness(status, "fallback").unwrap();
+
+        let required = merge_required_contexts(branch);
+
+        assert!(required.is_empty());
+        assert!(blocking_required_contexts(Some(&readiness), &required).is_empty());
+    }
+
+    #[test]
+    fn merge_gate_blocks_only_configured_required_contexts() {
+        let branch = serde_json::from_value::<ForgejoBranch>(serde_json::json!({
+            "name": "main",
+            "protected": true,
+            "enable_status_check": true,
+            "status_check_contexts": ["ci/required"]
+        }))
+        .unwrap();
+        let status = serde_json::from_value::<ForgejoCombinedStatus>(serde_json::json!({
+            "sha": "abc123",
+            "state": "failure",
+            "total_count": 2,
+            "statuses": [
+                {"context": "ci/required", "status": "success"},
+                {"context": "ci/advisory", "status": "failure"}
+            ]
+        }))
+        .unwrap();
+        let readiness = commit_status_readiness(status, "fallback").unwrap();
+
+        let required = merge_required_contexts(branch);
+
+        assert_eq!(required, vec!["ci/required"]);
+        assert!(blocking_required_contexts(Some(&readiness), &required).is_empty());
+    }
+
+    #[test]
+    fn merge_gate_reports_missing_required_context() {
+        let required = vec!["ci/required".to_string()];
+
+        let blocking = blocking_required_contexts(None, &required);
+
+        assert_eq!(blocking.len(), 1);
+        assert!(blocking[0].contains("context=ci/required status=missing"));
     }
 
     #[test]

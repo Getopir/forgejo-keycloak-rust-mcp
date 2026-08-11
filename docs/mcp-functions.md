@@ -496,7 +496,7 @@ Preview a merge without mutating Forgejo:
 }
 ```
 
-Merge options are JSON in the `body` field. Supported `method` values are `merge`, `squash`, `rebase`, and `rebase-merge`. Optional fields are `title`, `message`, `delete_branch_after_merge`, `force_merge`, `head_commit_id`, `status_check_wait_seconds`, and `status_check_poll_seconds`.
+Merge options are JSON in the `body` field. Supported `method` values are `merge`, `squash`, `rebase`, and `rebase-merge`. Optional fields are `title`, `message`, `delete_branch_after_merge`, `force_merge`, `head_commit_id`, `status_check_wait_seconds`, and `status_check_poll_seconds`. Before execution, the gateway enforces only the status contexts configured as required on the pull request's base branch. Advisory checks do not become an additional merge policy.
 
 Before merge, the gateway reads back the PR by number and checks the head SHA combined status. If a required status is not green after the optional wait window, the error includes each non-success context with status and target/status URLs. If the PR is open but has no commits and no changed files ahead of base, the gateway comments on the PR, closes it as stale, and returns `result.stale_closed=true` plus the post-close readback instead of treating it as remaining unmerged work.
 
