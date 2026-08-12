@@ -40,6 +40,7 @@ The endpoint validates the token and evaluates policy for these registered opera
 - `get_branch_status`
 - `get_required_checks`
 - `get_repository_file`
+- `stage_repository_file_content`
 - `create_branch`
 - `create_repository_file`
 - `update_repository_file`
@@ -85,7 +86,11 @@ Repository file targets use `owner/repository:path` or
 `forgejo://file/owner/repository/path`. `get_repository_file` returns at most
 1 MiB decoded content. Approval-backed create/update bodies use base64
 `content`, optional `branch`, `new_branch`, `message`, and `signoff`; updates
-also require the current file `sha`. These calls create commits directly on
+also require the current file `sha`. Large updates may stage bytes once with
+`stage_repository_file_content`, which returns `staging_id` and
+`content_sha256`, then approve and execute `update_repository_file` with a
+compact manifest containing `staging_id`, `content_sha256`, `branch`, `sha`,
+and `message` instead of inline `content`. These calls create commits directly on
 Forgejo, so there is no separate REST `push` step.
 
 Phase 2 baseline tools:

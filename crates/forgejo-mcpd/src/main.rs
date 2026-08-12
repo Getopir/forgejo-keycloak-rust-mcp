@@ -11,6 +11,7 @@ use axum::routing::{get, post};
 use axum::{Router, serve};
 use base64::Engine;
 use clap::Parser;
+use content_staging::{ContentStagingError, ContentStagingStore};
 use forgejo::{
     BranchTarget, CreateBranchOptions, CreateIssueOptions, CreatePullRequestOptions,
     CreateReleaseOptions, ForgejoClient, ForgejoError, MergePullRequestOptions, NumberedTarget,
@@ -39,6 +40,7 @@ const MCP_DISCOVERY_TTL_MS: u64 = 300_000;
 const MAX_TRACE_METADATA_BYTES: usize = 8_192;
 
 mod approval;
+mod content_staging;
 mod forgejo;
 mod principal;
 mod rate_limit;
@@ -99,6 +101,14 @@ struct Args {
         default_value_t = ApprovalStore::default_ttl_seconds()
     )]
     approval_ttl_seconds: u64,
+    #[arg(long, env = "FORGEJO_MCPD_CONTENT_STAGING_DIR")]
+    content_staging_dir: Option<PathBuf>,
+    #[arg(
+        long,
+        env = "FORGEJO_MCPD_CONTENT_STAGING_TTL_SECONDS",
+        default_value_t = ContentStagingStore::default_ttl_seconds()
+    )]
+    content_staging_ttl_seconds: u64,
     #[arg(
         long,
         env = "FORGEJO_MCPD_AGENT_RATE_LIMIT_REQUESTS",
@@ -132,6 +142,7 @@ struct AppState {
     max_page_limit: u32,
     max_diff_bytes: usize,
     approval_store: Option<ApprovalStore>,
+    content_staging_store: Option<ContentStagingStore>,
     agent_rate_limiter: AgentRateLimiter,
 }
 
@@ -249,6 +260,24 @@ fn default_operation() -> String {
     "gateway_probe".to_string()
 }
 
+fn content_staging_store_from_args(
+    content_staging_dir: Option<&PathBuf>,
+    approval_store: Option<&PathBuf>,
+    content_staging_ttl_seconds: u64,
+) -> Option<ContentStagingStore> {
+    if let Some(path) = content_staging_dir {
+        return Some(ContentStagingStore::new(
+            path.clone(),
+            content_staging_ttl_seconds,
+        ));
+    }
+    approval_store.and_then(|approval_path| {
+        approval_path.parent().map(|parent| {
+            ContentStagingStore::new(parent.join("content-staging"), content_staging_ttl_seconds)
+        })
+    })
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -308,6 +337,11 @@ async fn main() -> anyhow::Result<()> {
     } else {
         (None, None)
     };
+    let content_staging_store = content_staging_store_from_args(
+        args.content_staging_dir.as_ref(),
+        args.approval_store.as_ref(),
+        args.content_staging_ttl_seconds,
+    );
     let state = AppState {
         validator: Arc::new(validator),
         registry: OperationRegistry::current(),
@@ -325,7 +359,9 @@ async fn main() -> anyhow::Result<()> {
         max_diff_bytes: args.max_diff_bytes.max(1),
         approval_store: args
             .approval_store
-            .map(|path| ApprovalStore::new(path, args.approval_ttl_seconds)),
+            .as_ref()
+            .map(|path| ApprovalStore::new(path.clone(), args.approval_ttl_seconds)),
+        content_staging_store,
         agent_rate_limiter: AgentRateLimiter::new(
             args.agent_rate_limit_requests,
             Duration::from_secs(args.agent_rate_limit_window_seconds),
@@ -1248,6 +1284,11 @@ async fn execute_mcp_operation_for_principal(
                     request_id, state, principal, body, decision,
                 );
             }
+            "stage_repository_file_content" => {
+                return stage_repository_file_content_response(
+                    request_id, state, principal, body, decision,
+                );
+            }
             "list_repository_issues" => {
                 return phase2_list_response(request_id, state, principal, body, decision).await;
             }
@@ -1482,12 +1523,178 @@ enum PullRequestMutation {
     Reviewers(RequestReviewersOptions),
 }
 
+#[derive(Clone)]
 enum RepositoryMutation {
     CreateFile(RepositoryFileTarget, RepositoryFileWriteOptions),
     UpdateFile(RepositoryFileTarget, RepositoryFileWriteOptions),
     DeleteBranch(BranchTarget),
     UpdateRepository(RepositoryTarget, UpdateRepositoryOptions),
     DeleteRepository(RepositoryTarget),
+}
+
+fn resolve_repository_mutation_staging(
+    state: &AppState,
+    mutation: &RepositoryMutation,
+    body: &McpProbeRequest,
+) -> Result<RepositoryMutation, String> {
+    match mutation {
+        RepositoryMutation::CreateFile(target, options) => {
+            let options = resolve_staged_repository_options(state, target, options, body)?;
+            Ok(RepositoryMutation::CreateFile(target.clone(), options))
+        }
+        RepositoryMutation::UpdateFile(target, options) => {
+            let options = resolve_staged_repository_options(state, target, options, body)?;
+            Ok(RepositoryMutation::UpdateFile(target.clone(), options))
+        }
+        _ => Ok(mutation.clone()),
+    }
+}
+
+fn resolve_staged_repository_options(
+    state: &AppState,
+    target: &RepositoryFileTarget,
+    options: &RepositoryFileWriteOptions,
+    body: &McpProbeRequest,
+) -> Result<RepositoryFileWriteOptions, String> {
+    if !options.is_staged() {
+        return Ok(options.clone());
+    }
+    let Some(store) = state.content_staging_store.as_ref() else {
+        return Err(ContentStagingError::NotConfigured.to_string());
+    };
+    let staging_id = options
+        .staging_id
+        .as_deref()
+        .ok_or_else(|| ContentStagingError::MissingStagingId.to_string())?;
+    let content_sha256 = options
+        .content_sha256
+        .as_deref()
+        .ok_or_else(|| ContentStagingError::HashMismatch.to_string())?;
+    let request_target = body
+        .target
+        .as_deref()
+        .ok_or_else(|| ContentStagingError::MissingTarget.to_string())?;
+    let resolved = store
+        .resolve(staging_id, request_target, content_sha256)
+        .map_err(|err| err.to_string())?;
+    let mut resolved_options = options.clone();
+    resolved_options
+        .apply_resolved_content(
+            &resolved.staging_id.to_string(),
+            &resolved.content_sha256,
+            &resolved.content_base64,
+        )
+        .map_err(|_| ForgejoError::InvalidRepositoryFileOptions.to_string())?;
+    if resolved_options.content.is_none() {
+        return Err(ForgejoError::InvalidRepositoryFileOptions.to_string());
+    }
+    let _ = target;
+    Ok(resolved_options)
+}
+
+fn stage_repository_file_content_response(
+    request_id: Uuid,
+    state: AppState,
+    principal: identity::Principal,
+    body: McpProbeRequest,
+    decision: policy::PolicyDecision,
+) -> axum::response::Response {
+    let Some(target) = body.target.as_deref() else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            request_id,
+            "repository file target is required",
+        );
+    };
+    if RepositoryFileTarget::parse(target).is_err() {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            request_id,
+            "repository file target must be owner/repository:path or forgejo://file/owner/repository/path",
+        );
+    }
+    let Some(store) = state.content_staging_store.as_ref() else {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            request_id,
+            &ContentStagingError::NotConfigured.to_string(),
+        );
+    };
+    let access = match forgejo_access(&state, &principal, request_id) {
+        Ok(access) => access,
+        Err(response) => return response,
+    };
+    let payload = match body.body.as_deref() {
+        Some(body) => body,
+        None => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                request_id,
+                "staging body must contain bounded base64 content",
+            );
+        }
+    };
+    let parsed: serde_json::Value = match serde_json::from_str(payload) {
+        Ok(value) => value,
+        Err(_) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                request_id,
+                "staging body must be JSON with bounded base64 content",
+            );
+        }
+    };
+    let content = parsed
+        .get("content")
+        .and_then(|value| value.as_str())
+        .unwrap_or_default();
+    let expected_sha256 = parsed
+        .get("content_sha256")
+        .and_then(|value| value.as_str());
+    let grant = match store.stage(
+        target,
+        content,
+        expected_sha256,
+        &principal,
+        &access.mapping,
+    ) {
+        Ok(grant) => grant,
+        Err(err) => {
+            return error_response(StatusCode::BAD_REQUEST, request_id, &err.to_string());
+        }
+    };
+    audit_decision(
+        request_id,
+        &principal,
+        Some(&access.mapping),
+        &body,
+        &decision,
+        AuditDecision::Allow,
+        None,
+    );
+    (
+        StatusCode::OK,
+        Json(McpResponse {
+            request_id,
+            subject: principal.subject,
+            oauth_client: principal.oauth_client,
+            preferred_username: principal.preferred_username,
+            forgejo_login: Some(access.mapping.forgejo_login.clone()),
+            forgejo_user_id: access.mapping.forgejo_user_id,
+            trusted_delegation_headers: state.trusted_headers.delegated_headers(&access.mapping),
+            operation: body.operation,
+            allowed: true,
+            reason: "repository file content staged for hash-bound approval".to_string(),
+            required_scope: decision.required_scope.to_string(),
+            approval_required: false,
+            target: body.target,
+            repository: None,
+            result: Some(serde_json::to_value(grant).unwrap_or_default()),
+            limit: None,
+            next_cursor: None,
+        }),
+    )
+        .into_response()
 }
 
 async fn repository_mutation_response(
@@ -1616,6 +1823,21 @@ async fn repository_mutation_response(
     };
     let approval = match store.consume(&body, &principal, &access.mapping) {
         Ok(approval) => approval,
+        Err(err) => {
+            audit_decision(
+                request_id,
+                &principal,
+                Some(&access.mapping),
+                &body,
+                &decision,
+                AuditDecision::Deny,
+                None,
+            );
+            return error_response(StatusCode::FORBIDDEN, request_id, &err.to_string());
+        }
+    };
+    let mutation = match resolve_repository_mutation_staging(&state, &mutation, &body) {
+        Ok(mutation) => mutation,
         Err(err) => {
             audit_decision(
                 request_id,
@@ -4400,13 +4622,16 @@ fn error_response(status: StatusCode, request_id: Uuid, error: &str) -> axum::re
 mod tests {
     use super::{
         AppState, JsonRpcRequest, LEGACY_MCP_PROTOCOL_VERSION, MODERN_MCP_PROTOCOL_VERSION,
-        McpProbeRequest, ToolsCallParams, accept_includes_media_type, branch_status_request_error,
-        execute_mcp_operation_for_principal, is_modern_request, json_rpc_handler_for_principal,
-        mcp_operation_from_tool_call, mcp_tool_descriptors, policy_decision_for_request,
+        McpProbeRequest, RepositoryMutation, ToolsCallParams, accept_includes_media_type,
+        branch_status_request_error, execute_mcp_operation_for_principal, is_modern_request,
+        json_rpc_handler_for_principal, mcp_operation_from_tool_call, mcp_tool_descriptors,
+        policy_decision_for_request, resolve_repository_mutation_staging,
         validate_forgejo_timeout_config, validate_modern_http_request, validate_origin,
         validate_rate_limit_config, validate_tls_urls,
     };
+    use crate::content_staging::ContentStagingStore;
     use crate::forgejo::ForgejoClient;
+    use crate::forgejo::{RepositoryFileTarget, RepositoryFileWriteOptions};
     use crate::principal::{PrincipalMapper, TrustedHeaderConfig};
     use crate::rate_limit::AgentRateLimiter;
     use axum::body::to_bytes;
@@ -4499,6 +4724,7 @@ mod tests {
             max_page_limit: 50,
             max_diff_bytes: 65_536,
             approval_store: None,
+            content_staging_store: None,
             agent_rate_limiter: AgentRateLimiter::new(100, Duration::from_secs(60), 100),
         }
     }
@@ -4971,5 +5197,40 @@ mod tests {
 
         let error = mcp_operation_from_tool_call(params).unwrap_err();
         assert!(error.contains("must not contain operation"));
+    }
+
+    #[test]
+    fn staged_repository_mutation_rejects_missing_stage_at_execution() {
+        let dir = std::env::temp_dir().join(format!("staging-main-{}", Uuid::now_v7()));
+        let boundary = RecordingForgejoBoundary::bind();
+        let mut state = review_test_state(&boundary);
+        state.content_staging_store = Some(ContentStagingStore::new(dir.clone(), 60));
+        let target = RepositoryFileTarget::parse("rawholding/example:uv.lock").unwrap();
+        let options = RepositoryFileWriteOptions::from_body(
+            Some(r#"{"branch":"main","sha":"abc123","staging_id":"01932f4a-7b6e-7000-8000-000000000099","content_sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","message":"update"}"#),
+            true,
+        )
+        .unwrap();
+        let body = McpProbeRequest {
+            operation: "update_repository_file".to_string(),
+            requested_operation: None,
+            target: Some("rawholding/example:uv.lock".to_string()),
+            query: None,
+            limit: None,
+            cursor: None,
+            state: None,
+            body: Some(
+                r#"{"branch":"main","sha":"abc123","staging_id":"01932f4a-7b6e-7000-8000-000000000099","content_sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","message":"update"}"#.to_string(),
+            ),
+            approval_id: Some(Uuid::now_v7().to_string()),
+            dry_run: false,
+            unknown_fields: Default::default(),
+        };
+        let mutation = RepositoryMutation::UpdateFile(target, options);
+        match resolve_repository_mutation_staging(&state, &mutation, &body) {
+            Err(err) => assert!(err.contains("not found")),
+            Ok(_) => panic!("expected missing staged content to fail"),
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

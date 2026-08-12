@@ -1,0 +1,505 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+use crate::principal::PrincipalMapping;
+use identity::Principal;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+use uuid::Uuid;
+
+const DEFAULT_CONTENT_STAGING_TTL_SECONDS: u64 = 900;
+const MAX_STAGED_BYTES: usize = 1024 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct ContentStagingStore {
+    metadata_path: PathBuf,
+    content_dir: PathBuf,
+    lock_path: PathBuf,
+    ttl_seconds: u64,
+    consume_lock: Arc<Mutex<()>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum StagedContentStatus {
+    Available,
+    Consumed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StagedContentRecord {
+    pub staging_id: Uuid,
+    pub target: String,
+    pub content_sha256: String,
+    pub byte_length: usize,
+    pub issuer: String,
+    pub subject: String,
+    pub oauth_client: Option<String>,
+    pub forgejo_login: String,
+    pub forgejo_user_id: Option<i64>,
+    pub created_at_epoch: u64,
+    pub expires_at_epoch: u64,
+    pub status: StagedContentStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consumed_by_forgejo_login: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consumed_at_epoch: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StagedContentGrant {
+    pub staging_id: Uuid,
+    pub target: String,
+    pub content_sha256: String,
+    pub byte_length: usize,
+    pub expires_at_epoch: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ResolvedStagedContent {
+    pub staging_id: Uuid,
+    pub content_sha256: String,
+    pub byte_length: usize,
+    pub content_base64: String,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ContentStagingError {
+    #[error("content staging store is not configured")]
+    NotConfigured,
+    #[error("staging target is required")]
+    MissingTarget,
+    #[error("staging body must contain bounded base64 content")]
+    MissingContent,
+    #[error("staged content exceeds the 1 MiB gateway limit")]
+    ContentTooLarge,
+    #[error("staged content is not valid base64")]
+    InvalidBase64,
+    #[error("content_sha256 does not match staged bytes")]
+    ContentHashMismatch,
+    #[error("staging_id is required")]
+    MissingStagingId,
+    #[error("staging_id is not a valid UUID")]
+    InvalidStagingId,
+    #[error("staged content record was not found")]
+    NotFound,
+    #[error("staged content record has already been consumed")]
+    AlreadyConsumed,
+    #[error("staged content record has expired")]
+    Expired,
+    #[error("staged content target does not match this request")]
+    TargetMismatch,
+    #[error("staged content hash does not match this request")]
+    HashMismatch,
+    #[error("content staging store I/O failed: {0}")]
+    Io(String),
+    #[error("content staging record is invalid JSON: {0}")]
+    Json(String),
+}
+
+impl ContentStagingStore {
+    pub fn new(base_dir: PathBuf, ttl_seconds: u64) -> Self {
+        let metadata_path = base_dir.join("staging.jsonl");
+        let content_dir = base_dir.join("blobs");
+        let lock_path = base_dir.join("staging.lock");
+        Self {
+            metadata_path,
+            content_dir,
+            lock_path,
+            ttl_seconds: ttl_seconds.max(1),
+            consume_lock: Arc::new(Mutex::new(())),
+        }
+    }
+
+    pub fn default_ttl_seconds() -> u64 {
+        DEFAULT_CONTENT_STAGING_TTL_SECONDS
+    }
+
+    pub fn stage(
+        &self,
+        target: &str,
+        content_base64: &str,
+        expected_sha256: Option<&str>,
+        principal: &Principal,
+        mapping: &PrincipalMapping,
+    ) -> Result<StagedContentGrant, ContentStagingError> {
+        let target = target.trim();
+        if target.is_empty() {
+            return Err(ContentStagingError::MissingTarget);
+        }
+        let compact = content_base64
+            .chars()
+            .filter(|character| !character.is_whitespace())
+            .collect::<String>();
+        if compact.is_empty() {
+            return Err(ContentStagingError::MissingContent);
+        }
+        let decoded = base64::Engine::decode(
+            &base64::engine::general_purpose::STANDARD,
+            compact.as_bytes(),
+        )
+        .map_err(|_| ContentStagingError::InvalidBase64)?;
+        if decoded.len() > MAX_STAGED_BYTES {
+            return Err(ContentStagingError::ContentTooLarge);
+        }
+        let content_sha256 = sha256_hex(&decoded);
+        if let Some(expected) = expected_sha256
+            && expected.trim().to_ascii_lowercase() != content_sha256
+        {
+            return Err(ContentStagingError::ContentHashMismatch);
+        }
+        let staging_id = Uuid::now_v7();
+        let now = now_epoch();
+        std::fs::create_dir_all(&self.content_dir)
+            .map_err(|err| ContentStagingError::Io(err.to_string()))?;
+        let blob_path = self.blob_path(staging_id);
+        std::fs::write(&blob_path, &decoded)
+            .map_err(|err| ContentStagingError::Io(err.to_string()))?;
+        let record = StagedContentRecord {
+            staging_id,
+            target: target.to_string(),
+            content_sha256: content_sha256.clone(),
+            byte_length: decoded.len(),
+            issuer: principal.issuer.clone(),
+            subject: principal.subject.clone(),
+            oauth_client: principal.oauth_client.clone(),
+            forgejo_login: mapping.forgejo_login.clone(),
+            forgejo_user_id: mapping.forgejo_user_id,
+            created_at_epoch: now,
+            expires_at_epoch: now.saturating_add(self.ttl_seconds),
+            status: StagedContentStatus::Available,
+            consumed_by_forgejo_login: None,
+            consumed_at_epoch: None,
+        };
+        self.append_metadata(&record)?;
+        Ok(StagedContentGrant {
+            staging_id,
+            target: record.target,
+            content_sha256,
+            byte_length: record.byte_length,
+            expires_at_epoch: record.expires_at_epoch,
+        })
+    }
+
+    pub fn resolve(
+        &self,
+        staging_id: &str,
+        target: &str,
+        content_sha256: &str,
+    ) -> Result<ResolvedStagedContent, ContentStagingError> {
+        let _process_guard = self
+            .consume_lock
+            .lock()
+            .map_err(|_| ContentStagingError::Io("staging consume lock is poisoned".to_string()))?;
+        let _file_guard = self.lock_consumption()?;
+        let staging_id = staging_id
+            .trim()
+            .parse::<Uuid>()
+            .map_err(|_| ContentStagingError::InvalidStagingId)?;
+        let mut record = self
+            .find_latest(staging_id)?
+            .ok_or(ContentStagingError::NotFound)?;
+        if record.status == StagedContentStatus::Consumed {
+            return Err(ContentStagingError::AlreadyConsumed);
+        }
+        if now_epoch() > record.expires_at_epoch {
+            return Err(ContentStagingError::Expired);
+        }
+        if record.target != target {
+            return Err(ContentStagingError::TargetMismatch);
+        }
+        if record.content_sha256 != content_sha256.trim().to_ascii_lowercase() {
+            return Err(ContentStagingError::HashMismatch);
+        }
+        let bytes = std::fs::read(self.blob_path(staging_id))
+            .map_err(|err| ContentStagingError::Io(err.to_string()))?;
+        if sha256_hex(&bytes) != record.content_sha256 {
+            return Err(ContentStagingError::ContentHashMismatch);
+        }
+        record.status = StagedContentStatus::Consumed;
+        record.consumed_at_epoch = Some(now_epoch());
+        self.append_metadata(&record)?;
+        let content_base64 =
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes.as_slice());
+        Ok(ResolvedStagedContent {
+            staging_id,
+            content_sha256: record.content_sha256,
+            byte_length: record.byte_length,
+            content_base64,
+        })
+    }
+
+    fn blob_path(&self, staging_id: Uuid) -> PathBuf {
+        self.content_dir.join(format!("{staging_id}.bin"))
+    }
+
+    fn lock_consumption(&self) -> Result<File, ContentStagingError> {
+        if let Some(parent) = self.lock_path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|err| ContentStagingError::Io(err.to_string()))?;
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&self.lock_path)
+            .map_err(|err| ContentStagingError::Io(err.to_string()))?;
+        file.lock()
+            .map_err(|err| ContentStagingError::Io(err.to_string()))?;
+        Ok(file)
+    }
+
+    fn append_metadata(&self, record: &StagedContentRecord) -> Result<(), ContentStagingError> {
+        if let Some(parent) = self.metadata_path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|err| ContentStagingError::Io(err.to_string()))?;
+        }
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.metadata_path)
+            .map_err(|err| ContentStagingError::Io(err.to_string()))?;
+        let line = serde_json::to_string(record)
+            .map_err(|err| ContentStagingError::Json(err.to_string()))?;
+        writeln!(file, "{line}").map_err(|err| ContentStagingError::Io(err.to_string()))
+    }
+
+    fn find_latest(
+        &self,
+        staging_id: Uuid,
+    ) -> Result<Option<StagedContentRecord>, ContentStagingError> {
+        if !Path::new(&self.metadata_path).exists() {
+            return Ok(None);
+        }
+        let file = File::open(&self.metadata_path)
+            .map_err(|err| ContentStagingError::Io(err.to_string()))?;
+        let reader = BufReader::new(file);
+        let mut latest = None;
+        for line in reader.lines() {
+            let line = line.map_err(|err| ContentStagingError::Io(err.to_string()))?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let record: StagedContentRecord = serde_json::from_str(&line)
+                .map_err(|err| ContentStagingError::Json(err.to_string()))?;
+            if record.staging_id == staging_id {
+                latest = Some(record);
+            }
+        }
+        Ok(latest)
+    }
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    hex_lower(&digest)
+}
+
+fn now_epoch() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        output.push(HEX[(byte >> 4) as usize] as char);
+        output.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::principal::{PrincipalKind, PrincipalMapping};
+    use std::collections::BTreeSet;
+    use std::sync::{Arc, Barrier};
+
+    fn principal(subject: &str) -> Principal {
+        Principal {
+            issuer: "https://sso.example/realms/main".to_string(),
+            subject: subject.to_string(),
+            oauth_client: Some("agent".to_string()),
+            scopes: BTreeSet::new(),
+            preferred_username: Some("agent".to_string()),
+        }
+    }
+
+    fn mapping(login: &str) -> PrincipalMapping {
+        PrincipalMapping {
+            issuer: "https://sso.example/realms/main".to_string(),
+            subject: "subject-1".to_string(),
+            forgejo_login: login.to_string(),
+            forgejo_user_id: Some(42),
+            forgejo_email: None,
+            forgejo_full_name: None,
+            enabled: true,
+            principal_type: PrincipalKind::Agent,
+            api_token_env: Some("FORGEJO_TOKEN".to_string()),
+        }
+    }
+
+    #[test]
+    fn staged_content_is_bound_to_target_and_hash() {
+        let dir = std::env::temp_dir().join(format!("staging-{}", Uuid::now_v7()));
+        let store = ContentStagingStore::new(dir.clone(), 60);
+        let payload = vec![b'a'; 727_000];
+        let encoded = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            payload.as_slice(),
+        );
+        let grant = store
+            .stage(
+                "rawholding/example:uv.lock",
+                &encoded,
+                None,
+                &principal("executor"),
+                &mapping("executor-user"),
+            )
+            .unwrap();
+        assert_eq!(grant.byte_length, 727_000);
+        assert!(matches!(
+            store.resolve(
+                &grant.staging_id.to_string(),
+                "rawholding/other:uv.lock",
+                &grant.content_sha256,
+            ),
+            Err(ContentStagingError::TargetMismatch)
+        ));
+        let resolved = store
+            .resolve(
+                &grant.staging_id.to_string(),
+                "rawholding/example:uv.lock",
+                &grant.content_sha256,
+            )
+            .unwrap();
+        assert_eq!(resolved.byte_length, 727_000);
+        assert!(matches!(
+            store.resolve(
+                &grant.staging_id.to_string(),
+                "rawholding/example:uv.lock",
+                &grant.content_sha256,
+            ),
+            Err(ContentStagingError::AlreadyConsumed)
+        ));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn staged_content_rejects_hash_tamper() {
+        let dir = std::env::temp_dir().join(format!("staging-{}", Uuid::now_v7()));
+        let store = ContentStagingStore::new(dir.clone(), 60);
+        let encoded =
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b"tamper-test");
+        let grant = store
+            .stage(
+                "rawholding/example:README.md",
+                &encoded,
+                None,
+                &principal("executor"),
+                &mapping("executor-user"),
+            )
+            .unwrap();
+        assert!(matches!(
+            store.resolve(
+                &grant.staging_id.to_string(),
+                "rawholding/example:README.md",
+                "0000000000000000000000000000000000000000000000000000000000000000",
+            ),
+            Err(ContentStagingError::HashMismatch)
+        ));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn staged_content_rejects_expired_records() {
+        let dir = std::env::temp_dir().join(format!("staging-expired-{}", Uuid::now_v7()));
+        let store = ContentStagingStore::new(dir.clone(), 1);
+        let encoded =
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b"expiry-test");
+        let grant = store
+            .stage(
+                "rawholding/example:README.md",
+                &encoded,
+                None,
+                &principal("executor"),
+                &mapping("executor-user"),
+            )
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        assert!(matches!(
+            store.resolve(
+                &grant.staging_id.to_string(),
+                "rawholding/example:README.md",
+                &grant.content_sha256,
+            ),
+            Err(ContentStagingError::Expired)
+        ));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn staged_content_rejects_missing_stage() {
+        let dir = std::env::temp_dir().join(format!("staging-missing-{}", Uuid::now_v7()));
+        let store = ContentStagingStore::new(dir.clone(), 60);
+        assert!(matches!(
+            store.resolve(
+                "01932f4a-7b6e-7000-8000-000000000099",
+                "rawholding/example:README.md",
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            ),
+            Err(ContentStagingError::NotFound)
+        ));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn concurrent_staged_content_consumers_allow_exactly_one_resolution() {
+        let dir = std::env::temp_dir().join(format!("staging-concurrent-{}", Uuid::now_v7()));
+        let first_store = ContentStagingStore::new(dir.clone(), 60);
+        let second_store = ContentStagingStore::new(dir.clone(), 60);
+        let encoded = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            b"concurrent-staging",
+        );
+        let grant = first_store
+            .stage(
+                "rawholding/example:README.md",
+                &encoded,
+                None,
+                &principal("executor"),
+                &mapping("executor-user"),
+            )
+            .unwrap();
+        let barrier = Arc::new(Barrier::new(2));
+        let run_resolver = |store: ContentStagingStore, barrier: Arc<Barrier>| {
+            let staging_id = grant.staging_id.to_string();
+            let hash = grant.content_sha256.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                store.resolve(&staging_id, "rawholding/example:README.md", &hash)
+            })
+        };
+        let first = run_resolver(first_store, Arc::clone(&barrier));
+        let second = run_resolver(second_store, barrier);
+        let results = [first.join().unwrap(), second.join().unwrap()];
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        assert_eq!(
+            results
+                .iter()
+                .filter(|result| matches!(result, Err(ContentStagingError::AlreadyConsumed)))
+                .count(),
+            1
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
