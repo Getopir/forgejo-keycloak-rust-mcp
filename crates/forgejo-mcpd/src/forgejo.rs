@@ -988,6 +988,9 @@ impl ForgejoClient {
     pub const MAX_STATUS_RESPONSE_BYTES: usize = 256 * 1024;
     pub const MAX_BRANCH_OUTPUT_BYTES: usize = 320 * 1024;
     pub const MAX_FILE_RESPONSE_BYTES: usize = 1536 * 1024;
+    /// Upper bound for successful repository-file write responses that echo large
+    /// base64 content before the compact `commit` object.
+    pub const MAX_FILE_WRITE_RESPONSE_BYTES: usize = 1536 * 1024;
 
     pub fn with_timeouts(
         base_url: impl Into<String>,
@@ -1214,20 +1217,20 @@ impl ForgejoClient {
             .await
             .map_err(|err| ForgejoError::Request(err.to_string()))?;
         let status = response.status();
-        let response_body = read_bounded_body(response, Self::MAX_STATUS_RESPONSE_BYTES).await?;
-        if !status.is_success() {
+        let commit_sha = if status.is_success() {
+            extract_commit_sha_from_file_write_response(
+                response,
+                Self::MAX_FILE_WRITE_RESPONSE_BYTES,
+            )
+            .await?
+        } else {
+            let response_body =
+                read_bounded_body(response, Self::MAX_STATUS_RESPONSE_BYTES).await?;
             return Err(ForgejoError::Api {
                 status,
                 body: bounded_utf8(&response_body, 4096),
             });
-        }
-        let value = serde_json::from_slice::<serde_json::Value>(&response_body)
-            .unwrap_or_else(|_| serde_json::json!({}));
-        let commit_sha = value
-            .pointer("/commit/sha")
-            .or_else(|| value.pointer("/commit/id"))
-            .and_then(|value| value.as_str())
-            .map(|value| bounded_string(value.to_string(), 128));
+        };
         Ok((
             RepositoryFileWriteSummary {
                 resource_uri: target.resource_uri(),
@@ -3997,6 +4000,69 @@ fn bounded_string(value: String, max_bytes: usize) -> String {
     bounded_utf8(value.as_bytes(), max_bytes)
 }
 
+async fn extract_commit_sha_from_file_write_response(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Option<String>, ForgejoError> {
+    let mut buffer = Vec::new();
+    let mut total_read = 0usize;
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|err| ForgejoError::Request(err.to_string()))?
+    {
+        total_read = total_read.saturating_add(chunk.len());
+        if total_read > max_bytes {
+            return Err(ForgejoError::ResponseTooLarge { limit: max_bytes });
+        }
+        buffer.extend_from_slice(&chunk);
+        if commit_sha_from_file_write_json(&buffer).is_some() {
+            while response
+                .chunk()
+                .await
+                .map_err(|err| ForgejoError::Request(err.to_string()))?
+                .is_some()
+            {}
+            return Ok(commit_sha_from_file_write_json(&buffer));
+        }
+    }
+    Ok(commit_sha_from_file_write_json(&buffer))
+}
+
+fn commit_sha_from_file_write_json(buffer: &[u8]) -> Option<String> {
+    let value = serde_json::from_slice::<serde_json::Value>(buffer).ok();
+    if let Some(value) = value {
+        return value
+            .pointer("/commit/sha")
+            .or_else(|| value.pointer("/commit/id"))
+            .and_then(|value| value.as_str())
+            .map(|value| bounded_string(value.to_string(), 128));
+    }
+    let text = String::from_utf8_lossy(buffer);
+    let commit_start = text.rfind("\"commit\"")?;
+    let slice = &text[commit_start..];
+    for key in ["\"sha\"", "\"id\""] {
+        if let Some(pos) = slice.find(key) {
+            let after_key = slice[pos + key.len()..].trim_start();
+            if !after_key.starts_with(':') {
+                continue;
+            }
+            let after_colon = after_key[1..].trim_start();
+            if !after_colon.starts_with('"') {
+                continue;
+            }
+            let inner = &after_colon[1..];
+            let end = inner.find('"')?;
+            let sha = inner[..end].trim();
+            if sha.is_empty() || sha.len() > 128 {
+                continue;
+            }
+            return Some(bounded_string(sha.to_string(), 128));
+        }
+    }
+    None
+}
+
 async fn read_bounded_body(
     mut response: reqwest::Response,
     max_bytes: usize,
@@ -4658,6 +4724,47 @@ mod tests {
                 "PATCH /api/v1/repos/rawholding/example HTTP/1.1\r\n",
                 "DELETE /api/v1/repos/rawholding/example HTTP/1.1\r\n",
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn write_repository_file_succeeds_when_success_response_echoes_large_content() {
+        let large_content = base64::engine::general_purpose::STANDARD.encode(vec![b'a'; 300_000]);
+        let response = serde_json::json!({
+            "content": {
+                "name": "large.bin",
+                "path": "large.bin",
+                "sha": "blobsha",
+                "type": "file",
+                "content": large_content,
+                "encoding": "base64"
+            },
+            "commit": {"sha": "commit456"}
+        })
+        .to_string();
+        assert!(response.len() > ForgejoClient::MAX_STATUS_RESPONSE_BYTES);
+        let (address, server) = spawn_json_sequence(vec![("200 OK", response)]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let file = RepositoryFileTarget::parse("rawholding/example:large.bin").unwrap();
+        let update = RepositoryFileWriteOptions::from_body(
+            Some(r#"{"content":"dXBkYXRlZA==","sha":"blob123","branch":"feature"}"#),
+            true,
+        )
+        .unwrap();
+        let (summary, status) = client
+            .write_repository_file("token", &file, &update, true)
+            .await
+            .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(summary.commit_sha.as_deref(), Some("commit456"));
+        assert_eq!(
+            server.join().unwrap(),
+            vec!["PUT /api/v1/repos/rawholding/example/contents/large.bin HTTP/1.1\r\n"]
         );
     }
 
