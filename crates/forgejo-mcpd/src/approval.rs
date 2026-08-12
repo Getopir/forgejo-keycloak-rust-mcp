@@ -368,6 +368,115 @@ mod tests {
         }
     }
 
+    fn staged_manifest_request() -> McpProbeRequest {
+        McpProbeRequest {
+            operation: "update_repository_file".to_string(),
+            requested_operation: None,
+            target: Some("rawholding/smoothie:uv.lock".to_string()),
+            query: None,
+            limit: None,
+            cursor: None,
+            state: None,
+            body: Some(
+                r#"{"branch":"fix/pr5","sha":"17ed8217bd16637f20f62d82223acc58ce30858d","content_sha256":"43d172d808ab82ec24ed10f2fe90d0f329284664020a02a05c48392c0c2fa107","staging_id":"01932f4a-7b6e-7000-8000-000000000001","message":"update uv.lock"}"#.to_string(),
+            ),
+            approval_id: None,
+            dry_run: false,
+            unknown_fields: Default::default(),
+        }
+    }
+
+    #[test]
+    fn approval_accepts_hash_bound_staged_manifest_without_inline_content() {
+        let dir = std::env::temp_dir().join(format!("approval-{}.jsonl", Uuid::now_v7()));
+        let store = ApprovalStore::new(dir, 60);
+        let approver = principal("approver-subject");
+        let approver_mapping = mapping("approver-user");
+        let executor = principal("executor-subject");
+        let executor_mapping = mapping("executor-user");
+        let mut request = staged_manifest_request();
+        let grant = store
+            .create(
+                "update_repository_file",
+                &request,
+                &approver,
+                &approver_mapping,
+            )
+            .unwrap();
+        request.approval_id = Some(grant.approval_id.to_string());
+        assert!(
+            store
+                .validate(&request, &executor, &executor_mapping)
+                .is_ok()
+        );
+        request.body = Some(r#"{"branch":"fix/pr5","sha":"17ed8217","content_sha256":"43d172d8","staging_id":"01932f4a-7b6e-7000-8000-000000000001","message":"tampered"}"#.to_string());
+        assert!(matches!(
+            store.validate(&request, &executor, &executor_mapping),
+            Err(ApprovalError::BodyMismatch)
+        ));
+    }
+
+    #[test]
+    fn approval_rejects_wrong_branch_or_current_sha_in_staged_manifest() {
+        let dir = std::env::temp_dir().join(format!("approval-branch-{}.jsonl", Uuid::now_v7()));
+        let store = ApprovalStore::new(dir, 60);
+        let approver = principal("approver-subject");
+        let approver_mapping = mapping("approver-user");
+        let executor = principal("executor-subject");
+        let executor_mapping = mapping("executor-user");
+        let mut request = staged_manifest_request();
+        let grant = store
+            .create(
+                "update_repository_file",
+                &request,
+                &approver,
+                &approver_mapping,
+            )
+            .unwrap();
+        request.approval_id = Some(grant.approval_id.to_string());
+
+        request.body = Some(
+            r#"{"branch":"main","sha":"17ed8217bd16637f20f62d82223acc58ce30858d","content_sha256":"43d172d808ab82ec24ed10f2fe90d0f329284664020a02a05c48392c0c2fa107","staging_id":"01932f4a-7b6e-7000-8000-000000000001","message":"update uv.lock"}"#.to_string(),
+        );
+        assert!(matches!(
+            store.validate(&request, &executor, &executor_mapping),
+            Err(ApprovalError::BodyMismatch)
+        ));
+
+        request.body = Some(
+            r#"{"branch":"fix/pr5","sha":"0000000000000000000000000000000000000000","content_sha256":"43d172d808ab82ec24ed10f2fe90d0f329284664020a02a05c48392c0c2fa107","staging_id":"01932f4a-7b6e-7000-8000-000000000001","message":"update uv.lock"}"#.to_string(),
+        );
+        assert!(matches!(
+            store.validate(&request, &executor, &executor_mapping),
+            Err(ApprovalError::BodyMismatch)
+        ));
+    }
+
+    #[test]
+    fn approval_rejects_wrong_target_for_staged_manifest() {
+        let dir = std::env::temp_dir().join(format!("approval-target-{}.jsonl", Uuid::now_v7()));
+        let store = ApprovalStore::new(dir, 60);
+        let approver = principal("approver-subject");
+        let approver_mapping = mapping("approver-user");
+        let executor = principal("executor-subject");
+        let executor_mapping = mapping("executor-user");
+        let mut request = staged_manifest_request();
+        let grant = store
+            .create(
+                "update_repository_file",
+                &request,
+                &approver,
+                &approver_mapping,
+            )
+            .unwrap();
+        request.approval_id = Some(grant.approval_id.to_string());
+        request.target = Some("rawholding/other:uv.lock".to_string());
+        assert!(matches!(
+            store.validate(&request, &executor, &executor_mapping),
+            Err(ApprovalError::TargetMismatch)
+        ));
+    }
+
     #[test]
     fn approval_is_bound_to_exact_body() {
         let dir = std::env::temp_dir().join(format!("approval-{}.jsonl", Uuid::now_v7()));
@@ -411,6 +520,27 @@ mod tests {
         assert!(matches!(
             store.validate(&request, &principal("subject-1"), &mapping("agent-user")),
             Err(ApprovalError::ApproverExecutorSame)
+        ));
+    }
+
+    #[test]
+    fn expired_approval_cannot_be_consumed() {
+        let dir = std::env::temp_dir().join(format!("approval-expired-{}.jsonl", Uuid::now_v7()));
+        let store = ApprovalStore::new(dir, 1);
+        let mut request = request("merge_pull_request");
+        let grant = store
+            .create(
+                "merge_pull_request",
+                &request,
+                &principal("approver"),
+                &mapping("approver-user"),
+            )
+            .unwrap();
+        request.approval_id = Some(grant.approval_id.to_string());
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        assert!(matches!(
+            store.validate(&request, &principal("executor"), &mapping("executor-user")),
+            Err(ApprovalError::Expired)
         ));
     }
 

@@ -52,7 +52,12 @@ pub struct CreatedBranchSummary {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RepositoryFileWriteOptions {
-    pub content: String,
+    #[serde(default)]
+    pub content: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staging_id: Option<String>,
     #[serde(default)]
     pub sha: Option<String>,
     #[serde(default)]
@@ -3141,16 +3146,88 @@ impl RepositoryFileWriteOptions {
         Ok(options)
     }
 
+    pub fn is_staged(&self) -> bool {
+        self.staging_id
+            .as_ref()
+            .is_some_and(|value| !value.trim().is_empty())
+            || self
+                .content_sha256
+                .as_ref()
+                .is_some_and(|value| !value.trim().is_empty())
+    }
+
+    pub fn apply_resolved_content(
+        &mut self,
+        staging_id: &str,
+        content_sha256: &str,
+        content_base64: &str,
+    ) -> Result<(), ForgejoError> {
+        let expected_id = self
+            .staging_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or(ForgejoError::InvalidRepositoryFileOptions)?;
+        if expected_id != staging_id {
+            return Err(ForgejoError::InvalidRepositoryFileOptions);
+        }
+        let expected_hash = self
+            .content_sha256
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or(ForgejoError::InvalidRepositoryFileOptions)?;
+        if expected_hash != content_sha256 {
+            return Err(ForgejoError::InvalidRepositoryFileOptions);
+        }
+        self.content = Some(content_base64.to_string());
+        self.staging_id = None;
+        self.content_sha256 = None;
+        Ok(())
+    }
+
     fn validate(&self, update: bool) -> Result<(), ForgejoError> {
-        let decoded = base64::engine::general_purpose::STANDARD
-            .decode(self.content.trim())
-            .map_err(|_| ForgejoError::InvalidRepositoryFileOptions)?;
-        if decoded.len() > 1024 * 1024
-            || update
-                != self
-                    .sha
-                    .as_ref()
-                    .is_some_and(|sha| !sha.trim().is_empty() && sha.len() <= 128)
+        let inline = self
+            .content
+            .as_ref()
+            .is_some_and(|value| !value.trim().is_empty());
+        let staged = self.is_staged();
+        if inline == staged {
+            return Err(ForgejoError::InvalidRepositoryFileOptions);
+        }
+        if inline {
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(self.content.as_ref().unwrap().trim())
+                .map_err(|_| ForgejoError::InvalidRepositoryFileOptions)?;
+            if decoded.len() > 1024 * 1024 {
+                return Err(ForgejoError::InvalidRepositoryFileOptions);
+            }
+        } else {
+            let staging_id = self
+                .staging_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or(ForgejoError::InvalidRepositoryFileOptions)?;
+            uuid::Uuid::parse_str(staging_id)
+                .map_err(|_| ForgejoError::InvalidRepositoryFileOptions)?;
+            let content_sha256 = self
+                .content_sha256
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or(ForgejoError::InvalidRepositoryFileOptions)?;
+            if content_sha256.len() != 64
+                || !content_sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+            {
+                return Err(ForgejoError::InvalidRepositoryFileOptions);
+            }
+        }
+        if update
+            != self
+                .sha
+                .as_ref()
+                .is_some_and(|sha| !sha.trim().is_empty() && sha.len() <= 128)
             || self
                 .branch
                 .as_ref()
@@ -4460,6 +4537,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(create.branch.as_deref(), Some("main"));
+        let staged = RepositoryFileWriteOptions::from_body(
+            Some(r#"{"staging_id":"01932f4a-7b6e-7000-8000-000000000001","content_sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","sha":"abc123","branch":"main","message":"Update file"}"#),
+            true,
+        )
+        .unwrap();
+        assert!(staged.is_staged());
+        assert!(staged.content.is_none());
         assert!(
             RepositoryFileWriteOptions::from_body(
                 Some(r#"{"content":"aGVsbG8=","sha":"abc"}"#),
@@ -4473,6 +4557,19 @@ mod tests {
         );
         assert!(UpdateRepositoryOptions::from_body(Some("{}")).is_err());
         assert!(UpdateRepositoryOptions::from_body(Some(r#"{"description":"Updated"}"#)).is_ok());
+
+        let small_inline = RepositoryFileWriteOptions::from_body(
+            Some(r#"{"content":"aGVsbG8=","branch":"main","sha":"abc123","message":"Small inline update"}"#),
+            true,
+        )
+        .unwrap();
+        assert!(!small_inline.is_staged());
+        assert!(small_inline.content.is_some());
+        let oversized_inline = format!(
+            r#"{{"content":"{}","branch":"main","sha":"abc123","message":"Too large"}}"#,
+            base64::engine::general_purpose::STANDARD.encode(vec![b'x'; 1_048_577])
+        );
+        assert!(RepositoryFileWriteOptions::from_body(Some(&oversized_inline), true).is_err());
     }
 
     #[tokio::test]

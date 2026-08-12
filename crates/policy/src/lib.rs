@@ -187,11 +187,18 @@ impl OperationRegistry {
                 description: "Read one bounded repository file and metadata through mapped Forgejo identity.",
             },
             Operation {
+                name: "stage_repository_file_content",
+                scope: "forgejo:repo:write",
+                risk: RiskClass::WriteAdditive,
+                approval_required: false,
+                description: "Stage one bounded repository file payload server-side and return a hash-bound staging reference for approval.",
+            },
+            Operation {
                 name: "update_repository_file",
                 scope: "forgejo:repo:write",
                 risk: RiskClass::WriteMutating,
                 approval_required: true,
-                description: "Update one bounded repository file and server-side commit after exact-payload approval.",
+                description: "Update one bounded repository file and server-side commit after exact-payload or hash-bound staged-content approval.",
             },
             Operation {
                 name: "delete_branch",
