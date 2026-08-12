@@ -241,9 +241,10 @@ Resource summaries include `resource_uri` values. Current forms are:
 | `get_branch_status` | `forgejo:repo:read` | Read private | No | Returns one typed branch target, protection metadata, at most 50 required contexts, and at most 50 combined commit-status summaries. |
 | `get_required_checks` | `forgejo:repo:read` | Read private | No | Returns at most 50 required status-check contexts for one branch. |
 | `get_repository_file` | `forgejo:repo:read` | Read private | No | Reads one file with a 1 MiB decoded-content limit; `query` selects an optional ref. |
+| `stage_repository_file_content` | `forgejo:repo:write` | Write additive | No | Stages one bounded repository file payload server-side and returns a hash-bound staging reference for approval. |
 | `create_branch` | `forgejo:pr:write` | Write additive | No | Creates one validated branch from `old_branch_name` (default `main`) and returns authoritative branch metadata. |
 | `create_repository_file` | `forgejo:repo:write` | Write mutating | Yes | Creates one file and server-side commit from bounded base64 content. |
-| `update_repository_file` | `forgejo:repo:write` | Write mutating | Yes | Updates one file using its current blob SHA and creates a server-side commit. |
+| `update_repository_file` | `forgejo:repo:write` | Write mutating | Yes | Updates one file using its current blob SHA and creates a server-side commit from inline base64 content or a hash-bound staged manifest. |
 | `delete_branch` | `forgejo:pr:write` | Destructive | Yes | Deletes one non-default branch after approval. |
 | `update_repository` | `forgejo:org:admin` | Write mutating | Yes | Updates only the documented bounded repository fields. |
 | `list_repository_issues` | `forgejo:issue:read` | Read private | No | Lists bounded issue summaries for `owner/repository`. |
@@ -324,6 +325,15 @@ capped at 64 KiB, the combined-status document at 256 KiB, and both calls use
 the configured Forgejo connect and request timeouts. The serialized operation
 result has a final 320 KiB ceiling. Forgejo remains the final
 repository ACL authority for the mapped principal.
+
+Repository file targets use `owner/repository:path` or
+`forgejo://file/owner/repository/path`. Approval-backed create/update bodies use
+base64 `content`, optional `branch`, `new_branch`, `message`, and `signoff`;
+updates also require the current file `sha`. Large updates may stage bytes once
+with `stage_repository_file_content`, which returns `staging_id` and
+`content_sha256`, then approve and execute `update_repository_file` with a
+compact manifest containing `staging_id`, `content_sha256`, `branch`, `sha`, and
+`message` instead of inline `content`.
 
 ```json
 {"operation":"list_pull_requests","target":"GetOpir/forgejo-keycloak-rust-mcp","state":"open","limit":25}
