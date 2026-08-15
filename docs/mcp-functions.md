@@ -240,8 +240,8 @@ Resource summaries include `resource_uri` values. Current forms are:
 | `list_repository_metadata` | `forgejo:repo:read` | Read private | No | Maps the Keycloak principal to a Forgejo account and fetches bounded repository metadata through Forgejo API when Phase 1 config is present. |
 | `get_branch_status` | `forgejo:repo:read` | Read private | No | Returns one typed branch target, protection metadata, at most 50 required contexts, and at most 50 combined commit-status summaries. |
 | `get_required_checks` | `forgejo:repo:read` | Read private | No | Returns at most 50 required status-check contexts for one branch. |
-| `get_repository_file` | `forgejo:repo:read` | Read private | No | Reads one file with a 1 MiB decoded-content limit; `query` selects an optional ref. |
-| `stage_repository_file_content` | `forgejo:repo:write` | Write additive | No | Stages one bounded repository file payload server-side and returns a hash-bound staging reference for approval. |
+| `get_repository_file` | `forgejo:repo:read` | Read private | No | Reads one file; `query` selects an optional ref; `state=metadata` returns path/ref/blob SHA/size without decoded content. |
+| `stage_repository_file_content` | `forgejo:repo:write` | Write additive | No | Stages one repository file payload server-side and returns a hash-bound staging reference for approval. |
 | `create_branch` | `forgejo:pr:write` | Write additive | No | Creates one validated branch from `old_branch_name` (default `main`) and returns authoritative branch metadata. |
 | `create_repository_file` | `forgejo:repo:write` | Write mutating | Yes | Creates one file and server-side commit from bounded base64 content. |
 | `update_repository_file` | `forgejo:repo:write` | Write mutating | Yes | Updates one file using its current blob SHA and creates a server-side commit from inline base64 content or a hash-bound staged manifest. |

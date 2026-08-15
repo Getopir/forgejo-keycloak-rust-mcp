@@ -133,6 +133,36 @@ struct ForgejoRepositoryFile {
     download_url: Option<String>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+struct ForgejoCommitTreeSha {
+    commit: ForgejoCommitTreeShaInner,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ForgejoCommitTreeShaInner {
+    tree: ForgejoShaRef,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ForgejoShaRef {
+    sha: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ForgejoGitTreeResponse {
+    tree: Vec<ForgejoGitTreeEntry>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ForgejoGitTreeEntry {
+    path: String,
+    sha: String,
+    #[serde(rename = "type")]
+    entry_type: String,
+    #[serde(default)]
+    size: Option<u64>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct RepositoryFileSummary {
     pub resource_uri: String,
@@ -1385,6 +1415,54 @@ impl ForgejoClient {
                 html_url: file.html_url.map(|value| bounded_string(value, 2048)),
                 download_url: file.download_url.map(|value| bounded_string(value, 2048)),
                 reference: reference.map(ToString::to_string),
+            },
+            status,
+        ))
+    }
+
+    pub async fn repository_file_metadata(
+        &self,
+        token: &str,
+        target: &RepositoryFileTarget,
+        reference: Option<&str>,
+    ) -> Result<(RepositoryFileSummary, u16), ForgejoError> {
+        if reference.is_some_and(|value| value.trim().is_empty() || value.len() > 255) {
+            return Err(ForgejoError::InvalidRepositoryFileTarget);
+        }
+        let ref_name = match reference.map(str::trim).filter(|value| !value.is_empty()) {
+            Some(value) => value.to_string(),
+            None => {
+                let (metadata, _) = self.repository_metadata(token, &target.repository).await?;
+                metadata
+                    .default_branch
+                    .filter(|branch| !branch.trim().is_empty())
+                    .ok_or(ForgejoError::InvalidRepositoryFileTarget)?
+            }
+        };
+        let tree_sha = self
+            .git_commit_tree_sha(token, &target.repository, &ref_name)
+            .await?;
+        let (entry, status) = self
+            .git_tree_blob_entry(token, &target.repository, &tree_sha, &target.path)
+            .await?;
+        let name = target
+            .path
+            .rsplit('/')
+            .next()
+            .unwrap_or(target.path.as_str());
+        Ok((
+            RepositoryFileSummary {
+                resource_uri: target.resource_uri(),
+                repository_uri: target.repository.resource_uri(),
+                name: bounded_string(name.to_string(), 255),
+                path: bounded_string(target.path.clone(), 1024),
+                sha: bounded_string(entry.sha, 128),
+                size: entry.size,
+                encoding: None,
+                content: None,
+                html_url: None,
+                download_url: None,
+                reference: Some(ref_name),
             },
             status,
         ))
@@ -2670,6 +2748,78 @@ impl ForgejoClient {
         let value = serde_json::from_slice::<T>(&body)
             .map_err(|err| ForgejoError::Request(err.to_string()))?;
         Ok((value, status.as_u16()))
+    }
+
+    async fn git_commit_tree_sha(
+        &self,
+        token: &str,
+        repository: &RepositoryTarget,
+        reference: &str,
+    ) -> Result<String, ForgejoError> {
+        let url = format!(
+            "{}/api/v1/repos/{}/{}/commits/{}",
+            self.base_url,
+            repository.owner,
+            repository.repo,
+            percent_encode_path(reference),
+        );
+        let (commit, _) = self
+            .get_json_bounded::<ForgejoCommitTreeSha>(
+                token,
+                url,
+                &[],
+                Self::MAX_STATUS_RESPONSE_BYTES,
+            )
+            .await?;
+        Ok(commit.commit.tree.sha)
+    }
+
+    async fn git_tree_blob_entry(
+        &self,
+        token: &str,
+        repository: &RepositoryTarget,
+        tree_sha: &str,
+        path: &str,
+    ) -> Result<(ForgejoGitTreeEntry, u16), ForgejoError> {
+        let segments: Vec<&str> = path
+            .split('/')
+            .filter(|segment| !segment.is_empty())
+            .collect();
+        if segments.is_empty() {
+            return Err(ForgejoError::InvalidRepositoryFileTarget);
+        }
+        let mut current_sha = tree_sha.to_string();
+        for (index, segment) in segments.iter().enumerate() {
+            let is_leaf = index + 1 == segments.len();
+            let url = format!(
+                "{}/api/v1/repos/{}/{}/git/trees/{}",
+                self.base_url, repository.owner, repository.repo, current_sha,
+            );
+            let (tree, status) = self
+                .get_json_bounded::<ForgejoGitTreeResponse>(
+                    token,
+                    url,
+                    &[],
+                    Self::MAX_STATUS_RESPONSE_BYTES,
+                )
+                .await?;
+            let entry = tree
+                .tree
+                .iter()
+                .find(|entry| entry.path == *segment)
+                .ok_or(ForgejoError::InvalidRepositoryFileTarget)?;
+            if is_leaf {
+                if entry.entry_type != "blob" {
+                    return Err(ForgejoError::InvalidRepositoryFileTarget);
+                }
+                return Ok((entry.clone(), status));
+            }
+            if entry.entry_type != "tree" {
+                return Err(ForgejoError::InvalidRepositoryFileTarget);
+            }
+            current_sha.clone_from(&entry.sha);
+        }
+        Err(ForgejoError::InvalidRepositoryFileTarget)
     }
 
     async fn get_json_optional<T: for<'de> Deserialize<'de>>(
@@ -4899,6 +5049,59 @@ mod tests {
         assert_eq!(
             server.join().unwrap(),
             vec!["POST /api/v1/repos/rawholding/example/contents HTTP/1.1\r\n"]
+        );
+    }
+
+    #[tokio::test]
+    async fn metadata_only_repository_file_avoids_content_and_returns_blob_sha() {
+        let commit = serde_json::json!({
+            "commit": { "tree": { "sha": "tree-root" } }
+        })
+        .to_string();
+        let root_tree = serde_json::json!({
+            "sha": "tree-root",
+            "tree": [
+                {"path": "docs", "sha": "tree-docs", "type": "tree", "size": 0},
+                {"path": "large.bin", "sha": "blob-large", "type": "blob", "size": 2097152}
+            ]
+        })
+        .to_string();
+        let docs_tree = serde_json::json!({
+            "sha": "tree-docs",
+            "tree": [
+                {"path": "read me.md", "sha": "blob123", "type": "blob", "size": 5}
+            ]
+        })
+        .to_string();
+        let (address, server) = spawn_json_sequence(vec![
+            ("200 OK", commit),
+            ("200 OK", root_tree),
+            ("200 OK", docs_tree),
+        ]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let target = RepositoryFileTarget::parse("rawholding/example:docs/read me.md").unwrap();
+
+        let (file, status) = client
+            .repository_file_metadata("token", &target, Some("main"))
+            .await
+            .unwrap();
+
+        assert_eq!(status, 200);
+        assert_eq!(file.sha, "blob123");
+        assert_eq!(file.size, Some(5));
+        assert!(file.content.is_none());
+        assert_eq!(
+            server.join().unwrap(),
+            vec![
+                "GET /api/v1/repos/rawholding/example/commits/main HTTP/1.1\r\n",
+                "GET /api/v1/repos/rawholding/example/git/trees/tree-root HTTP/1.1\r\n",
+                "GET /api/v1/repos/rawholding/example/git/trees/tree-docs HTTP/1.1\r\n",
+            ]
         );
     }
 

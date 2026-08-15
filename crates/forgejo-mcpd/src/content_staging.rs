@@ -11,15 +11,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
-const DEFAULT_CONTENT_STAGING_TTL_SECONDS: u64 = 900;
-const MAX_STAGED_BYTES: usize = 1024 * 1024;
-
 #[derive(Debug, Clone)]
 pub struct ContentStagingStore {
     metadata_path: PathBuf,
     content_dir: PathBuf,
     lock_path: PathBuf,
-    ttl_seconds: u64,
     consume_lock: Arc<Mutex<()>>,
 }
 
@@ -75,8 +71,6 @@ pub enum ContentStagingError {
     MissingTarget,
     #[error("staging body must contain bounded base64 content")]
     MissingContent,
-    #[error("staged content exceeds the 1 MiB gateway limit")]
-    ContentTooLarge,
     #[error("staged content is not valid base64")]
     InvalidBase64,
     #[error("content_sha256 does not match staged bytes")]
@@ -89,8 +83,6 @@ pub enum ContentStagingError {
     NotFound,
     #[error("staged content record has already been consumed")]
     AlreadyConsumed,
-    #[error("staged content record has expired")]
-    Expired,
     #[error("staged content target does not match this request")]
     TargetMismatch,
     #[error("staged content hash does not match this request")]
@@ -102,7 +94,7 @@ pub enum ContentStagingError {
 }
 
 impl ContentStagingStore {
-    pub fn new(base_dir: PathBuf, ttl_seconds: u64) -> Self {
+    pub fn new(base_dir: PathBuf) -> Self {
         let metadata_path = base_dir.join("staging.jsonl");
         let content_dir = base_dir.join("blobs");
         let lock_path = base_dir.join("staging.lock");
@@ -110,13 +102,8 @@ impl ContentStagingStore {
             metadata_path,
             content_dir,
             lock_path,
-            ttl_seconds: ttl_seconds.max(1),
             consume_lock: Arc::new(Mutex::new(())),
         }
-    }
-
-    pub fn default_ttl_seconds() -> u64 {
-        DEFAULT_CONTENT_STAGING_TTL_SECONDS
     }
 
     pub fn stage(
@@ -143,9 +130,6 @@ impl ContentStagingStore {
             compact.as_bytes(),
         )
         .map_err(|_| ContentStagingError::InvalidBase64)?;
-        if decoded.len() > MAX_STAGED_BYTES {
-            return Err(ContentStagingError::ContentTooLarge);
-        }
         let content_sha256 = sha256_hex(&decoded);
         if let Some(expected) = expected_sha256
             && expected.trim().to_ascii_lowercase() != content_sha256
@@ -170,7 +154,7 @@ impl ContentStagingStore {
             forgejo_login: mapping.forgejo_login.clone(),
             forgejo_user_id: mapping.forgejo_user_id,
             created_at_epoch: now,
-            expires_at_epoch: now.saturating_add(self.ttl_seconds),
+            expires_at_epoch: 0,
             status: StagedContentStatus::Available,
             consumed_by_forgejo_login: None,
             consumed_at_epoch: None,
@@ -227,9 +211,6 @@ impl ContentStagingStore {
             .ok_or(ContentStagingError::NotFound)?;
         if record.status == StagedContentStatus::Consumed {
             return Err(ContentStagingError::AlreadyConsumed);
-        }
-        if now_epoch() > record.expires_at_epoch {
-            return Err(ContentStagingError::Expired);
         }
         if record.target != target {
             return Err(ContentStagingError::TargetMismatch);
@@ -297,9 +278,6 @@ impl ContentStagingStore {
             .ok_or(ContentStagingError::NotFound)?;
         if record.status == StagedContentStatus::Consumed {
             return Err(ContentStagingError::AlreadyConsumed);
-        }
-        if now_epoch() > record.expires_at_epoch {
-            return Err(ContentStagingError::Expired);
         }
         if record.target != target {
             return Err(ContentStagingError::TargetMismatch);
@@ -428,7 +406,7 @@ mod tests {
     #[test]
     fn staged_content_is_bound_to_target_and_hash() {
         let dir = std::env::temp_dir().join(format!("staging-{}", Uuid::now_v7()));
-        let store = ContentStagingStore::new(dir.clone(), 60);
+        let store = ContentStagingStore::new(dir.clone());
         let payload = vec![b'a'; 727_000];
         let encoded = base64::Engine::encode(
             &base64::engine::general_purpose::STANDARD,
@@ -474,7 +452,7 @@ mod tests {
     #[test]
     fn staged_content_rejects_hash_tamper() {
         let dir = std::env::temp_dir().join(format!("staging-{}", Uuid::now_v7()));
-        let store = ContentStagingStore::new(dir.clone(), 60);
+        let store = ContentStagingStore::new(dir.clone());
         let encoded =
             base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b"tamper-test");
         let grant = store
@@ -498,11 +476,11 @@ mod tests {
     }
 
     #[test]
-    fn staged_content_rejects_expired_records() {
-        let dir = std::env::temp_dir().join(format!("staging-expired-{}", Uuid::now_v7()));
-        let store = ContentStagingStore::new(dir.clone(), 1);
+    fn available_record_remains_inspectable_after_former_ttl_boundary() {
+        let dir = std::env::temp_dir().join(format!("staging-ttl-{}", Uuid::now_v7()));
+        let store = ContentStagingStore::new(dir.clone());
         let encoded =
-            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b"expiry-test");
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b"ttl-test");
         let grant = store
             .stage(
                 "rawholding/example:README.md",
@@ -512,14 +490,85 @@ mod tests {
                 &mapping("executor-user"),
             )
             .unwrap();
-        std::thread::sleep(std::time::Duration::from_secs(2));
+        let metadata_path = dir.join("staging.jsonl");
+        let line = std::fs::read_to_string(&metadata_path).unwrap();
+        let mut record: StagedContentRecord = serde_json::from_str(line.trim()).unwrap();
+        record.expires_at_epoch = record.created_at_epoch.saturating_sub(1);
+        std::fs::write(
+            &metadata_path,
+            format!("{}\n", serde_json::to_string(&record).unwrap()),
+        )
+        .unwrap();
+        store
+            .inspect(
+                &grant.staging_id.to_string(),
+                "rawholding/example:README.md",
+                &grant.content_sha256,
+            )
+            .unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn staged_payload_above_one_mib_stages_and_rehashes() {
+        let dir = std::env::temp_dir().join(format!("staging-large-{}", Uuid::now_v7()));
+        let store = ContentStagingStore::new(dir.clone());
+        let payload = vec![b'x'; 1024 * 1024 + 1];
+        let encoded = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            payload.as_slice(),
+        );
+        let grant = store
+            .stage(
+                "rawholding/example:large.bin",
+                &encoded,
+                None,
+                &principal("executor"),
+                &mapping("executor-user"),
+            )
+            .unwrap();
+        assert_eq!(grant.byte_length, payload.len());
+        let resolved = store
+            .inspect(
+                &grant.staging_id.to_string(),
+                "rawholding/example:large.bin",
+                &grant.content_sha256,
+            )
+            .unwrap();
+        assert_eq!(resolved.byte_length, payload.len());
+        assert_eq!(resolved.content_sha256, grant.content_sha256);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn consumed_records_still_reject_reuse() {
+        let dir = std::env::temp_dir().join(format!("staging-consumed-{}", Uuid::now_v7()));
+        let store = ContentStagingStore::new(dir.clone());
+        let encoded =
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b"consume-once");
+        let grant = store
+            .stage(
+                "rawholding/example:README.md",
+                &encoded,
+                None,
+                &principal("executor"),
+                &mapping("executor-user"),
+            )
+            .unwrap();
+        store
+            .consume(
+                &grant.staging_id.to_string(),
+                "rawholding/example:README.md",
+                &grant.content_sha256,
+            )
+            .unwrap();
         assert!(matches!(
-            store.resolve(
+            store.inspect(
                 &grant.staging_id.to_string(),
                 "rawholding/example:README.md",
                 &grant.content_sha256,
             ),
-            Err(ContentStagingError::Expired)
+            Err(ContentStagingError::AlreadyConsumed)
         ));
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -527,7 +576,7 @@ mod tests {
     #[test]
     fn staged_content_rejects_missing_stage() {
         let dir = std::env::temp_dir().join(format!("staging-missing-{}", Uuid::now_v7()));
-        let store = ContentStagingStore::new(dir.clone(), 60);
+        let store = ContentStagingStore::new(dir.clone());
         assert!(matches!(
             store.resolve(
                 "01932f4a-7b6e-7000-8000-000000000099",
@@ -542,7 +591,7 @@ mod tests {
     #[test]
     fn inspect_leaves_staging_available_when_commit_fails() {
         let dir = std::env::temp_dir().join(format!("staging-inspect-{}", Uuid::now_v7()));
-        let store = ContentStagingStore::new(dir.clone(), 60);
+        let store = ContentStagingStore::new(dir.clone());
         let encoded = base64::Engine::encode(
             &base64::engine::general_purpose::STANDARD,
             b"atomic-failure",
@@ -576,8 +625,8 @@ mod tests {
     #[test]
     fn concurrent_staged_content_consumers_allow_exactly_one_resolution() {
         let dir = std::env::temp_dir().join(format!("staging-concurrent-{}", Uuid::now_v7()));
-        let first_store = ContentStagingStore::new(dir.clone(), 60);
-        let second_store = ContentStagingStore::new(dir.clone(), 60);
+        let first_store = ContentStagingStore::new(dir.clone());
+        let second_store = ContentStagingStore::new(dir.clone());
         let encoded = base64::Engine::encode(
             &base64::engine::general_purpose::STANDARD,
             b"concurrent-staging",

@@ -84,8 +84,9 @@ required `new_branch_name` and optional `old_branch_name` (default `main`).
 It uses the mapped Forgejo identity and never returns its token.
 
 Repository file targets use `owner/repository:path` or
-`forgejo://file/owner/repository/path`. `get_repository_file` returns at most
-1 MiB decoded content. Approval-backed create/update bodies use base64
+`forgejo://file/owner/repository/path`. `get_repository_file` returns file
+content by default; pass `state=metadata` for path/ref/blob SHA/size without
+decoded content. Approval-backed create/update bodies use base64
 `content`, optional `branch`, `new_branch`, `message`, and `signoff`; updates
 also require the current file `sha`. Large updates may stage bytes once with
 `stage_repository_file_content`, which returns `staging_id` and

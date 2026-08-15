@@ -106,12 +106,6 @@ struct Args {
     content_staging_dir: Option<PathBuf>,
     #[arg(
         long,
-        env = "FORGEJO_MCPD_CONTENT_STAGING_TTL_SECONDS",
-        default_value_t = ContentStagingStore::default_ttl_seconds()
-    )]
-    content_staging_ttl_seconds: u64,
-    #[arg(
-        long,
         env = "FORGEJO_MCPD_AGENT_RATE_LIMIT_REQUESTS",
         default_value_t = 60
     )]
@@ -264,18 +258,14 @@ fn default_operation() -> String {
 fn content_staging_store_from_args(
     content_staging_dir: Option<&PathBuf>,
     approval_store: Option<&PathBuf>,
-    content_staging_ttl_seconds: u64,
 ) -> Option<ContentStagingStore> {
     if let Some(path) = content_staging_dir {
-        return Some(ContentStagingStore::new(
-            path.clone(),
-            content_staging_ttl_seconds,
-        ));
+        return Some(ContentStagingStore::new(path.clone()));
     }
     approval_store.and_then(|approval_path| {
-        approval_path.parent().map(|parent| {
-            ContentStagingStore::new(parent.join("content-staging"), content_staging_ttl_seconds)
-        })
+        approval_path
+            .parent()
+            .map(|parent| ContentStagingStore::new(parent.join("content-staging")))
     })
 }
 
@@ -341,7 +331,6 @@ async fn main() -> anyhow::Result<()> {
     let content_staging_store = content_staging_store_from_args(
         args.content_staging_dir.as_ref(),
         args.approval_store.as_ref(),
-        args.content_staging_ttl_seconds,
     );
     let state = AppState {
         validator: Arc::new(validator),
@@ -3538,10 +3527,20 @@ async fn repository_file_response(
     body: McpProbeRequest,
     decision: policy::PolicyDecision,
 ) -> axum::response::Response {
+    let metadata_only = match body.state.as_deref() {
+        None => false,
+        Some("metadata") => true,
+        Some(_) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                request_id,
+                "get_repository_file accepts operation, target, optional query, and optional state=metadata",
+            );
+        }
+    };
     if body.requested_operation.is_some()
         || body.limit.is_some()
         || body.cursor.is_some()
-        || body.state.is_some()
         || body.body.is_some()
         || body.approval_id.is_some()
         || body.dry_run
@@ -3550,7 +3549,7 @@ async fn repository_file_response(
         return error_response(
             StatusCode::BAD_REQUEST,
             request_id,
-            "get_repository_file accepts only operation, target, and query fields",
+            "get_repository_file accepts operation, target, optional query, and optional state=metadata",
         );
     }
     let Some(target_text) = body.target.as_deref() else {
@@ -3568,23 +3567,53 @@ async fn repository_file_response(
         Ok(access) => access,
         Err(response) => return response,
     };
-    let (summary, forgejo_status) = match access
-        .forgejo
-        .repository_file(&access.token, &target, body.query.as_deref())
-        .await
-    {
-        Ok(result) => result,
-        Err(err) => {
-            audit_decision(
-                request_id,
-                &principal,
-                Some(&access.mapping),
-                &body,
-                &decision,
-                AuditDecision::DownstreamFailure,
-                forgejo_status_from_error(&err),
-            );
-            return forgejo_error_response(request_id, "Forgejo repository file read failed", err);
+    let (summary, forgejo_status) = if metadata_only {
+        match access
+            .forgejo
+            .repository_file_metadata(&access.token, &target, body.query.as_deref())
+            .await
+        {
+            Ok(result) => result,
+            Err(err) => {
+                audit_decision(
+                    request_id,
+                    &principal,
+                    Some(&access.mapping),
+                    &body,
+                    &decision,
+                    AuditDecision::DownstreamFailure,
+                    forgejo_status_from_error(&err),
+                );
+                return forgejo_error_response(
+                    request_id,
+                    "Forgejo repository file metadata read failed",
+                    err,
+                );
+            }
+        }
+    } else {
+        match access
+            .forgejo
+            .repository_file(&access.token, &target, body.query.as_deref())
+            .await
+        {
+            Ok(result) => result,
+            Err(err) => {
+                audit_decision(
+                    request_id,
+                    &principal,
+                    Some(&access.mapping),
+                    &body,
+                    &decision,
+                    AuditDecision::DownstreamFailure,
+                    forgejo_status_from_error(&err),
+                );
+                return forgejo_error_response(
+                    request_id,
+                    "Forgejo repository file read failed",
+                    err,
+                );
+            }
         }
     };
     audit_success(
@@ -3607,8 +3636,12 @@ async fn repository_file_response(
             trusted_delegation_headers: state.trusted_headers.delegated_headers(&access.mapping),
             operation: body.operation,
             allowed: true,
-            reason: "required scope present and bounded Forgejo repository file returned"
-                .to_string(),
+            reason: if metadata_only {
+                "required scope present and bounded Forgejo repository file metadata returned"
+                    .to_string()
+            } else {
+                "required scope present and bounded Forgejo repository file returned".to_string()
+            },
             required_scope: decision.required_scope.to_string(),
             approval_required: false,
             target: body.target,
@@ -5280,7 +5313,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("staging-main-{}", Uuid::now_v7()));
         let boundary = RecordingForgejoBoundary::bind();
         let mut state = review_test_state(&boundary);
-        state.content_staging_store = Some(ContentStagingStore::new(dir.clone(), 60));
+        state.content_staging_store = Some(ContentStagingStore::new(dir.clone()));
         let target = RepositoryFileTarget::parse("rawholding/example:uv.lock").unwrap();
         let options = RepositoryFileWriteOptions::from_body(
             Some(r#"{"branch":"main","sha":"abc123","staging_id":"01932f4a-7b6e-7000-8000-000000000099","content_sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","message":"update"}"#),

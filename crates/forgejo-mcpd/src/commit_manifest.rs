@@ -353,7 +353,7 @@ mod tests {
     #[test]
     fn manifest_inspect_and_consume_are_separate() {
         let dir = std::env::temp_dir().join(format!("commit-manifest-{}", uuid::Uuid::now_v7()));
-        let store = ContentStagingStore::new(dir.clone(), 60);
+        let store = ContentStagingStore::new(dir.clone());
         let repository = RepositoryTarget::parse("rawholding/example").unwrap();
         let (staging_id, content_sha256) =
             stage_file(&store, &repository, "docs/readme.md", b"hello");
@@ -389,7 +389,7 @@ mod tests {
     #[test]
     fn manifest_supports_large_file_count_without_truncation() {
         let dir = std::env::temp_dir().join(format!("commit-561-{}", uuid::Uuid::now_v7()));
-        let store = ContentStagingStore::new(dir.clone(), 60);
+        let store = ContentStagingStore::new(dir.clone());
         let repository = RepositoryTarget::parse("rawholding/example").unwrap();
         let mut files = Vec::with_capacity(561);
         for index in 0..561 {
