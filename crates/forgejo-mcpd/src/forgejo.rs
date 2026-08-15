@@ -92,6 +92,67 @@ pub struct ChangeFileOperation {
     pub sha: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct ChangeFilesBlobExpectation {
+    pub path: String,
+    pub blob_sha: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ChangeFilesReadbackExpectation {
+    pub base_sha: String,
+    pub message: String,
+    pub paths: Vec<String>,
+    pub blobs: Vec<ChangeFilesBlobExpectation>,
+    pub deleted_paths: Vec<String>,
+}
+
+impl ChangeFilesReadbackExpectation {
+    pub fn from_options(
+        base_sha: String,
+        message: String,
+        options: &ChangeFilesOptions,
+    ) -> Result<Self, ForgejoError> {
+        let mut paths = Vec::with_capacity(options.files.len());
+        let mut blobs = Vec::new();
+        let mut deleted_paths = Vec::new();
+        for file in &options.files {
+            paths.push(file.path.clone());
+            match file.operation.as_str() {
+                "create" | "update" => {
+                    let content = file
+                        .content
+                        .as_deref()
+                        .ok_or(ForgejoError::InvalidCommitManifest)?;
+                    let bytes = base64::engine::general_purpose::STANDARD
+                        .decode(
+                            content
+                                .chars()
+                                .filter(|c| !c.is_whitespace())
+                                .collect::<String>(),
+                        )
+                        .map_err(|_| ForgejoError::InvalidCommitManifest)?;
+                    blobs.push(ChangeFilesBlobExpectation {
+                        path: file.path.clone(),
+                        blob_sha: git_blob_oid(&bytes),
+                    });
+                }
+                "delete" => deleted_paths.push(file.path.clone()),
+                _ => return Err(ForgejoError::InvalidCommitManifest),
+            }
+        }
+        paths.sort();
+        deleted_paths.sort();
+        Ok(Self {
+            base_sha,
+            message,
+            paths,
+            blobs,
+            deleted_paths,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ChangeFilesOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -131,6 +192,33 @@ struct ForgejoRepositoryFile {
     html_url: Option<String>,
     #[serde(default)]
     download_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ForgejoCommitMeta {
+    sha: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ForgejoCommitAffectedFile {
+    filename: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ForgejoGitCommitReadback {
+    sha: String,
+    #[serde(default)]
+    parents: Vec<ForgejoCommitMeta>,
+    #[serde(default)]
+    files: Vec<ForgejoCommitAffectedFile>,
+    commit: ForgejoGitCommitReadbackInner,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ForgejoGitCommitReadbackInner {
+    message: String,
+    #[serde(default)]
+    tree: Option<ForgejoShaRef>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1022,6 +1110,14 @@ pub enum ForgejoError {
         title: String,
         candidates: String,
     },
+    #[error(
+        "repository file change transport was ambiguous but branch readback did not prove the intended commit for repo={repo} branch={branch}; {reason}"
+    )]
+    ChangeFilesReadbackNoMatch {
+        repo: String,
+        branch: String,
+        reason: String,
+    },
     #[error("pull request #{number} is not stale: {reason}")]
     PullRequestNotStale { number: u64, reason: String },
     #[error("required checks did not pass for head {sha}: {contexts}")]
@@ -1317,6 +1413,7 @@ impl ForgejoClient {
         token: &str,
         target: &RepositoryTarget,
         options: &ChangeFilesOptions,
+        readback: Option<&ChangeFilesReadbackExpectation>,
     ) -> Result<(RepositoryCommitSummary, u16), ForgejoError> {
         if options.files.is_empty() {
             return Err(ForgejoError::InvalidCommitManifest);
@@ -1325,21 +1422,40 @@ impl ForgejoClient {
             "{}/api/v1/repos/{}/{}/contents",
             self.base_url, target.owner, target.repo
         );
-        let response = self
+        let response = match self
             .http
             .post(url)
             .header(reqwest::header::AUTHORIZATION, format!("token {token}"))
             .json(options)
             .send()
             .await
-            .map_err(|err| ForgejoError::Request(err.to_string()))?;
+        {
+            Ok(response) => response,
+            Err(err) if readback.is_some() && transport_error_is_ambiguous(&err) => {
+                return self
+                    .reconcile_change_files_commit(token, target, options, readback.unwrap())
+                    .await;
+            }
+            Err(err) => return Err(ForgejoError::Request(err.to_string())),
+        };
         let status = response.status();
         let commit_sha = if status.is_success() {
-            extract_commit_sha_from_file_write_response(
+            match extract_commit_sha_from_file_write_response(
                 response,
                 Self::MAX_FILE_WRITE_RESPONSE_BYTES,
             )
-            .await?
+            .await
+            {
+                Ok(commit_sha) => commit_sha,
+                Err(ForgejoError::Request(message))
+                    if readback.is_some() && request_message_is_ambiguous_transport(&message) =>
+                {
+                    return self
+                        .reconcile_change_files_commit(token, target, options, readback.unwrap())
+                        .await;
+                }
+                Err(err) => return Err(err),
+            }
         } else {
             let response_body =
                 read_bounded_body(response, Self::MAX_STATUS_RESPONSE_BYTES).await?;
@@ -2757,21 +2873,174 @@ impl ForgejoClient {
         reference: &str,
     ) -> Result<String, ForgejoError> {
         let url = format!(
-            "{}/api/v1/repos/{}/{}/commits/{}",
+            "{}/api/v1/repos/{}/{}/git/commits/{}",
             self.base_url,
             repository.owner,
             repository.repo,
             percent_encode_path(reference),
         );
+        let query = [
+            ("stat", "false".to_string()),
+            ("verification", "false".to_string()),
+            ("files", "false".to_string()),
+        ];
         let (commit, _) = self
             .get_json_bounded::<ForgejoCommitTreeSha>(
                 token,
                 url,
-                &[],
+                &query,
                 Self::MAX_STATUS_RESPONSE_BYTES,
             )
             .await?;
         Ok(commit.commit.tree.sha)
+    }
+
+    async fn reconcile_change_files_commit(
+        &self,
+        token: &str,
+        target: &RepositoryTarget,
+        options: &ChangeFilesOptions,
+        expectation: &ChangeFilesReadbackExpectation,
+    ) -> Result<(RepositoryCommitSummary, u16), ForgejoError> {
+        let branch = options
+            .branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or(ForgejoError::InvalidCommitManifest)?;
+        let branch_target = BranchTarget {
+            repository: RepositoryTarget {
+                owner: target.owner.clone(),
+                repo: target.repo.clone(),
+            },
+            branch: branch.to_string(),
+        };
+        let (branch_status, _) = self.branch_status(token, &branch_target).await?;
+        let head_sha = branch_status
+            .commit_sha
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                change_files_readback_no_match(
+                    target,
+                    branch,
+                    "branch readback did not include a commit SHA",
+                )
+            })?;
+        if head_sha == expectation.base_sha.trim() {
+            return Err(change_files_readback_no_match(
+                target,
+                branch,
+                "branch head still matches the intended base SHA",
+            ));
+        }
+        let url = format!(
+            "{}/api/v1/repos/{}/{}/git/commits/{}",
+            self.base_url,
+            target.owner,
+            target.repo,
+            percent_encode_path_segment(head_sha),
+        );
+        let query = [
+            ("stat", "false".to_string()),
+            ("verification", "false".to_string()),
+            ("files", "true".to_string()),
+        ];
+        let (commit, _) = self
+            .get_json_bounded::<ForgejoGitCommitReadback>(
+                token,
+                url,
+                &query,
+                Self::MAX_STATUS_RESPONSE_BYTES,
+            )
+            .await?;
+        if !commit_message_matches(&expectation.message, &commit.commit.message) {
+            return Err(change_files_readback_no_match(
+                target,
+                branch,
+                "commit message does not match the intended manifest message",
+            ));
+        }
+        let base_sha = expectation.base_sha.trim();
+        if !commit
+            .parents
+            .iter()
+            .any(|parent| parent.sha.trim() == base_sha)
+        {
+            return Err(change_files_readback_no_match(
+                target,
+                branch,
+                "commit parents do not include the intended base SHA",
+            ));
+        }
+        let mut expected_paths = expectation.paths.clone();
+        expected_paths.sort();
+        let mut actual_paths = commit
+            .files
+            .iter()
+            .map(|file| file.filename.clone())
+            .collect::<Vec<_>>();
+        actual_paths.sort();
+        if expected_paths != actual_paths {
+            return Err(change_files_readback_no_match(
+                target,
+                branch,
+                "commit affected files do not match the intended manifest paths",
+            ));
+        }
+        let tree_sha = commit
+            .commit
+            .tree
+            .as_ref()
+            .map(|tree| tree.sha.trim())
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| {
+                change_files_readback_no_match(
+                    target,
+                    branch,
+                    "commit readback did not include a tree SHA",
+                )
+            })?;
+        for blob in &expectation.blobs {
+            let (entry, _) = self
+                .git_tree_blob_entry(token, target, &tree_sha, &blob.path)
+                .await?;
+            if entry.sha.trim() != blob.blob_sha.trim() {
+                return Err(change_files_readback_no_match(
+                    target,
+                    branch,
+                    &format!(
+                        "committed blob for {} does not match staged content",
+                        blob.path
+                    ),
+                ));
+            }
+        }
+        for path in &expectation.deleted_paths {
+            if self
+                .git_tree_blob_entry(token, target, &tree_sha, path)
+                .await
+                .is_ok()
+            {
+                return Err(change_files_readback_no_match(
+                    target,
+                    branch,
+                    &format!("deleted path {} is still present in the commit tree", path),
+                ));
+            }
+        }
+        Ok((
+            RepositoryCommitSummary {
+                repository_uri: target.resource_uri(),
+                branch: options.branch.clone(),
+                new_branch: options.new_branch.clone(),
+                commit_sha: Some(bounded_string(commit.sha, 128)),
+                file_count: options.files.len(),
+            },
+            StatusCode::CREATED.as_u16(),
+        ))
     }
 
     async fn git_tree_blob_entry(
@@ -4236,6 +4505,42 @@ fn bounded_string(value: String, max_bytes: usize) -> String {
     bounded_utf8(value.as_bytes(), max_bytes)
 }
 
+fn transport_error_is_ambiguous(err: &reqwest::Error) -> bool {
+    err.is_timeout() || err.is_connect()
+}
+
+fn git_blob_oid(content: &[u8]) -> String {
+    let header = format!("blob {}\0", content.len());
+    let mut hasher = sha1::Sha1::new();
+    use sha1::Digest as _;
+    hasher.update(header.as_bytes());
+    hasher.update(content);
+    format!("{:x}", hasher.finalize())
+}
+
+fn request_message_is_ambiguous_transport(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("timeout") || lower.contains("timed out")
+}
+
+fn commit_message_matches(expected: &str, actual: &str) -> bool {
+    let expected = expected.trim();
+    let actual = actual.trim();
+    actual == expected || actual.starts_with(expected)
+}
+
+fn change_files_readback_no_match(
+    target: &RepositoryTarget,
+    branch: &str,
+    reason: &str,
+) -> ForgejoError {
+    ForgejoError::ChangeFilesReadbackNoMatch {
+        repo: target.full_name(),
+        branch: branch.to_string(),
+        reason: reason.to_string(),
+    }
+}
+
 async fn extract_commit_sha_from_file_write_response(
     mut response: reqwest::Response,
     max_bytes: usize,
@@ -5040,12 +5345,432 @@ mod tests {
             ],
         };
         let (summary, status) = client
-            .change_repository_files("token", &repository, &options)
+            .change_repository_files("token", &repository, &options, None)
             .await
             .unwrap();
         assert_eq!(status, 200);
         assert_eq!(summary.commit_sha.as_deref(), Some("commit789"));
         assert_eq!(summary.file_count, 2);
+        assert_eq!(
+            server.join().unwrap(),
+            vec!["POST /api/v1/repos/rawholding/example/contents HTTP/1.1\r\n"]
+        );
+    }
+
+    fn spawn_post_timeout_then_sequence(
+        stall_ms: u64,
+        responses: Vec<(&str, String)>,
+    ) -> (std::net::SocketAddr, std::thread::JoinHandle<Vec<String>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let responses = responses
+            .into_iter()
+            .map(|(status, body)| (status.to_string(), body))
+            .collect::<Vec<_>>();
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            let (stream, _) = listener.accept().unwrap();
+            let stalled = std::thread::spawn(move || {
+                let mut request_line = String::new();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                reader.read_line(&mut request_line).unwrap();
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(stall_ms));
+                request_line
+            });
+            for (status, body) in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request_line = String::new();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                reader.read_line(&mut request_line).unwrap();
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                }
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+                requests.push(request_line);
+            }
+            requests.push(stalled.join().unwrap());
+            requests
+        });
+        (address, server)
+    }
+
+    #[tokio::test]
+    async fn change_files_timeout_reconciles_when_branch_readback_matches_manifest() {
+        let branch_body = serde_json::json!({
+            "name": "main",
+            "commit": {"id": "newcommit", "message": "bulk update"}
+        })
+        .to_string();
+        let status_body =
+            serde_json::json!({"sha": "newcommit", "state": "success", "total_count": 0})
+                .to_string();
+        let commit_body = serde_json::json!({
+            "sha": "newcommit",
+            "parents": [{"sha": "base123"}],
+            "files": [
+                {"filename": "docs/a.md", "status": "added"},
+                {"filename": "docs/old.md", "status": "removed"}
+            ],
+            "commit": {
+                "message": "bulk update",
+                "tree": {"sha": "tree-root"}
+            }
+        })
+        .to_string();
+        let root_tree = serde_json::json!({
+            "sha": "tree-root",
+            "tree": [
+                {"path": "docs", "sha": "tree-docs", "type": "tree", "size": 0}
+            ]
+        })
+        .to_string();
+        let docs_tree = serde_json::json!({
+            "sha": "tree-docs",
+            "tree": [
+                {"path": "a.md", "sha": "b6fc4c620b67d95f953a5c1c1230aaab5db5a1b0", "type": "blob", "size": 5}
+            ]
+        })
+        .to_string();
+        let (address, server) = spawn_post_timeout_then_sequence(
+            200,
+            vec![
+                ("200 OK", branch_body),
+                ("200 OK", status_body),
+                ("200 OK", commit_body),
+                ("200 OK", root_tree.clone()),
+                ("200 OK", docs_tree.clone()),
+                ("200 OK", root_tree),
+                ("200 OK", docs_tree),
+            ],
+        );
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_millis(50),
+        )
+        .unwrap();
+        let repository = RepositoryTarget::parse("rawholding/example").unwrap();
+        let options = ChangeFilesOptions {
+            branch: Some("main".to_string()),
+            new_branch: None,
+            message: Some("bulk update".to_string()),
+            signoff: None,
+            files: vec![
+                ChangeFileOperation {
+                    operation: "create".to_string(),
+                    path: "docs/a.md".to_string(),
+                    content: Some("aGVsbG8=".to_string()),
+                    from_path: None,
+                    sha: None,
+                },
+                ChangeFileOperation {
+                    operation: "delete".to_string(),
+                    path: "docs/old.md".to_string(),
+                    content: None,
+                    from_path: None,
+                    sha: Some("blob999".to_string()),
+                },
+            ],
+        };
+        let readback = ChangeFilesReadbackExpectation::from_options(
+            "base123".to_string(),
+            "bulk update".to_string(),
+            &options,
+        )
+        .unwrap();
+        let (summary, status) = client
+            .change_repository_files("token", &repository, &options, Some(&readback))
+            .await
+            .unwrap();
+        assert_eq!(status, 201);
+        assert_eq!(summary.commit_sha.as_deref(), Some("newcommit"));
+        assert_eq!(
+            server.join().unwrap(),
+            vec![
+                "GET /api/v1/repos/rawholding/example/branches/main HTTP/1.1\r\n",
+                "GET /api/v1/repos/rawholding/example/commits/newcommit/status HTTP/1.1\r\n",
+                "GET /api/v1/repos/rawholding/example/git/commits/newcommit?stat=false&verification=false&files=true HTTP/1.1\r\n",
+                "GET /api/v1/repos/rawholding/example/git/trees/tree-root HTTP/1.1\r\n",
+                "GET /api/v1/repos/rawholding/example/git/trees/tree-docs HTTP/1.1\r\n",
+                "GET /api/v1/repos/rawholding/example/git/trees/tree-root HTTP/1.1\r\n",
+                "GET /api/v1/repos/rawholding/example/git/trees/tree-docs HTTP/1.1\r\n",
+                "POST /api/v1/repos/rawholding/example/contents HTTP/1.1\r\n",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn change_files_timeout_preserves_staging_when_branch_readback_still_at_base() {
+        let branch_body = serde_json::json!({
+            "name": "main",
+            "commit": {"id": "base123", "message": "previous"}
+        })
+        .to_string();
+        let status_body =
+            serde_json::json!({"sha": "base123", "state": "success", "total_count": 0}).to_string();
+        let (address, server) = spawn_post_timeout_then_sequence(
+            200,
+            vec![("200 OK", branch_body), ("200 OK", status_body)],
+        );
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_millis(50),
+        )
+        .unwrap();
+        let repository = RepositoryTarget::parse("rawholding/example").unwrap();
+        let options = ChangeFilesOptions {
+            branch: Some("main".to_string()),
+            new_branch: None,
+            message: Some("bulk update".to_string()),
+            signoff: None,
+            files: vec![ChangeFileOperation {
+                operation: "create".to_string(),
+                path: "docs/a.md".to_string(),
+                content: Some("aGVsbG8=".to_string()),
+                from_path: None,
+                sha: None,
+            }],
+        };
+        let readback = ChangeFilesReadbackExpectation::from_options(
+            "base123".to_string(),
+            "bulk update".to_string(),
+            &options,
+        )
+        .unwrap();
+        let error = client
+            .change_repository_files("token", &repository, &options, Some(&readback))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            ForgejoError::ChangeFilesReadbackNoMatch { .. }
+        ));
+        assert_eq!(
+            server.join().unwrap(),
+            vec![
+                "GET /api/v1/repos/rawholding/example/branches/main HTTP/1.1\r\n",
+                "GET /api/v1/repos/rawholding/example/commits/base123/status HTTP/1.1\r\n",
+                "POST /api/v1/repos/rawholding/example/contents HTTP/1.1\r\n",
+            ]
+        );
+    }
+
+    #[test]
+    fn git_blob_oid_matches_git_hash_object() {
+        assert_eq!(
+            git_blob_oid(b"hello"),
+            "b6fc4c620b67d95f953a5c1c1230aaab5db5a1b0"
+        );
+    }
+
+    #[test]
+    fn transport_error_is_ambiguous_only_covers_timeout_and_connect() {
+        let client = reqwest::Client::builder().build().unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let err =
+            runtime.block_on(async { client.get("http://127.0.0.1:1").send().await.unwrap_err() });
+        assert!(err.is_connect());
+        assert!(transport_error_is_ambiguous(&err));
+    }
+
+    #[tokio::test]
+    async fn change_files_wrong_blob_rejects_readback_with_matching_metadata() {
+        let branch_body = serde_json::json!({
+            "name": "main",
+            "commit": {"id": "newcommit", "message": "bulk update"}
+        })
+        .to_string();
+        let status_body =
+            serde_json::json!({"sha": "newcommit", "state": "success", "total_count": 0})
+                .to_string();
+        let commit_body = serde_json::json!({
+            "sha": "newcommit",
+            "parents": [{"sha": "base123"}],
+            "files": [{"filename": "docs/a.md", "status": "added"}],
+            "commit": {
+                "message": "bulk update",
+                "tree": {"sha": "tree-root"}
+            }
+        })
+        .to_string();
+        let root_tree = serde_json::json!({
+            "sha": "tree-root",
+            "tree": [
+                {"path": "docs", "sha": "tree-docs", "type": "tree", "size": 0}
+            ]
+        })
+        .to_string();
+        let docs_tree = serde_json::json!({
+            "sha": "tree-docs",
+            "tree": [
+                {"path": "a.md", "sha": "wrongblob00000000000000000000000000000000", "type": "blob", "size": 5}
+            ]
+        })
+        .to_string();
+        let (address, server) = spawn_post_timeout_then_sequence(
+            200,
+            vec![
+                ("200 OK", branch_body),
+                ("200 OK", status_body),
+                ("200 OK", commit_body),
+                ("200 OK", root_tree),
+                ("200 OK", docs_tree),
+            ],
+        );
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_millis(50),
+        )
+        .unwrap();
+        let repository = RepositoryTarget::parse("rawholding/example").unwrap();
+        let options = ChangeFilesOptions {
+            branch: Some("main".to_string()),
+            new_branch: None,
+            message: Some("bulk update".to_string()),
+            signoff: None,
+            files: vec![ChangeFileOperation {
+                operation: "create".to_string(),
+                path: "docs/a.md".to_string(),
+                content: Some("aGVsbG8=".to_string()),
+                from_path: None,
+                sha: None,
+            }],
+        };
+        let readback = ChangeFilesReadbackExpectation::from_options(
+            "base123".to_string(),
+            "bulk update".to_string(),
+            &options,
+        )
+        .unwrap();
+        let error = client
+            .change_repository_files("token", &repository, &options, Some(&readback))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            ForgejoError::ChangeFilesReadbackNoMatch { .. }
+        ));
+        assert_eq!(
+            server.join().unwrap(),
+            vec![
+                "GET /api/v1/repos/rawholding/example/branches/main HTTP/1.1\r\n",
+                "GET /api/v1/repos/rawholding/example/commits/newcommit/status HTTP/1.1\r\n",
+                "GET /api/v1/repos/rawholding/example/git/commits/newcommit?stat=false&verification=false&files=true HTTP/1.1\r\n",
+                "GET /api/v1/repos/rawholding/example/git/trees/tree-root HTTP/1.1\r\n",
+                "GET /api/v1/repos/rawholding/example/git/trees/tree-docs HTTP/1.1\r\n",
+                "POST /api/v1/repos/rawholding/example/contents HTTP/1.1\r\n",
+            ]
+        );
+    }
+
+    fn spawn_post_reset_connection() -> (std::net::SocketAddr, std::thread::JoinHandle<Vec<String>>)
+    {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut request_line = String::new();
+            let mut reader = BufReader::new(stream);
+            reader.read_line(&mut request_line).unwrap();
+            drop(reader);
+            vec![request_line]
+        });
+        (address, server)
+    }
+
+    #[tokio::test]
+    async fn change_files_non_ambiguous_request_error_does_not_reconcile() {
+        let (address, server) = spawn_post_reset_connection();
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let repository = RepositoryTarget::parse("rawholding/example").unwrap();
+        let options = ChangeFilesOptions {
+            branch: Some("main".to_string()),
+            new_branch: None,
+            message: Some("bulk update".to_string()),
+            signoff: None,
+            files: vec![ChangeFileOperation {
+                operation: "create".to_string(),
+                path: "docs/a.md".to_string(),
+                content: Some("aGVsbG8=".to_string()),
+                from_path: None,
+                sha: None,
+            }],
+        };
+        let readback = ChangeFilesReadbackExpectation::from_options(
+            "base123".to_string(),
+            "bulk update".to_string(),
+            &options,
+        )
+        .unwrap();
+        let error = client
+            .change_repository_files("token", &repository, &options, Some(&readback))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ForgejoError::Request(_)));
+        assert_eq!(
+            server.join().unwrap(),
+            vec!["POST /api/v1/repos/rawholding/example/contents HTTP/1.1\r\n"]
+        );
+    }
+
+    #[tokio::test]
+    async fn change_files_non_ambiguous_post_failure_does_not_reconcile() {
+        let (address, server) =
+            spawn_json_sequence(vec![("502 Bad Gateway", "upstream failure".to_string())]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let repository = RepositoryTarget::parse("rawholding/example").unwrap();
+        let options = ChangeFilesOptions {
+            branch: Some("main".to_string()),
+            new_branch: None,
+            message: Some("bulk update".to_string()),
+            signoff: None,
+            files: vec![ChangeFileOperation {
+                operation: "create".to_string(),
+                path: "docs/a.md".to_string(),
+                content: Some("aGVsbG8=".to_string()),
+                from_path: None,
+                sha: None,
+            }],
+        };
+        let readback = ChangeFilesReadbackExpectation::from_options(
+            "base123".to_string(),
+            "bulk update".to_string(),
+            &options,
+        )
+        .unwrap();
+        let error = client
+            .change_repository_files("token", &repository, &options, Some(&readback))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ForgejoError::Api { .. }));
         assert_eq!(
             server.join().unwrap(),
             vec!["POST /api/v1/repos/rawholding/example/contents HTTP/1.1\r\n"]
@@ -5098,7 +5823,7 @@ mod tests {
         assert_eq!(
             server.join().unwrap(),
             vec![
-                "GET /api/v1/repos/rawholding/example/commits/main HTTP/1.1\r\n",
+                "GET /api/v1/repos/rawholding/example/git/commits/main?stat=false&verification=false&files=false HTTP/1.1\r\n",
                 "GET /api/v1/repos/rawholding/example/git/trees/tree-root HTTP/1.1\r\n",
                 "GET /api/v1/repos/rawholding/example/git/trees/tree-docs HTTP/1.1\r\n",
             ]

@@ -1899,9 +1899,24 @@ async fn repository_mutation_response(
                 }
             };
             let options = manifest.to_change_files_options(&resolved);
+            let readback = match manifest.readback_expectation(&resolved) {
+                Ok(readback) => readback,
+                Err(err) => {
+                    audit_decision(
+                        request_id,
+                        &principal,
+                        Some(&access.mapping),
+                        &body,
+                        &decision,
+                        AuditDecision::Deny,
+                        None,
+                    );
+                    return error_response(StatusCode::FORBIDDEN, request_id, &err.to_string());
+                }
+            };
             match access
                 .forgejo
-                .change_repository_files(&access.token, &target, &options)
+                .change_repository_files(&access.token, &target, &options, Some(&readback))
                 .await
             {
                 Ok((summary, status)) => {

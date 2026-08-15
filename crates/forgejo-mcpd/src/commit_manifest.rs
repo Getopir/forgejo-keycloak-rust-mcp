@@ -119,6 +119,18 @@ impl RepositoryCommitManifest {
                 .collect(),
         }
     }
+
+    pub fn readback_expectation(
+        &self,
+        resolved: &[ResolvedCommitFile],
+    ) -> Result<crate::forgejo::ChangeFilesReadbackExpectation, ForgejoError> {
+        let options = self.to_change_files_options(resolved);
+        crate::forgejo::ChangeFilesReadbackExpectation::from_options(
+            self.sha.clone(),
+            self.message.clone(),
+            &options,
+        )
+    }
 }
 
 impl CommitFileEntry {
