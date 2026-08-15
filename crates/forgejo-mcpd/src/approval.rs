@@ -478,6 +478,92 @@ mod tests {
     }
 
     #[test]
+    fn approval_accepts_hash_bound_commit_manifest_without_inline_content() {
+        let dir = std::env::temp_dir().join(format!("approval-commit-{}.jsonl", Uuid::now_v7()));
+        let store = ApprovalStore::new(dir, 60);
+        let approver = principal("approver-subject");
+        let approver_mapping = mapping("approver-user");
+        let executor = principal("executor-subject");
+        let executor_mapping = mapping("executor-user");
+        let mut request = McpProbeRequest {
+            operation: "commit_repository_files".to_string(),
+            requested_operation: None,
+            target: Some("rawholding/smoothie".to_string()),
+            query: None,
+            limit: None,
+            cursor: None,
+            state: None,
+            body: Some(
+                r#"{"branch":"fix/pr5","sha":"17ed8217bd16637f20f62d82223acc58ce30858d","message":"bulk update","files":[{"operation":"update","path":"uv.lock","sha":"blob123","staging_id":"01932f4a-7b6e-7000-8000-000000000001","content_sha256":"43d172d808ab82ec24ed10f2fe90d0f329284664020a02a05c48392c0c2fa107"}]}"#.to_string(),
+            ),
+            approval_id: None,
+            dry_run: false,
+            unknown_fields: Default::default(),
+        };
+        let grant = store
+            .create(
+                "commit_repository_files",
+                &request,
+                &approver,
+                &approver_mapping,
+            )
+            .unwrap();
+        request.approval_id = Some(grant.approval_id.to_string());
+        assert!(
+            store
+                .validate(&request, &executor, &executor_mapping)
+                .is_ok()
+        );
+        request.body = Some(
+            r#"{"branch":"fix/pr5","sha":"17ed8217","message":"tampered","files":[{"operation":"update","path":"uv.lock","sha":"blob123","staging_id":"01932f4a-7b6e-7000-8000-000000000001","content_sha256":"43d172d8"}]}"#.to_string(),
+        );
+        assert!(matches!(
+            store.validate(&request, &executor, &executor_mapping),
+            Err(ApprovalError::BodyMismatch)
+        ));
+    }
+
+    #[test]
+    fn approval_rejects_wrong_repository_target_for_commit_manifest() {
+        let dir =
+            std::env::temp_dir().join(format!("approval-commit-target-{}.jsonl", Uuid::now_v7()));
+        let store = ApprovalStore::new(dir, 60);
+        let approver = principal("approver-subject");
+        let approver_mapping = mapping("approver-user");
+        let executor = principal("executor-subject");
+        let executor_mapping = mapping("executor-user");
+        let mut request = McpProbeRequest {
+            operation: "commit_repository_files".to_string(),
+            requested_operation: None,
+            target: Some("rawholding/smoothie".to_string()),
+            query: None,
+            limit: None,
+            cursor: None,
+            state: None,
+            body: Some(
+                r#"{"branch":"main","sha":"17ed8217bd16637f20f62d82223acc58ce30858d","message":"bulk update","files":[{"operation":"delete","path":"old.txt","sha":"blob123"}]}"#.to_string(),
+            ),
+            approval_id: None,
+            dry_run: false,
+            unknown_fields: Default::default(),
+        };
+        let grant = store
+            .create(
+                "commit_repository_files",
+                &request,
+                &approver,
+                &approver_mapping,
+            )
+            .unwrap();
+        request.approval_id = Some(grant.approval_id.to_string());
+        request.target = Some("rawholding/other".to_string());
+        assert!(matches!(
+            store.validate(&request, &executor, &executor_mapping),
+            Err(ApprovalError::TargetMismatch)
+        ));
+    }
+
+    #[test]
     fn approval_is_bound_to_exact_body() {
         let dir = std::env::temp_dir().join(format!("approval-{}.jsonl", Uuid::now_v7()));
         let store = ApprovalStore::new(dir, 60);

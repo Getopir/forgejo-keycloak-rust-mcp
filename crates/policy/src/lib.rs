@@ -201,6 +201,13 @@ impl OperationRegistry {
                 description: "Update one bounded repository file and server-side commit after exact-payload or hash-bound staged-content approval.",
             },
             Operation {
+                name: "commit_repository_files",
+                scope: "forgejo:repo:write",
+                risk: RiskClass::WriteMutating,
+                approval_required: true,
+                description: "Atomically commit multiple hash-bound staged repository files through one approval-backed manifest and Forgejo change-files API.",
+            },
+            Operation {
                 name: "delete_branch",
                 scope: "forgejo:pr:write",
                 risk: RiskClass::Destructive,
@@ -710,6 +717,7 @@ fn semantic_operation(method: &str, path: &str) -> Option<&'static str> {
         ("POST", "/repos/{owner}/{repo}/branches") => Some("create_branch"),
         ("DELETE", "/repos/{owner}/{repo}/branches/{branch}") => Some("delete_branch"),
         ("POST", "/repos/{owner}/{repo}/contents/{filepath}") => Some("create_repository_file"),
+        ("POST", "/repos/{owner}/{repo}/contents") => Some("commit_repository_files"),
         ("GET", "/repos/{owner}/{repo}/contents/{filepath}") => Some("get_repository_file"),
         ("PUT", "/repos/{owner}/{repo}/contents/{filepath}") => Some("update_repository_file"),
         ("PATCH", "/repos/{owner}/{repo}") => Some("update_repository"),
@@ -922,7 +930,7 @@ mod tests {
             .iter()
             .filter(|endpoint| endpoint.exposure == EndpointExposure::SemanticOverlay)
             .count();
-        assert_eq!(semantic, 30);
+        assert_eq!(semantic, 31);
         assert!(
             catalog
                 .endpoints
@@ -986,6 +994,7 @@ mod tests {
             .filter_map(|endpoint| endpoint.semantic_operation.as_deref())
             .collect::<BTreeSet<_>>();
         let expected = BTreeSet::from([
+            "commit_repository_files",
             "create_branch",
             "create_issue",
             "create_issue_comment",

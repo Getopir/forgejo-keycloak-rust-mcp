@@ -185,12 +185,34 @@ impl ContentStagingStore {
         })
     }
 
-    pub fn resolve(
+    pub fn inspect(
         &self,
         staging_id: &str,
         target: &str,
         content_sha256: &str,
     ) -> Result<ResolvedStagedContent, ContentStagingError> {
+        let record = self.load_available_record(staging_id, target, content_sha256)?;
+        let bytes = std::fs::read(self.blob_path(record.staging_id))
+            .map_err(|err| ContentStagingError::Io(err.to_string()))?;
+        if sha256_hex(&bytes) != record.content_sha256 {
+            return Err(ContentStagingError::ContentHashMismatch);
+        }
+        let content_base64 =
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes.as_slice());
+        Ok(ResolvedStagedContent {
+            staging_id: record.staging_id,
+            content_sha256: record.content_sha256,
+            byte_length: record.byte_length,
+            content_base64,
+        })
+    }
+
+    pub fn consume(
+        &self,
+        staging_id: &str,
+        target: &str,
+        content_sha256: &str,
+    ) -> Result<(), ContentStagingError> {
         let _process_guard = self
             .consume_lock
             .lock()
@@ -223,14 +245,69 @@ impl ContentStagingStore {
         record.status = StagedContentStatus::Consumed;
         record.consumed_at_epoch = Some(now_epoch());
         self.append_metadata(&record)?;
-        let content_base64 =
-            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes.as_slice());
-        Ok(ResolvedStagedContent {
-            staging_id,
-            content_sha256: record.content_sha256,
-            byte_length: record.byte_length,
-            content_base64,
-        })
+        Ok(())
+    }
+
+    pub fn purge_blob(
+        &self,
+        staging_id: &str,
+        content_sha256: &str,
+    ) -> Result<(), ContentStagingError> {
+        let staging_id = staging_id
+            .trim()
+            .parse::<Uuid>()
+            .map_err(|_| ContentStagingError::InvalidStagingId)?;
+        let record = self
+            .find_latest(staging_id)?
+            .ok_or(ContentStagingError::NotFound)?;
+        if record.content_sha256 != content_sha256.trim().to_ascii_lowercase() {
+            return Err(ContentStagingError::HashMismatch);
+        }
+        let blob_path = self.blob_path(staging_id);
+        if blob_path.exists() {
+            std::fs::remove_file(blob_path)
+                .map_err(|err| ContentStagingError::Io(err.to_string()))?;
+        }
+        Ok(())
+    }
+
+    pub fn resolve(
+        &self,
+        staging_id: &str,
+        target: &str,
+        content_sha256: &str,
+    ) -> Result<ResolvedStagedContent, ContentStagingError> {
+        let resolved = self.inspect(staging_id, target, content_sha256)?;
+        self.consume(staging_id, target, content_sha256)?;
+        Ok(resolved)
+    }
+
+    fn load_available_record(
+        &self,
+        staging_id: &str,
+        target: &str,
+        content_sha256: &str,
+    ) -> Result<StagedContentRecord, ContentStagingError> {
+        let staging_id = staging_id
+            .trim()
+            .parse::<Uuid>()
+            .map_err(|_| ContentStagingError::InvalidStagingId)?;
+        let record = self
+            .find_latest(staging_id)?
+            .ok_or(ContentStagingError::NotFound)?;
+        if record.status == StagedContentStatus::Consumed {
+            return Err(ContentStagingError::AlreadyConsumed);
+        }
+        if now_epoch() > record.expires_at_epoch {
+            return Err(ContentStagingError::Expired);
+        }
+        if record.target != target {
+            return Err(ContentStagingError::TargetMismatch);
+        }
+        if record.content_sha256 != content_sha256.trim().to_ascii_lowercase() {
+            return Err(ContentStagingError::HashMismatch);
+        }
+        Ok(record)
     }
 
     fn blob_path(&self, staging_id: Uuid) -> PathBuf {
@@ -459,6 +536,40 @@ mod tests {
             ),
             Err(ContentStagingError::NotFound)
         ));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn inspect_leaves_staging_available_when_commit_fails() {
+        let dir = std::env::temp_dir().join(format!("staging-inspect-{}", Uuid::now_v7()));
+        let store = ContentStagingStore::new(dir.clone(), 60);
+        let encoded = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            b"atomic-failure",
+        );
+        let grant = store
+            .stage(
+                "rawholding/example:README.md",
+                &encoded,
+                None,
+                &principal("executor"),
+                &mapping("executor-user"),
+            )
+            .unwrap();
+        store
+            .inspect(
+                &grant.staging_id.to_string(),
+                "rawholding/example:README.md",
+                &grant.content_sha256,
+            )
+            .unwrap();
+        store
+            .inspect(
+                &grant.staging_id.to_string(),
+                "rawholding/example:README.md",
+                &grant.content_sha256,
+            )
+            .unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }
 

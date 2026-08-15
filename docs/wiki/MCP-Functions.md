@@ -44,6 +44,7 @@ The endpoint validates the token and evaluates policy for these registered opera
 - `create_branch`
 - `create_repository_file`
 - `update_repository_file`
+- `commit_repository_files`
 - `delete_branch`
 - `update_repository`
 - `list_repository_issues`
@@ -90,8 +91,15 @@ also require the current file `sha`. Large updates may stage bytes once with
 `stage_repository_file_content`, which returns `staging_id` and
 `content_sha256`, then approve and execute `update_repository_file` with a
 compact manifest containing `staging_id`, `content_sha256`, `branch`, `sha`,
-and `message` instead of inline `content`. These calls create commits directly on
-Forgejo, so there is no separate REST `push` step.
+and `message` instead of inline `content`. Multi-file publication stages each
+path with `stage_repository_file_content`, then approves and executes
+`commit_repository_files` with one manifest binding `branch`, base `sha`,
+`message`, and every `files[]` entry (`operation`, `path`, optional blob
+`sha`, `staging_id`, `content_sha256`). The gateway rehashes staged bytes,
+commits atomically through Forgejo `POST /repos/{owner}/{repo}/contents`,
+consumes each staging record once, and purges staged blobs after success. These
+calls create commits directly on Forgejo, so there is no separate REST `push`
+step.
 
 Phase 2 baseline tools:
 

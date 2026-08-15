@@ -80,6 +80,40 @@ pub struct RepositoryFileWriteSummary {
     pub commit_sha: Option<String>,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ChangeFileOperation {
+    pub operation: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ChangeFilesOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signoff: Option<bool>,
+    pub files: Vec<ChangeFileOperation>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RepositoryCommitSummary {
+    pub repository_uri: String,
+    pub branch: Option<String>,
+    pub new_branch: Option<String>,
+    pub commit_sha: Option<String>,
+    pub file_count: usize,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct ForgejoRepositoryFile {
     name: String,
@@ -929,6 +963,10 @@ pub enum ForgejoError {
     InvalidRepositoryFileTarget,
     #[error("repository file options must contain bounded base64 content and valid branch fields")]
     InvalidRepositoryFileOptions,
+    #[error(
+        "repository commit manifest must bind branch, base sha, message, and staged file entries"
+    )]
+    InvalidCommitManifest,
     #[error("repository update body must contain at least one supported bounded field")]
     InvalidRepositoryUpdate,
     #[error("the repository default branch cannot be deleted")]
@@ -1239,6 +1277,54 @@ impl ForgejoClient {
                 branch: options.branch.clone(),
                 new_branch: options.new_branch.clone(),
                 commit_sha,
+            },
+            status.as_u16(),
+        ))
+    }
+
+    pub async fn change_repository_files(
+        &self,
+        token: &str,
+        target: &RepositoryTarget,
+        options: &ChangeFilesOptions,
+    ) -> Result<(RepositoryCommitSummary, u16), ForgejoError> {
+        if options.files.is_empty() {
+            return Err(ForgejoError::InvalidCommitManifest);
+        }
+        let url = format!(
+            "{}/api/v1/repos/{}/{}/contents",
+            self.base_url, target.owner, target.repo
+        );
+        let response = self
+            .http
+            .post(url)
+            .header(reqwest::header::AUTHORIZATION, format!("token {token}"))
+            .json(options)
+            .send()
+            .await
+            .map_err(|err| ForgejoError::Request(err.to_string()))?;
+        let status = response.status();
+        let commit_sha = if status.is_success() {
+            extract_commit_sha_from_file_write_response(
+                response,
+                Self::MAX_FILE_WRITE_RESPONSE_BYTES,
+            )
+            .await?
+        } else {
+            let response_body =
+                read_bounded_body(response, Self::MAX_STATUS_RESPONSE_BYTES).await?;
+            return Err(ForgejoError::Api {
+                status,
+                body: bounded_utf8(&response_body, 4096),
+            });
+        };
+        Ok((
+            RepositoryCommitSummary {
+                repository_uri: target.resource_uri(),
+                branch: options.branch.clone(),
+                new_branch: options.new_branch.clone(),
+                commit_sha,
+                file_count: options.files.len(),
             },
             status.as_u16(),
         ))
@@ -4765,6 +4851,54 @@ mod tests {
         assert_eq!(
             server.join().unwrap(),
             vec!["PUT /api/v1/repos/rawholding/example/contents/large.bin HTTP/1.1\r\n"]
+        );
+    }
+
+    #[tokio::test]
+    async fn change_repository_files_posts_atomic_manifest_to_contents_endpoint() {
+        let (address, server) = spawn_json_sequence(vec![(
+            "200 OK",
+            r#"{"commit":{"sha":"commit789"}}"#.to_string(),
+        )]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let repository = RepositoryTarget::parse("rawholding/example").unwrap();
+        let options = ChangeFilesOptions {
+            branch: Some("main".to_string()),
+            new_branch: None,
+            message: Some("bulk update".to_string()),
+            signoff: None,
+            files: vec![
+                ChangeFileOperation {
+                    operation: "create".to_string(),
+                    path: "docs/a.md".to_string(),
+                    content: Some("aGVsbG8=".to_string()),
+                    from_path: None,
+                    sha: None,
+                },
+                ChangeFileOperation {
+                    operation: "delete".to_string(),
+                    path: "docs/old.md".to_string(),
+                    content: None,
+                    from_path: None,
+                    sha: Some("blob999".to_string()),
+                },
+            ],
+        };
+        let (summary, status) = client
+            .change_repository_files("token", &repository, &options)
+            .await
+            .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(summary.commit_sha.as_deref(), Some("commit789"));
+        assert_eq!(summary.file_count, 2);
+        assert_eq!(
+            server.join().unwrap(),
+            vec!["POST /api/v1/repos/rawholding/example/contents HTTP/1.1\r\n"]
         );
     }
 

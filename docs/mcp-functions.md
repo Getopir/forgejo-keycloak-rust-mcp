@@ -245,6 +245,7 @@ Resource summaries include `resource_uri` values. Current forms are:
 | `create_branch` | `forgejo:pr:write` | Write additive | No | Creates one validated branch from `old_branch_name` (default `main`) and returns authoritative branch metadata. |
 | `create_repository_file` | `forgejo:repo:write` | Write mutating | Yes | Creates one file and server-side commit from bounded base64 content. |
 | `update_repository_file` | `forgejo:repo:write` | Write mutating | Yes | Updates one file using its current blob SHA and creates a server-side commit from inline base64 content or a hash-bound staged manifest. |
+| `commit_repository_files` | `forgejo:repo:write` | Write mutating | Yes | Atomically commits multiple hash-bound staged files through one approval-backed manifest and Forgejo `POST /repos/{owner}/{repo}/contents`. |
 | `delete_branch` | `forgejo:pr:write` | Destructive | Yes | Deletes one non-default branch after approval. |
 | `update_repository` | `forgejo:org:admin` | Write mutating | Yes | Updates only the documented bounded repository fields. |
 | `list_repository_issues` | `forgejo:issue:read` | Read private | No | Lists bounded issue summaries for `owner/repository`. |
@@ -334,6 +335,13 @@ with `stage_repository_file_content`, which returns `staging_id` and
 `content_sha256`, then approve and execute `update_repository_file` with a
 compact manifest containing `staging_id`, `content_sha256`, `branch`, `sha`, and
 `message` instead of inline `content`.
+
+Multi-file publication uses `stage_repository_file_content` once per path, then
+approves and executes `commit_repository_files` with a compact manifest binding
+`branch`, base `sha`, `message`, and every `files[]` entry
+(`operation`, `path`, optional blob `sha`, `staging_id`, `content_sha256`).
+The gateway rehashes staged bytes before calling Forgejo, commits atomically,
+consumes each staging record once, and purges staged blobs after success.
 
 ```json
 {"operation":"list_pull_requests","target":"GetOpir/forgejo-keycloak-rust-mcp","state":"open","limit":25}

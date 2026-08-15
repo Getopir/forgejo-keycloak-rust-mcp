@@ -40,6 +40,7 @@ const MCP_DISCOVERY_TTL_MS: u64 = 300_000;
 const MAX_TRACE_METADATA_BYTES: usize = 8_192;
 
 mod approval;
+mod commit_manifest;
 mod content_staging;
 mod forgejo;
 mod principal;
@@ -1226,6 +1227,7 @@ async fn execute_mcp_operation_for_principal(
             }
             "create_repository_file"
             | "update_repository_file"
+            | "commit_repository_files"
             | "delete_branch"
             | "update_repository"
             | "delete_repository" => {
@@ -1527,6 +1529,7 @@ enum PullRequestMutation {
 enum RepositoryMutation {
     CreateFile(RepositoryFileTarget, RepositoryFileWriteOptions),
     UpdateFile(RepositoryFileTarget, RepositoryFileWriteOptions),
+    CommitFiles(RepositoryTarget, commit_manifest::RepositoryCommitManifest),
     DeleteBranch(BranchTarget),
     UpdateRepository(RepositoryTarget, UpdateRepositoryOptions),
     DeleteRepository(RepositoryTarget),
@@ -1728,6 +1731,18 @@ async fn repository_mutation_response(
                 }
             }
         }
+        "commit_repository_files" => {
+            let target = match parse_repository_target(&body, request_id) {
+                Ok(target) => target,
+                Err(response) => return response,
+            };
+            match commit_manifest::RepositoryCommitManifest::from_body(body.body.as_deref()) {
+                Ok(manifest) => RepositoryMutation::CommitFiles(target, manifest),
+                Err(err) => {
+                    return error_response(StatusCode::BAD_REQUEST, request_id, &err.to_string());
+                }
+            }
+        }
         "delete_branch" => {
             let Some(target) = body.target.as_deref() else {
                 return error_response(
@@ -1862,6 +1877,67 @@ async fn repository_mutation_response(
             .write_repository_file(&access.token, &target, &options, true)
             .await
             .map(|(summary, status)| (serde_json::json!({"file": summary}), status)),
+        RepositoryMutation::CommitFiles(target, manifest) => {
+            let Some(store) = state.content_staging_store.as_ref() else {
+                audit_decision(
+                    request_id,
+                    &principal,
+                    Some(&access.mapping),
+                    &body,
+                    &decision,
+                    AuditDecision::Deny,
+                    None,
+                );
+                return error_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    request_id,
+                    &ContentStagingError::NotConfigured.to_string(),
+                );
+            };
+            let resolved = match manifest.inspect_staged_files(store, &target) {
+                Ok(resolved) => resolved,
+                Err(err) => {
+                    audit_decision(
+                        request_id,
+                        &principal,
+                        Some(&access.mapping),
+                        &body,
+                        &decision,
+                        AuditDecision::Deny,
+                        None,
+                    );
+                    return error_response(StatusCode::FORBIDDEN, request_id, &err.to_string());
+                }
+            };
+            let options = manifest.to_change_files_options(&resolved);
+            match access
+                .forgejo
+                .change_repository_files(&access.token, &target, &options)
+                .await
+            {
+                Ok((summary, status)) => {
+                    if let Err(err) = manifest.consume_staged_files(store, &target) {
+                        audit_decision(
+                            request_id,
+                            &principal,
+                            Some(&access.mapping),
+                            &body,
+                            &decision,
+                            AuditDecision::DownstreamFailure,
+                            None,
+                        );
+                        return error_response(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            request_id,
+                            &err.to_string(),
+                        );
+                    }
+                    let _ = manifest.purge_staged_blobs(store);
+                    Ok((serde_json::json!({"commit": summary}), status))
+                }
+                Err(err) => Err(err),
+            }
+        }
         RepositoryMutation::DeleteBranch(target) => access
             .forgejo
             .delete_branch(&access.token, &target)
