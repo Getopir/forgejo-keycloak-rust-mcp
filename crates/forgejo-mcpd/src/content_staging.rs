@@ -136,6 +136,13 @@ impl ContentStagingStore {
         {
             return Err(ContentStagingError::ContentHashMismatch);
         }
+        // Metadata records are newline-delimited JSON. Serialize staging with
+        // consumption across threads and processes so two append writers can
+        // never interleave a record and its trailing newline.
+        let _process_guard = self.consume_lock.lock().map_err(|_| {
+            ContentStagingError::Io("staging mutation lock is poisoned".to_string())
+        })?;
+        let _file_guard = self.lock_consumption()?;
         let staging_id = Uuid::now_v7();
         let now = now_epoch();
         std::fs::create_dir_all(&self.content_dir)
@@ -659,6 +666,58 @@ mod tests {
                 .filter(|result| matches!(result, Err(ContentStagingError::AlreadyConsumed)))
                 .count(),
             1
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn concurrent_stage_writers_keep_every_metadata_record_valid() {
+        const WRITERS: usize = 24;
+        let dir = std::env::temp_dir().join(format!("staging-writers-{}", Uuid::now_v7()));
+        let barrier = Arc::new(Barrier::new(WRITERS));
+        let mut writers = Vec::with_capacity(WRITERS);
+
+        for index in 0..WRITERS {
+            let store = ContentStagingStore::new(dir.clone());
+            let barrier = Arc::clone(&barrier);
+            writers.push(std::thread::spawn(move || {
+                let payload = vec![b'a' + (index % 26) as u8; 32_768];
+                let encoded = base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD,
+                    payload.as_slice(),
+                );
+                barrier.wait();
+                store
+                    .stage(
+                        &format!("rawholding/example:file-{index}.bin"),
+                        &encoded,
+                        None,
+                        &principal(&format!("executor-{index}")),
+                        &mapping(&format!("executor-user-{index}")),
+                    )
+                    .unwrap()
+            }));
+        }
+
+        let grants = writers
+            .into_iter()
+            .map(|writer| writer.join().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(grants.len(), WRITERS);
+
+        let metadata = std::fs::read_to_string(dir.join("staging.jsonl")).unwrap();
+        let records = metadata
+            .lines()
+            .map(|line| serde_json::from_str::<StagedContentRecord>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(records.len(), WRITERS);
+        assert_eq!(
+            records
+                .iter()
+                .map(|record| record.staging_id)
+                .collect::<BTreeSet<_>>()
+                .len(),
+            WRITERS
         );
         let _ = std::fs::remove_dir_all(dir);
     }
