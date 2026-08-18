@@ -334,7 +334,9 @@ updates also require the current file `sha`. Large updates may stage bytes once
 with `stage_repository_file_content`, which returns `staging_id` and
 `content_sha256`, then approve and execute `update_repository_file` with a
 compact manifest containing `staging_id`, `content_sha256`, `branch`, `sha`, and
-`message` instead of inline `content`.
+`message` instead of inline `content`. Successful writes stream and discard any
+large file-content echo from Forgejo while retaining only compact commit
+metadata, so the response echo does not impose a publication-size ceiling.
 
 Multi-file publication uses `stage_repository_file_content` once per path, then
 approves and executes `commit_repository_files` with a compact manifest binding

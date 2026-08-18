@@ -1152,9 +1152,11 @@ impl ForgejoClient {
     pub const MAX_STATUS_RESPONSE_BYTES: usize = 256 * 1024;
     pub const MAX_BRANCH_OUTPUT_BYTES: usize = 320 * 1024;
     pub const MAX_FILE_RESPONSE_BYTES: usize = 1536 * 1024;
-    /// Upper bound for successful repository-file write responses that echo large
-    /// base64 content before the compact `commit` object.
-    pub const MAX_FILE_WRITE_RESPONSE_BYTES: usize = 1536 * 1024;
+    /// Maximum rolling parse window retained while successful repository-file
+    /// write responses are streamed. Forgejo may echo the complete base64 file
+    /// before the compact `commit` object, so total response size must not be
+    /// confused with the amount retained in memory.
+    pub const MAX_FILE_WRITE_PARSE_BYTES: usize = 1536 * 1024;
 
     pub fn with_timeouts(
         base_url: impl Into<String>,
@@ -1382,11 +1384,8 @@ impl ForgejoClient {
             .map_err(|err| ForgejoError::Request(err.to_string()))?;
         let status = response.status();
         let commit_sha = if status.is_success() {
-            extract_commit_sha_from_file_write_response(
-                response,
-                Self::MAX_FILE_WRITE_RESPONSE_BYTES,
-            )
-            .await?
+            extract_commit_sha_from_file_write_response(response, Self::MAX_FILE_WRITE_PARSE_BYTES)
+                .await?
         } else {
             let response_body =
                 read_bounded_body(response, Self::MAX_STATUS_RESPONSE_BYTES).await?;
@@ -1442,7 +1441,7 @@ impl ForgejoClient {
         let commit_sha = if status.is_success() {
             match extract_commit_sha_from_file_write_response(
                 response,
-                Self::MAX_FILE_WRITE_RESPONSE_BYTES,
+                Self::MAX_FILE_WRITE_PARSE_BYTES,
             )
             .await
             {
@@ -4543,20 +4542,19 @@ fn change_files_readback_no_match(
 
 async fn extract_commit_sha_from_file_write_response(
     mut response: reqwest::Response,
-    max_bytes: usize,
+    max_parse_bytes: usize,
 ) -> Result<Option<String>, ForgejoError> {
     let mut buffer = Vec::new();
-    let mut total_read = 0usize;
     while let Some(chunk) = response
         .chunk()
         .await
         .map_err(|err| ForgejoError::Request(err.to_string()))?
     {
-        total_read = total_read.saturating_add(chunk.len());
-        if total_read > max_bytes {
-            return Err(ForgejoError::ResponseTooLarge { limit: max_bytes });
-        }
         buffer.extend_from_slice(&chunk);
+        if buffer.len() > max_parse_bytes {
+            let discard = buffer.len() - max_parse_bytes;
+            buffer.drain(..discard);
+        }
         if commit_sha_from_file_write_json(&buffer).is_some() {
             while response
                 .chunk()
@@ -5270,7 +5268,11 @@ mod tests {
 
     #[tokio::test]
     async fn write_repository_file_succeeds_when_success_response_echoes_large_content() {
-        let large_content = base64::engine::general_purpose::STANDARD.encode(vec![b'a'; 300_000]);
+        let large_content = base64::engine::general_purpose::STANDARD.encode(vec![
+            b'a';
+            ForgejoClient::MAX_FILE_WRITE_PARSE_BYTES
+                + 1
+        ]);
         let response = serde_json::json!({
             "content": {
                 "name": "large.bin",
@@ -5283,7 +5285,7 @@ mod tests {
             "commit": {"sha": "commit456"}
         })
         .to_string();
-        assert!(response.len() > ForgejoClient::MAX_STATUS_RESPONSE_BYTES);
+        assert!(response.len() > ForgejoClient::MAX_FILE_WRITE_PARSE_BYTES);
         let (address, server) = spawn_json_sequence(vec![("200 OK", response)]);
         let client = ForgejoClient::with_timeouts(
             format!("http://{address}"),
