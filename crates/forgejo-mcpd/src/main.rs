@@ -2226,6 +2226,55 @@ async fn create_branch_response(
         Ok(options) => options,
         Err(err) => return error_response(StatusCode::BAD_REQUEST, request_id, &err.to_string()),
     };
+    if body.dry_run {
+        let mapping = state
+            .principal_mapper
+            .as_ref()
+            .and_then(|mapper| mapper.resolve(&principal).ok().cloned());
+        audit_decision(
+            request_id,
+            &principal,
+            mapping.as_ref(),
+            &body,
+            &decision,
+            AuditDecision::Allow,
+            None,
+        );
+        return (
+            StatusCode::OK,
+            Json(McpResponse {
+                request_id,
+                subject: principal.subject,
+                oauth_client: principal.oauth_client,
+                preferred_username: principal.preferred_username,
+                forgejo_login: mapping
+                    .as_ref()
+                    .map(|mapping| mapping.forgejo_login.clone()),
+                forgejo_user_id: mapping.as_ref().and_then(|mapping| mapping.forgejo_user_id),
+                trusted_delegation_headers: mapping
+                    .as_ref()
+                    .map(|mapping| state.trusted_headers.delegated_headers(mapping))
+                    .unwrap_or_default(),
+                operation: body.operation.clone(),
+                allowed: true,
+                reason: "dry-run preview only; no Forgejo mutation executed".to_string(),
+                required_scope: decision.required_scope.to_string(),
+                approval_required: false,
+                target: body.target,
+                repository: None,
+                result: Some(serde_json::json!({
+                    "dry_run": true,
+                    "would_execute": false,
+                    "operation": "create_branch",
+                    "resource_uri": target.resource_uri(),
+                    "branch_options": options,
+                })),
+                limit: None,
+                next_cursor: None,
+            }),
+        )
+            .into_response();
+    }
     let access = match forgejo_access(&state, &principal, request_id) {
         Ok(access) => access,
         Err(response) => return response,
@@ -4891,6 +4940,40 @@ mod tests {
         (status, payload, boundary)
     }
 
+    async fn call_branch_preview() -> (StatusCode, serde_json::Value, RecordingForgejoBoundary) {
+        let boundary = RecordingForgejoBoundary::bind();
+        let request = mcp_operation_from_tool_call(
+            serde_json::from_value::<ToolsCallParams>(serde_json::json!({
+                "name": "create_branch",
+                "arguments": {
+                    "target": "Rawholding/Punch",
+                    "body": "{\"new_branch_name\":\"dry-run-proof\",\"old_branch_name\":\"main\"}",
+                    "dry_run": true
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let principal = Principal {
+            issuer: TEST_ISSUER.to_string(),
+            subject: TEST_SUBJECT.to_string(),
+            oauth_client: Some("branch-preview-test".to_string()),
+            scopes: BTreeSet::from(["forgejo:pr:write".to_string()]),
+            preferred_username: Some("review-agent".to_string()),
+        };
+        let response = execute_mcp_operation_for_principal(
+            Uuid::now_v7(),
+            review_test_state(&boundary),
+            principal,
+            request,
+        )
+        .await;
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 1_048_576).await.unwrap();
+        let payload = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap();
+        (status, payload, boundary)
+    }
+
     #[test]
     fn tls_flag_requires_https_resource() {
         let err = validate_tls_urls(true, "http://127.0.0.1:7080/mcp", None).unwrap_err();
@@ -5286,6 +5369,30 @@ mod tests {
         assert_eq!(response["allowed"], true);
         assert_eq!(response["result"]["would_execute"], false);
         assert_eq!(response["result"]["review_state"], "REQUEST_CHANGES");
+        assert_eq!(forgejo.recorded_request_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn create_branch_dry_run_never_reaches_forgejo() {
+        let (status, response, forgejo) = call_branch_preview().await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(response["allowed"], true);
+        assert_eq!(
+            response["reason"],
+            "dry-run preview only; no Forgejo mutation executed"
+        );
+        assert_eq!(response["result"]["dry_run"], true);
+        assert_eq!(response["result"]["would_execute"], false);
+        assert_eq!(response["result"]["operation"], "create_branch");
+        assert_eq!(
+            response["result"]["resource_uri"],
+            "forgejo://repository/Rawholding/Punch"
+        );
+        assert_eq!(
+            response["result"]["branch_options"]["new_branch_name"],
+            "dry-run-proof"
+        );
         assert_eq!(forgejo.recorded_request_count(), 0);
     }
 

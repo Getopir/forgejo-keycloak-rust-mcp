@@ -378,6 +378,13 @@ The gateway SHALL provide a curated set of named Forgejo tools instead of arbitr
 - **THEN** the gateway SHALL return an approval-required response
 - **AND** SHALL NOT execute the Forgejo mutation.
 
+#### Scenario: Branch creation dry-run
+
+- **WHEN** `create_branch` is called with `dry_run: true`
+- **THEN** the gateway SHALL return the validated repository target and branch options
+- **AND** SHALL report `would_execute: false`
+- **AND** SHALL NOT call Forgejo or create a branch.
+
 #### Scenario: Exact approval validation
 
 - **WHEN** a caller requests an approval-required mutation with an approval ID

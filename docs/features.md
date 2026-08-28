@@ -98,7 +98,8 @@ status documents are capped at 64 KiB and 256 KiB respectively and use the
 configured Forgejo request timeout.
 
 `create_branch` creates one validated branch from a named existing branch
-through the mapped Forgejo identity with `forgejo:pr:write`.
+through the mapped Forgejo identity with `forgejo:pr:write`. Dry-run requests
+validate and preview the target and options without calling Forgejo.
 
 Generated coverage is metadata-only unless an endpoint has a reviewed semantic MCP operation. The current semantic overlay covers 21 reviewed endpoints and leaves 485 metadata-only endpoints disabled.
 

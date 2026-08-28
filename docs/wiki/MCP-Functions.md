@@ -81,7 +81,8 @@ Branch and status documents are capped at 64 KiB and 256 KiB respectively.
 
 `create_branch` accepts an `owner/repository` target and a JSON body with
 required `new_branch_name` and optional `old_branch_name` (default `main`).
-It uses the mapped Forgejo identity and never returns its token.
+It uses the mapped Forgejo identity and never returns its token. Pass
+`dry_run=true` to validate and preview the request without calling Forgejo.
 
 Repository file targets use `owner/repository:path` or
 `forgejo://file/owner/repository/path`. `get_repository_file` returns file
