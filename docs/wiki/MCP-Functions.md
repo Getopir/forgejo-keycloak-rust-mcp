@@ -46,6 +46,7 @@ The endpoint validates the token and evaluates policy for these registered opera
 - `update_repository_file`
 - `commit_repository_files`
 - `delete_branch`
+- `update_branch_protection`
 - `update_repository`
 - `list_repository_issues`
 - `create_issue`

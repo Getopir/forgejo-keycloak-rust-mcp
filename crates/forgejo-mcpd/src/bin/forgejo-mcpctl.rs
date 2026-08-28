@@ -30,6 +30,7 @@ enum Command {
     CreateRepositoryFile(PullMutationArgs),
     UpdateRepositoryFile(PullMutationArgs),
     DeleteBranch(ApprovalTargetArgs),
+    UpdateBranchProtection(PullMutationArgs),
     UpdateRepository(PullMutationArgs),
     DeleteRepository(ApprovalTargetArgs),
     RepositoryIssues(ListTargetArgs),
@@ -390,6 +391,9 @@ impl Command {
                 governed_body_request("update_repository_file", args)
             }
             Command::DeleteBranch(args) => governed_target_request("delete_branch", args),
+            Command::UpdateBranchProtection(args) => {
+                governed_body_request("update_branch_protection", args)
+            }
             Command::UpdateRepository(args) => governed_body_request("update_repository", args),
             Command::DeleteRepository(args) => governed_target_request("delete_repository", args),
             Command::RepositoryIssues(args) => list_request(

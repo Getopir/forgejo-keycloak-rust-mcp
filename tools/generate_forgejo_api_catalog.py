@@ -23,6 +23,7 @@ SEMANTIC_OVERLAY = {
     ("GET", "/repos/{owner}/{repo}/branches/{branch}"): "get_branch_status",
     ("POST", "/repos/{owner}/{repo}/branches"): "create_branch",
     ("DELETE", "/repos/{owner}/{repo}/branches/{branch}"): "delete_branch",
+    ("PATCH", "/repos/{owner}/{repo}/branch_protections/{name}"): "update_branch_protection",
     ("GET", "/repos/{owner}/{repo}/contents/{filepath}"): "get_repository_file",
     ("POST", "/repos/{owner}/{repo}/contents/{filepath}"): "create_repository_file",
     ("PUT", "/repos/{owner}/{repo}/contents/{filepath}"): "update_repository_file",
@@ -141,7 +142,7 @@ def main() -> None:
     semantic = [row for row in rows if row["exposure"] == "semantic_overlay"]
     destructive = [row for row in rows if row["risk"] == "destructive"]
     admin = [row for row in rows if row["target_type"] == "admin"]
-    sha256 = hashlib.sha256(raw).hexdigest()
+    sha256 = hashlib.sha256(raw.replace(b"\r\n", b"\n")).hexdigest()
 
     lines = [
         "# Forgejo API Coverage",

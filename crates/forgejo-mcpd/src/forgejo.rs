@@ -291,6 +291,35 @@ pub struct UpdateRepositoryOptions {
     pub has_actions: Option<bool>,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateBranchProtectionOptions {
+    pub required_approvals: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ForgejoBranchProtection {
+    branch_name: String,
+    #[serde(default)]
+    rule_name: Option<String>,
+    required_approvals: i64,
+    #[serde(default)]
+    enable_status_check: bool,
+    #[serde(default)]
+    status_check_contexts: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BranchProtectionSummary {
+    pub resource_uri: String,
+    pub repository_uri: String,
+    pub branch: String,
+    pub rule_name: Option<String>,
+    pub required_approvals: i64,
+    pub enable_status_check: bool,
+    pub required_contexts: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NumberedTarget {
     pub repository: RepositoryTarget,
@@ -1087,6 +1116,10 @@ pub enum ForgejoError {
     InvalidCommitManifest,
     #[error("repository update body must contain at least one supported bounded field")]
     InvalidRepositoryUpdate,
+    #[error("branch protection update must contain required_approvals from 0 through 100")]
+    InvalidBranchProtectionUpdate,
+    #[error("branch protection readback mismatch: expected {expected}, got {actual}")]
+    BranchProtectionReadbackMismatch { expected: i64, actual: i64 },
     #[error("the repository default branch cannot be deleted")]
     CannotDeleteDefaultBranch,
     #[error("pull request head, base, and title are required")]
@@ -1634,6 +1667,61 @@ impl ForgejoClient {
             .map_err(|err| ForgejoError::Request(err.to_string()))?;
         Ok((
             RepositoryMetadata::from_repository(repository, target),
+            status.as_u16(),
+        ))
+    }
+
+    pub async fn update_branch_protection(
+        &self,
+        token: &str,
+        target: &BranchTarget,
+        options: &UpdateBranchProtectionOptions,
+    ) -> Result<(BranchProtectionSummary, u16), ForgejoError> {
+        options.validate()?;
+        let url = format!(
+            "{}/api/v1/repos/{}/{}/branch_protections/{}",
+            self.base_url,
+            target.repository.owner,
+            target.repository.repo,
+            percent_encode_path_segment(&target.branch)
+        );
+        let response = self
+            .http
+            .patch(url)
+            .header(reqwest::header::AUTHORIZATION, format!("token {token}"))
+            .json(options)
+            .send()
+            .await
+            .map_err(|err| ForgejoError::Request(err.to_string()))?;
+        let status = response.status();
+        let body = read_bounded_body(response, Self::MAX_BRANCH_RESPONSE_BYTES).await?;
+        if !status.is_success() {
+            return Err(ForgejoError::Api {
+                status,
+                body: bounded_utf8(&body, 4096),
+            });
+        }
+        let protection = serde_json::from_slice::<ForgejoBranchProtection>(&body)
+            .map_err(|err| ForgejoError::Request(err.to_string()))?;
+        if protection.required_approvals != options.required_approvals {
+            return Err(ForgejoError::BranchProtectionReadbackMismatch {
+                expected: options.required_approvals,
+                actual: protection.required_approvals,
+            });
+        }
+        Ok((
+            BranchProtectionSummary {
+                resource_uri: format!(
+                    "forgejo://branch-protection/{}/{}/{}",
+                    target.repository.owner, target.repository.repo, target.branch
+                ),
+                repository_uri: target.repository.resource_uri(),
+                branch: protection.branch_name,
+                rule_name: protection.rule_name,
+                required_approvals: protection.required_approvals,
+                enable_status_check: protection.enable_status_check,
+                required_contexts: protection.status_check_contexts,
+            },
             status.as_u16(),
         ))
     }
@@ -3798,6 +3886,23 @@ impl UpdateRepositoryOptions {
     }
 }
 
+impl UpdateBranchProtectionOptions {
+    pub fn from_body(body: Option<&str>) -> Result<Self, ForgejoError> {
+        let body = body.ok_or(ForgejoError::InvalidBranchProtectionUpdate)?;
+        let options = serde_json::from_str::<Self>(body)
+            .map_err(|_| ForgejoError::InvalidBranchProtectionUpdate)?;
+        options.validate()?;
+        Ok(options)
+    }
+
+    fn validate(&self) -> Result<(), ForgejoError> {
+        if !(0..=100).contains(&self.required_approvals) {
+            return Err(ForgejoError::InvalidBranchProtectionUpdate);
+        }
+        Ok(())
+    }
+}
+
 fn valid_repository_path(value: &str) -> bool {
     let value = value.trim_matches('/');
     !value.is_empty()
@@ -5162,6 +5267,20 @@ mod tests {
         );
         assert!(UpdateRepositoryOptions::from_body(Some("{}")).is_err());
         assert!(UpdateRepositoryOptions::from_body(Some(r#"{"description":"Updated"}"#)).is_ok());
+        assert!(UpdateBranchProtectionOptions::from_body(Some("{}")).is_err());
+        assert!(
+            UpdateBranchProtectionOptions::from_body(Some(r#"{"required_approvals":1}"#)).is_ok()
+        );
+        assert!(
+            UpdateBranchProtectionOptions::from_body(Some(r#"{"required_approvals":101}"#))
+                .is_err()
+        );
+        assert!(
+            UpdateBranchProtectionOptions::from_body(Some(
+                r#"{"required_approvals":1,"enable_push":true}"#
+            ))
+            .is_err()
+        );
 
         let small_inline = RepositoryFileWriteOptions::from_body(
             Some(r#"{"content":"aGVsbG8=","branch":"main","sha":"abc123","message":"Small inline update"}"#),
@@ -5197,11 +5316,20 @@ mod tests {
             "description": "Updated"
         })
         .to_string();
+        let branch_protection = serde_json::json!({
+            "branch_name": "feature",
+            "rule_name": "feature",
+            "required_approvals": 1,
+            "enable_status_check": true,
+            "status_check_contexts": ["ci / rust"]
+        })
+        .to_string();
         let (address, server) = spawn_json_sequence(vec![
             ("201 Created", file_response.clone()),
             ("200 OK", file_response),
             ("200 OK", repository),
             ("204 No Content", String::new()),
+            ("200 OK", branch_protection),
             ("200 OK", updated_repository),
             ("204 No Content", String::new()),
         ]);
@@ -5226,6 +5354,8 @@ mod tests {
         let repository_target = RepositoryTarget::parse("rawholding/example").unwrap();
         let repository_update =
             UpdateRepositoryOptions::from_body(Some(r#"{"description":"Updated"}"#)).unwrap();
+        let protection_update =
+            UpdateBranchProtectionOptions::from_body(Some(r#"{"required_approvals":1}"#)).unwrap();
 
         assert_eq!(
             client
@@ -5242,6 +5372,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(client.delete_branch("token", &branch).await.unwrap(), 204);
+        let protection = client
+            .update_branch_protection("token", &branch, &protection_update)
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(protection.required_approvals, 1);
+        assert_eq!(protection.required_contexts, vec!["ci / rust"]);
         client
             .update_repository("token", &repository_target, &repository_update)
             .await
@@ -5260,6 +5397,7 @@ mod tests {
                 "PUT /api/v1/repos/rawholding/example/contents/docs/read%20me.md HTTP/1.1\r\n",
                 "GET /api/v1/repos/rawholding/example HTTP/1.1\r\n",
                 "DELETE /api/v1/repos/rawholding/example/branches/feature HTTP/1.1\r\n",
+                "PATCH /api/v1/repos/rawholding/example/branch_protections/feature HTTP/1.1\r\n",
                 "PATCH /api/v1/repos/rawholding/example HTTP/1.1\r\n",
                 "DELETE /api/v1/repos/rawholding/example HTTP/1.1\r\n",
             ]

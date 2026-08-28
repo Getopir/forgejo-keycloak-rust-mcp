@@ -16,8 +16,8 @@ use forgejo::{
     BranchTarget, CreateBranchOptions, CreateIssueOptions, CreatePullRequestOptions,
     CreateReleaseOptions, ForgejoClient, ForgejoError, MergePullRequestOptions, NumberedTarget,
     PageRequest, REQUIRED_FORGEJO_VERSION, RepositoryFileTarget, RepositoryFileWriteOptions,
-    RepositoryMetadata, RepositoryTarget, RequestReviewersOptions, UpdatePullRequestOptions,
-    UpdateRepositoryOptions, WikiPageOptions,
+    RepositoryMetadata, RepositoryTarget, RequestReviewersOptions, UpdateBranchProtectionOptions,
+    UpdatePullRequestOptions, UpdateRepositoryOptions, WikiPageOptions,
 };
 use identity::JwtValidator;
 use policy::OperationRegistry;
@@ -1218,6 +1218,7 @@ async fn execute_mcp_operation_for_principal(
             | "update_repository_file"
             | "commit_repository_files"
             | "delete_branch"
+            | "update_branch_protection"
             | "update_repository"
             | "delete_repository" => {
                 return repository_mutation_response(request_id, state, principal, body, decision)
@@ -1520,6 +1521,7 @@ enum RepositoryMutation {
     UpdateFile(RepositoryFileTarget, RepositoryFileWriteOptions),
     CommitFiles(RepositoryTarget, commit_manifest::RepositoryCommitManifest),
     DeleteBranch(BranchTarget),
+    UpdateBranchProtection(BranchTarget, UpdateBranchProtectionOptions),
     UpdateRepository(RepositoryTarget, UpdateRepositoryOptions),
     DeleteRepository(RepositoryTarget),
 }
@@ -1747,6 +1749,27 @@ async fn repository_mutation_response(
                 }
             }
         }
+        "update_branch_protection" => {
+            let Some(target) = body.target.as_deref() else {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    request_id,
+                    "branch target is required",
+                );
+            };
+            let target = match BranchTarget::parse(target) {
+                Ok(target) => target,
+                Err(err) => {
+                    return error_response(StatusCode::BAD_REQUEST, request_id, &err.to_string());
+                }
+            };
+            match UpdateBranchProtectionOptions::from_body(body.body.as_deref()) {
+                Ok(options) => RepositoryMutation::UpdateBranchProtection(target, options),
+                Err(err) => {
+                    return error_response(StatusCode::BAD_REQUEST, request_id, &err.to_string());
+                }
+            }
+        }
         "update_repository" => {
             let target = match parse_repository_target(&body, request_id) {
                 Ok(target) => target,
@@ -1947,6 +1970,13 @@ async fn repository_mutation_response(
             .delete_branch(&access.token, &target)
             .await
             .map(|status| (serde_json::json!({"deleted": true}), status)),
+        RepositoryMutation::UpdateBranchProtection(target, options) => access
+            .forgejo
+            .update_branch_protection(&access.token, &target, &options)
+            .await
+            .map(|(protection, status)| {
+                (serde_json::json!({"branch_protection": protection}), status)
+            }),
         RepositoryMutation::UpdateRepository(target, options) => access
             .forgejo
             .update_repository(&access.token, &target, &options)
@@ -4974,6 +5004,41 @@ mod tests {
         (status, payload, boundary)
     }
 
+    async fn call_branch_protection_preview()
+    -> (StatusCode, serde_json::Value, RecordingForgejoBoundary) {
+        let boundary = RecordingForgejoBoundary::bind();
+        let request = mcp_operation_from_tool_call(
+            serde_json::from_value::<ToolsCallParams>(serde_json::json!({
+                "name": "update_branch_protection",
+                "arguments": {
+                    "target": "Rawholding/Punch@main",
+                    "body": "{\"required_approvals\":1}",
+                    "dry_run": true
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let principal = Principal {
+            issuer: TEST_ISSUER.to_string(),
+            subject: TEST_SUBJECT.to_string(),
+            oauth_client: Some("branch-protection-preview-test".to_string()),
+            scopes: BTreeSet::from(["forgejo:org:admin".to_string()]),
+            preferred_username: Some("review-agent".to_string()),
+        };
+        let response = execute_mcp_operation_for_principal(
+            Uuid::now_v7(),
+            review_test_state(&boundary),
+            principal,
+            request,
+        )
+        .await;
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 1_048_576).await.unwrap();
+        let payload = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap();
+        (status, payload, boundary)
+    }
+
     #[test]
     fn tls_flag_requires_https_resource() {
         let err = validate_tls_urls(true, "http://127.0.0.1:7080/mcp", None).unwrap_err();
@@ -5393,6 +5458,19 @@ mod tests {
             response["result"]["branch_options"]["new_branch_name"],
             "dry-run-proof"
         );
+        assert_eq!(forgejo.recorded_request_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn branch_protection_dry_run_never_reaches_forgejo() {
+        let (status, response, forgejo) = call_branch_protection_preview().await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(response["allowed"], true);
+        assert_eq!(response["required_scope"], "forgejo:org:admin");
+        assert_eq!(response["approval_required"], true);
+        assert_eq!(response["result"]["would_execute"], false);
+        assert_eq!(response["result"]["operation"], "update_branch_protection");
         assert_eq!(forgejo.recorded_request_count(), 0);
     }
 
