@@ -111,6 +111,7 @@ includes:
 - Executes `merge_pull_request` only after a valid approval and Forgejo ACL check.
 - Executes `create_release` only after a valid approval and Forgejo ACL check.
 - Executes `create_pull_request` only after a valid approval and Forgejo ACL check.
+- Sets one protected branch's required approval count only after an independent exact-payload approval and verifies Forgejo's returned value.
 - Exposes `GET /capabilities` for operation names, scopes, risk classes, approval requirements, and planned-but-disabled PR workflow operations.
 - Provides dry-run merge previews that do not mutate Forgejo.
 - Provides dry-run release previews that do not mutate Forgejo.

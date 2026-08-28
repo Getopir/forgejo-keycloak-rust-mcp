@@ -247,6 +247,7 @@ Resource summaries include `resource_uri` values. Current forms are:
 | `update_repository_file` | `forgejo:repo:write` | Write mutating | Yes | Updates one file using its current blob SHA and creates a server-side commit from inline base64 content or a hash-bound staged manifest. |
 | `commit_repository_files` | `forgejo:repo:write` | Write mutating | Yes | Atomically commits multiple hash-bound staged files through one approval-backed manifest and Forgejo `POST /repos/{owner}/{repo}/contents`. |
 | `delete_branch` | `forgejo:pr:write` | Destructive | Yes | Deletes one non-default branch after approval. |
+| `update_branch_protection` | `forgejo:org:admin` | Write mutating | Yes | Sets the required approval count from 0 through 100 for one existing protected branch and verifies the returned value. |
 | `update_repository` | `forgejo:org:admin` | Write mutating | Yes | Updates only the documented bounded repository fields. |
 | `list_repository_issues` | `forgejo:issue:read` | Read private | No | Lists bounded issue summaries for `owner/repository`. |
 | `create_issue` | `forgejo:issue:write` | Write additive | No | Creates a bounded Forgejo issue for `owner/repository`. |

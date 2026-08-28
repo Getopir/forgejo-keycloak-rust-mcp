@@ -7,8 +7,8 @@ Generated from the pinned Forgejo Swagger document.
 - SHA-256: `a41f976f1d616e273c0a1855a625928e59e758f324f0b02fc247a25a5469be84`
 - Refresh review: `docs/generated/forgejo-api-coverage-review-16.0.0.md`
 - Total operations: `506`
-- Semantic overlay operations: `30`
-- Disabled metadata-only operations: `476`
+- Semantic overlay operations: `31`
+- Disabled metadata-only operations: `475`
 - Approval-required operations: `282`
 - Destructive operations: `74`
 - Admin operations: `51`
@@ -57,6 +57,7 @@ scope, risk class, output limit, and approval policy.
 | `list_repository_metadata` | `GET` | `/repos/{owner}/{repo}` | `repoGet` | `read_private` | `no` |
 | `update_repository` | `PATCH` | `/repos/{owner}/{repo}` | `repoEdit` | `write_mutating` | `yes` |
 | `list_action_runs` | `GET` | `/repos/{owner}/{repo}/actions/runs` | `ListActionRuns` | `read_private` | `no` |
+| `update_branch_protection` | `PATCH` | `/repos/{owner}/{repo}/branch_protections/{name}` | `repoEditBranchProtection` | `write_mutating` | `yes` |
 | `create_branch` | `POST` | `/repos/{owner}/{repo}/branches` | `repoCreateBranch` | `write_mutating` | `yes` |
 | `delete_branch` | `DELETE` | `/repos/{owner}/{repo}/branches/{branch}` | `repoDeleteBranch` | `destructive` | `yes` |
 | `get_branch_status` | `GET` | `/repos/{owner}/{repo}/branches/{branch}` | `repoGetBranch` | `read_private` | `no` |

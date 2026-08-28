@@ -222,6 +222,13 @@ impl OperationRegistry {
                 description: "Update a bounded set of repository properties after exact-payload approval.",
             },
             Operation {
+                name: "update_branch_protection",
+                scope: "forgejo:org:admin",
+                risk: RiskClass::WriteMutating,
+                approval_required: true,
+                description: "Set the required approval count for one protected branch after exact-payload approval.",
+            },
+            Operation {
                 name: "list_repository_issues",
                 scope: "forgejo:issue:read",
                 risk: RiskClass::ReadPrivate,
@@ -721,6 +728,9 @@ fn semantic_operation(method: &str, path: &str) -> Option<&'static str> {
         ("GET", "/repos/{owner}/{repo}/contents/{filepath}") => Some("get_repository_file"),
         ("PUT", "/repos/{owner}/{repo}/contents/{filepath}") => Some("update_repository_file"),
         ("PATCH", "/repos/{owner}/{repo}") => Some("update_repository"),
+        ("PATCH", "/repos/{owner}/{repo}/branch_protections/{name}") => {
+            Some("update_branch_protection")
+        }
         ("DELETE", "/repos/{owner}/{repo}") => Some("delete_repository"),
         ("GET", "/repos/{owner}/{repo}/commits/{ref}/status") => Some("get_branch_status"),
         ("GET", "/repos/{owner}/{repo}/issues") => Some("list_repository_issues"),
@@ -930,7 +940,7 @@ mod tests {
             .iter()
             .filter(|endpoint| endpoint.exposure == EndpointExposure::SemanticOverlay)
             .count();
-        assert_eq!(semantic, 31);
+        assert_eq!(semantic, 32);
         assert!(
             catalog
                 .endpoints
@@ -1020,6 +1030,7 @@ mod tests {
             "request_reviewers",
             "submit_pull_request_review",
             "update_pull_request",
+            "update_branch_protection",
             "update_repository",
             "update_repository_file",
             "update_wiki_page",

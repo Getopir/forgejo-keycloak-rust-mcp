@@ -101,7 +101,7 @@ configured Forgejo request timeout.
 through the mapped Forgejo identity with `forgejo:pr:write`. Dry-run requests
 validate and preview the target and options without calling Forgejo.
 
-Generated coverage is metadata-only unless an endpoint has a reviewed semantic MCP operation. The current semantic overlay covers 21 reviewed endpoints and leaves 485 metadata-only endpoints disabled.
+Generated coverage is metadata-only unless an endpoint has a reviewed semantic MCP operation. The current semantic overlay covers 31 reviewed endpoints and leaves 475 metadata-only endpoints disabled. `update_branch_protection` exposes only the required-approval count for an existing protected branch, requires `forgejo:org:admin` plus an independent exact-payload approval, and verifies Forgejo's returned value.
 
 ## CLI
 
