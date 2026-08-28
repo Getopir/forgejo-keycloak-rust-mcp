@@ -242,7 +242,7 @@ Resource summaries include `resource_uri` values. Current forms are:
 | `get_required_checks` | `forgejo:repo:read` | Read private | No | Returns at most 50 required status-check contexts for one branch. |
 | `get_repository_file` | `forgejo:repo:read` | Read private | No | Reads one file; `query` selects an optional ref; `state=metadata` returns path/ref/blob SHA/size without decoded content. |
 | `stage_repository_file_content` | `forgejo:repo:write` | Write additive | No | Stages one repository file payload server-side and returns a hash-bound staging reference for approval. |
-| `create_branch` | `forgejo:pr:write` | Write additive | No | Creates one validated branch from `old_branch_name` (default `main`) and returns authoritative branch metadata. |
+| `create_branch` | `forgejo:pr:write` | Write additive | No | Creates one validated branch from `old_branch_name` (default `main`) and returns authoritative branch metadata. `dry_run=true` validates and previews without calling Forgejo. |
 | `create_repository_file` | `forgejo:repo:write` | Write mutating | Yes | Creates one file and server-side commit from bounded base64 content. |
 | `update_repository_file` | `forgejo:repo:write` | Write mutating | Yes | Updates one file using its current blob SHA and creates a server-side commit from inline base64 content or a hash-bound staged manifest. |
 | `commit_repository_files` | `forgejo:repo:write` | Write mutating | Yes | Atomically commits multiple hash-bound staged files through one approval-backed manifest and Forgejo `POST /repos/{owner}/{repo}/contents`. |

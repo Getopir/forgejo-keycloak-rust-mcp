@@ -96,7 +96,8 @@ needs no approval. It returns at most 50 required contexts and 50 statuses with
 fixed 64 KiB and 256 KiB downstream document limits.
 
 `create_branch` creates one validated branch from an existing source branch
-through the mapped Forgejo identity without returning its token.
+through the mapped Forgejo identity without returning its token. Dry-run
+requests validate and preview the operation without calling Forgejo.
 
 Agents can inspect this safely:
 
