@@ -107,6 +107,8 @@ consumes each staging record once, and purges staged blobs after success. These
 calls create commits directly on Forgejo, so there is no separate REST `push`
 step.
 
+The staging body may set `content_encoding` to `gzip`; in that case `content` is the base64 form of gzip bytes, while `content_sha256` and the returned byte length describe the decompressed file. Identity and gzip staging both enforce an 8 MiB decoded limit.
+
 Phase 2 baseline tools:
 
 - `list_repository_issues`: bounded issue summaries for `owner/repository`.

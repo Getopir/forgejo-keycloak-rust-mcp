@@ -1645,9 +1645,13 @@ fn stage_repository_file_content_response(
     let expected_sha256 = parsed
         .get("content_sha256")
         .and_then(|value| value.as_str());
-    let grant = match store.stage(
+    let content_encoding = parsed
+        .get("content_encoding")
+        .and_then(|value| value.as_str());
+    let grant = match store.stage_encoded(
         target,
         content,
+        content_encoding,
         expected_sha256,
         &principal,
         &access.mapping,

@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use crate::principal::PrincipalMapping;
+use flate2::read::GzDecoder;
 use identity::Principal;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
+
+pub const MAX_STAGED_CONTENT_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct ContentStagingStore {
@@ -73,6 +76,12 @@ pub enum ContentStagingError {
     MissingContent,
     #[error("staged content is not valid base64")]
     InvalidBase64,
+    #[error("content_encoding must be identity or gzip")]
+    InvalidEncoding,
+    #[error("gzip staged content is invalid")]
+    InvalidCompression,
+    #[error("staged content exceeds the 8 MiB decoded limit")]
+    ContentTooLarge,
     #[error("content_sha256 does not match staged bytes")]
     ContentHashMismatch,
     #[error("staging_id is required")]
@@ -106,10 +115,30 @@ impl ContentStagingStore {
         }
     }
 
+    #[cfg(test)]
     pub fn stage(
         &self,
         target: &str,
         content_base64: &str,
+        expected_sha256: Option<&str>,
+        principal: &Principal,
+        mapping: &PrincipalMapping,
+    ) -> Result<StagedContentGrant, ContentStagingError> {
+        self.stage_encoded(
+            target,
+            content_base64,
+            None,
+            expected_sha256,
+            principal,
+            mapping,
+        )
+    }
+
+    pub fn stage_encoded(
+        &self,
+        target: &str,
+        content_base64: &str,
+        content_encoding: Option<&str>,
         expected_sha256: Option<&str>,
         principal: &Principal,
         mapping: &PrincipalMapping,
@@ -125,11 +154,28 @@ impl ContentStagingStore {
         if compact.is_empty() {
             return Err(ContentStagingError::MissingContent);
         }
-        let decoded = base64::Engine::decode(
+        let encoded_bytes = base64::Engine::decode(
             &base64::engine::general_purpose::STANDARD,
             compact.as_bytes(),
         )
         .map_err(|_| ContentStagingError::InvalidBase64)?;
+        let decoded = match content_encoding.unwrap_or("identity") {
+            "identity" => encoded_bytes,
+            "gzip" => {
+                let mut decoder = GzDecoder::new(encoded_bytes.as_slice());
+                let mut output = Vec::new();
+                decoder
+                    .by_ref()
+                    .take((MAX_STAGED_CONTENT_BYTES + 1) as u64)
+                    .read_to_end(&mut output)
+                    .map_err(|_| ContentStagingError::InvalidCompression)?;
+                output
+            }
+            _ => return Err(ContentStagingError::InvalidEncoding),
+        };
+        if decoded.len() > MAX_STAGED_CONTENT_BYTES {
+            return Err(ContentStagingError::ContentTooLarge);
+        }
         let content_sha256 = sha256_hex(&decoded);
         if let Some(expected) = expected_sha256
             && expected.trim().to_ascii_lowercase() != content_sha256
@@ -383,6 +429,7 @@ fn hex_lower(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
     use crate::principal::{PrincipalKind, PrincipalMapping};
+    use flate2::{Compression, write::GzEncoder};
     use std::collections::BTreeSet;
     use std::sync::{Arc, Barrier};
 
@@ -544,6 +591,110 @@ mod tests {
             .unwrap();
         assert_eq!(resolved.byte_length, payload.len());
         assert_eq!(resolved.content_sha256, grant.content_sha256);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn gzip_staging_hashes_and_records_decompressed_bytes() {
+        let dir = std::env::temp_dir().join(format!("staging-gzip-{}", Uuid::now_v7()));
+        let store = ContentStagingStore::new(dir.clone());
+        let payload = vec![b'x'; 776_023];
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(&payload).unwrap();
+        let compressed = encoder.finish().unwrap();
+        let encoded =
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, compressed);
+        let expected_hash = sha256_hex(&payload);
+        let grant = store
+            .stage_encoded(
+                "rawholding/example:pnpm-lock.yaml",
+                &encoded,
+                Some("gzip"),
+                Some(&expected_hash),
+                &principal("executor"),
+                &mapping("executor-user"),
+            )
+            .unwrap();
+        assert_eq!(grant.byte_length, payload.len());
+        assert_eq!(grant.content_sha256, expected_hash);
+        let resolved = store
+            .inspect(
+                &grant.staging_id.to_string(),
+                "rawholding/example:pnpm-lock.yaml",
+                &grant.content_sha256,
+            )
+            .unwrap();
+        let decoded = base64::Engine::decode(
+            &base64::engine::general_purpose::STANDARD,
+            resolved.content_base64,
+        )
+        .unwrap();
+        assert_eq!(decoded, payload);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn encoded_staging_rejects_invalid_or_oversized_content() {
+        let dir = std::env::temp_dir().join(format!("staging-bounds-{}", Uuid::now_v7()));
+        let store = ContentStagingStore::new(dir.clone());
+        let encoded =
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b"not-gzip");
+        let actor = principal("executor");
+        let actor_mapping = mapping("executor-user");
+        assert!(matches!(
+            store.stage_encoded(
+                "rawholding/example:file",
+                &encoded,
+                Some("brotli"),
+                None,
+                &actor,
+                &actor_mapping,
+            ),
+            Err(ContentStagingError::InvalidEncoding)
+        ));
+        assert!(matches!(
+            store.stage_encoded(
+                "rawholding/example:file",
+                &encoded,
+                Some("gzip"),
+                None,
+                &actor,
+                &actor_mapping,
+            ),
+            Err(ContentStagingError::InvalidCompression)
+        ));
+        let oversized = vec![0_u8; MAX_STAGED_CONTENT_BYTES + 1];
+        let oversized =
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, oversized);
+        assert!(matches!(
+            store.stage(
+                "rawholding/example:file",
+                &oversized,
+                None,
+                &actor,
+                &actor_mapping,
+            ),
+            Err(ContentStagingError::ContentTooLarge)
+        ));
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder
+            .write_all(&vec![0_u8; MAX_STAGED_CONTENT_BYTES + 1])
+            .unwrap();
+        let oversized_gzip = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            encoder.finish().unwrap(),
+        );
+        assert!(matches!(
+            store.stage_encoded(
+                "rawholding/example:file",
+                &oversized_gzip,
+                Some("gzip"),
+                None,
+                &actor,
+                &actor_mapping,
+            ),
+            Err(ContentStagingError::ContentTooLarge)
+        ));
         let _ = std::fs::remove_dir_all(dir);
     }
 

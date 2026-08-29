@@ -346,6 +346,8 @@ approves and executes `commit_repository_files` with a compact manifest binding
 The gateway rehashes staged bytes before calling Forgejo, commits atomically,
 consumes each staging record once, and purges staged blobs after success.
 
+`stage_repository_file_content` accepts `content_encoding: "gzip"` when the base64 `content` contains gzip bytes. Hash binding and `byte_length` describe the decompressed file. Identity and gzip requests both reject decoded content above 8 MiB, so large text files can cross bounded MCP client request limits without weakening the staging ceiling.
+
 ```json
 {"operation":"list_pull_requests","target":"GetOpir/forgejo-keycloak-rust-mcp","state":"open","limit":25}
 ```
