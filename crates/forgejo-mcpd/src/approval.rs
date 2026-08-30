@@ -108,7 +108,7 @@ pub enum ApprovalError {
 
 #[derive(Serialize)]
 struct BodyFingerprint<'a> {
-    body: Option<&'a str>,
+    body: &'a str,
 }
 
 impl ApprovalStore {
@@ -297,11 +297,18 @@ impl ApprovalStore {
 
 pub fn request_body_hash(request: &McpProbeRequest) -> String {
     let value = serde_json::to_vec(&BodyFingerprint {
-        body: request.body.as_deref(),
+        body: canonical_approval_body(request.body.as_deref()),
     })
     .expect("body fingerprint serialization should not fail");
     let digest = Sha256::digest(value);
     hex_lower(&digest)
+}
+
+fn canonical_approval_body(body: Option<&str>) -> &str {
+    match body {
+        None | Some("") => "{}",
+        Some(body) => body,
+    }
 }
 
 fn now_epoch() -> u64 {
@@ -414,6 +421,35 @@ mod tests {
             store.validate(&request, &executor, &executor_mapping),
             Err(ApprovalError::BodyMismatch)
         ));
+    }
+
+    #[test]
+    fn approval_treats_an_omitted_or_empty_body_as_empty_json() {
+        let dir =
+            std::env::temp_dir().join(format!("approval-empty-body-{}.jsonl", Uuid::now_v7()));
+        let store = ApprovalStore::new(dir, 60);
+        let approver = principal("approver-subject");
+        let approver_mapping = mapping("approver-user");
+        let executor = principal("executor-subject");
+        let executor_mapping = mapping("executor-user");
+        let mut request = request("merge_pull_request");
+        request.body = None;
+        let canonical_empty_hash = request_body_hash(&request);
+        let grant = store
+            .create("merge_pull_request", &request, &approver, &approver_mapping)
+            .unwrap();
+        request.approval_id = Some(grant.approval_id.to_string());
+        request.body = Some("{}".to_string());
+        assert!(
+            store
+                .validate(&request, &executor, &executor_mapping)
+                .is_ok()
+        );
+
+        request.body = Some(String::new());
+        assert_eq!(request_body_hash(&request), canonical_empty_hash);
+        request.body = Some(" ".to_string());
+        assert_ne!(request_body_hash(&request), canonical_empty_hash);
     }
 
     #[test]

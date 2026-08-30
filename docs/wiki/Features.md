@@ -67,6 +67,7 @@ Pull-request reviewers use the provisioned `forgejo:pr:write` for `COMMENT` and
 
 Approval records are file-backed, short-lived, exact-payload-bound, single-use,
 and require different mapped principals for approval and execution.
+An omitted or empty body is the canonical empty JSON object `{}`; every non-empty body remains byte-exact.
 
 Executable high-risk tools in `1.2.1`:
 
