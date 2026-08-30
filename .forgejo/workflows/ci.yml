@@ -54,7 +54,7 @@ jobs:
       - name: Audit dependencies
         run: cargo audit
       - name: Enforce dependency policy
-        run: cargo deny check
+        run: cargo deny check bans licenses sources
       - name: Generate SBOM
         run: cargo cyclonedx --format json
   public:

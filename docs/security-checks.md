@@ -27,10 +27,10 @@ Install and run `cargo-deny`:
 
 ```sh
 cargo install --locked cargo-deny
-cargo deny check
+cargo deny check bans licenses sources
 ```
 
-The repository policy lives in `deny.toml` and covers advisories, licenses, duplicate dependency warnings, and registry source restrictions.
+The repository policy lives in `deny.toml`. CI uses `cargo-audit` as the sole RustSec advisory check, then uses `cargo-deny` for licenses, duplicate dependency warnings, and registry source restrictions. Keeping advisory retrieval in one command prevents a second network fetch from turning an otherwise successful job into a DNS-dependent failure.
 
 ## SBOM
 
