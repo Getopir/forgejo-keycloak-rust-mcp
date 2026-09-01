@@ -109,6 +109,13 @@ the validated Keycloak token's scopes. Tool arguments never accept an
 approval, rate-limit, response-bound, and audit implementation as the typed
 operation API.
 
+Each tool descriptor is generated from its operation contract and identifies
+the required target, paging, review state, approval, dry-run, and structured
+body fields that operation accepts. JSON object and array bodies are
+canonicalized before approval hashing; equivalent key order and whitespace do
+not create different approvals. Plain text comment and review bodies retain
+their literal text semantics.
+
 Example server discovery request:
 
 ```http

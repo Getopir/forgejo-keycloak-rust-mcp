@@ -33,6 +33,12 @@ principal mapping, policy, Forgejo ACL, approval, bounded-response, rate-limit,
 and audit path. The legacy typed `{"operation":"..."}` request remains
 supported for existing scripts.
 
+`tools/list` publishes an operation-specific schema for every advertised tool,
+including required targets and structured mutation bodies. The gateway
+canonicalizes JSON object and array bodies before approval hashing, so key
+order and whitespace do not change approval identity. Comment and review text
+remains literal.
+
 The endpoint validates the token and evaluates policy for these registered operations:
 
 - `gateway_probe`

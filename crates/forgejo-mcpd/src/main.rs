@@ -22,6 +22,7 @@ use forgejo::{
 use identity::JwtValidator;
 use policy::OperationRegistry;
 use principal::{DelegatedHeader, PrincipalMapper, PrincipalMapping, TrustedHeaderConfig};
+use serde::de::Deserializer;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
@@ -189,7 +190,7 @@ struct McpProbeRequest {
     cursor: Option<String>,
     #[serde(default)]
     state: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_optional_body")]
     body: Option<String>,
     #[serde(default)]
     approval_id: Option<String>,
@@ -197,6 +198,22 @@ struct McpProbeRequest {
     dry_run: bool,
     #[serde(flatten)]
     unknown_fields: BTreeMap<String, serde_json::Value>,
+}
+
+fn canonical_json_string(value: serde_json::Value) -> Result<String, serde_json::Error> {
+    serde_json::to_string(&value)
+}
+
+fn deserialize_optional_body<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Option::<serde_json::Value>::deserialize(deserializer)?
+        .map(|value| match value {
+            serde_json::Value::String(value) => Ok(value),
+            value => canonical_json_string(value).map_err(serde::de::Error::custom),
+        })
+        .transpose()
 }
 
 #[derive(Debug, Serialize)]
@@ -905,31 +922,7 @@ fn mcp_tool_descriptors(
             let mut descriptor = serde_json::json!({
                 "name": operation.name,
                 "description": operation.description,
-                "inputSchema": {
-                    "$schema": "https://json-schema.org/draft/2020-12/schema",
-                    "type": "object",
-                    "additionalProperties": false,
-                    "properties": {
-                        "requested_operation": {
-                            "type": "string",
-                            "description": "Operation to inspect when calling gateway_probe."
-                        },
-                        "target": {
-                            "type": "string",
-                            "description": "Repository or resource target in the operation's documented format."
-                        },
-                        "query": { "type": "string" },
-                        "limit": { "type": "integer", "minimum": 1 },
-                        "cursor": { "type": "string" },
-                        "state": { "type": "string" },
-                        "body": {
-                            "type": "string",
-                            "description": "Bounded JSON payload encoded as a string for write operations."
-                        },
-                        "approval_id": { "type": "string" },
-                        "dry_run": { "type": "boolean", "default": false }
-                    }
-                },
+                "inputSchema": mcp_operation_input_schema(operation.name),
                 "_meta": {
                     "forgejo/requiredScope": operation.scope,
                     "forgejo/risk": operation.risk,
@@ -946,6 +939,351 @@ fn mcp_tool_descriptors(
             descriptor
         })
         .collect()
+}
+
+fn body_object_schema(properties: serde_json::Value, required: &[&str]) -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": properties,
+        "required": required,
+    })
+}
+
+fn structured_body_schema(operation: &str) -> Option<serde_json::Value> {
+    let string = || serde_json::json!({"type": "string"});
+    let boolean = || serde_json::json!({"type": "boolean"});
+    let strings = || serde_json::json!({"type": "array", "items": {"type": "string"}});
+    let integers = || serde_json::json!({"type": "array", "items": {"type": "integer"}});
+    match operation {
+        "stage_repository_file_content" => Some(body_object_schema(
+            serde_json::json!({
+                "content": string(), "content_sha256": string(), "content_encoding": string()
+            }),
+            &["content"],
+        )),
+        "create_branch" => Some(body_object_schema(
+            serde_json::json!({"new_branch_name": string(), "old_branch_name": string()}),
+            &["new_branch_name"],
+        )),
+        "create_issue" => Some(body_object_schema(
+            serde_json::json!({
+                "title": string(), "body": string(), "assignee": string(),
+                "assignees": strings(), "labels": integers(), "milestone": {"type": "integer"},
+                "due_date": string(), "reference": string()
+            }),
+            &["title"],
+        )),
+        "create_pull_request" => Some(body_object_schema(
+            serde_json::json!({
+                "head": string(), "base": string(), "title": string(), "body": string(),
+                "draft": boolean(), "assignee": string(), "assignees": strings(),
+                "reviewers": strings()
+            }),
+            &["head", "base", "title"],
+        )),
+        "update_pull_request" => Some(body_object_schema(
+            serde_json::json!({
+                "title": string(), "body": string(), "base": string(), "state": string(),
+                "allow_maintainer_edit": boolean(), "assignee": string(), "assignees": strings(),
+                "labels": integers(), "milestone": {"type": "integer"}, "due_date": string(),
+                "unset_due_date": boolean()
+            }),
+            &[],
+        )),
+        "request_reviewers" => Some(body_object_schema(
+            serde_json::json!({"reviewers": strings(), "team_reviewers": strings()}),
+            &[],
+        )),
+        "create_release" => Some(body_object_schema(
+            serde_json::json!({
+                "tag_name": string(), "target_commitish": string(), "name": string(),
+                "body": string(), "draft": boolean(), "prerelease": boolean(),
+                "hide_archive_links": boolean()
+            }),
+            &["tag_name"],
+        )),
+        "create_wiki_page" | "update_wiki_page" => Some(serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "title": string(), "content": string(), "content_base64": string(), "message": string()
+            },
+            "required": ["title"],
+            "anyOf": [{"required": ["content"]}, {"required": ["content_base64"]}]
+        })),
+        "create_repository_file" | "update_repository_file" => Some(serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "content": string(), "content_sha256": string(), "staging_id": string(),
+                "sha": string(), "branch": string(), "new_branch": string(),
+                "message": string(), "signoff": boolean()
+            },
+            "anyOf": [{"required": ["content"]}, {"required": ["staging_id", "content_sha256"]}]
+        })),
+        "commit_repository_files" => Some(body_object_schema(
+            serde_json::json!({
+                "branch": string(), "sha": string(), "message": string(),
+                "new_branch": string(), "signoff": boolean(),
+                "files": {
+                    "type": "array", "minItems": 1,
+                    "items": {
+                        "type": "object", "additionalProperties": false,
+                        "properties": {
+                            "operation": string(), "path": string(), "sha": string(),
+                            "staging_id": string(), "content_sha256": string()
+                        },
+                        "required": ["operation", "path"]
+                    }
+                }
+            }),
+            &["branch", "sha", "message", "files"],
+        )),
+        "update_branch_protection" => Some(body_object_schema(
+            serde_json::json!({"required_approvals": {"type": "integer", "minimum": 0}}),
+            &["required_approvals"],
+        )),
+        "update_repository" => Some(body_object_schema(
+            serde_json::json!({
+                "name": string(), "description": string(), "website": string(),
+                "private": boolean(), "archived": boolean(), "default_branch": string(),
+                "has_issues": boolean(), "has_wiki": boolean(),
+                "has_pull_requests": boolean(), "has_actions": boolean()
+            }),
+            &[],
+        )),
+        "merge_pull_request" => Some(body_object_schema(
+            serde_json::json!({
+                "method": string(), "message": string(), "title": string(),
+                "delete_branch_after_merge": boolean(), "force_merge": boolean(),
+                "head_commit_id": string(), "status_check_wait_seconds": {"type": "integer"},
+                "status_check_poll_seconds": {"type": "integer"}
+            }),
+            &[],
+        )),
+        _ => None,
+    }
+}
+
+fn mcp_operation_input_schema(operation: &str) -> serde_json::Value {
+    let mut properties = serde_json::Map::new();
+    let mut required: Vec<&str> = Vec::new();
+    let add = |properties: &mut serde_json::Map<String, serde_json::Value>,
+               name: &str,
+               value: serde_json::Value| {
+        properties.insert(name.to_string(), value);
+    };
+    let target_operations = [
+        "list_repository_metadata",
+        "get_branch_status",
+        "get_required_checks",
+        "get_repository_file",
+        "get_pr_checks",
+        "create_branch",
+        "create_repository_file",
+        "stage_repository_file_content",
+        "update_repository_file",
+        "commit_repository_files",
+        "delete_branch",
+        "update_repository",
+        "update_branch_protection",
+        "delete_repository",
+        "list_repository_issues",
+        "create_issue",
+        "create_issue_comment",
+        "list_pull_requests",
+        "create_pull_request",
+        "update_pull_request",
+        "request_reviewers",
+        "list_pull_request_reviews",
+        "submit_pull_request_review",
+        "get_pull_request_diff",
+        "list_releases",
+        "list_action_runs",
+        "list_wiki_pages",
+        "get_wiki_page",
+        "create_wiki_page",
+        "update_wiki_page",
+        "create_release",
+        "merge_pull_request",
+    ];
+    if target_operations.contains(&operation) {
+        add(
+            &mut properties,
+            "target",
+            serde_json::json!({
+                "type": "string", "description": "Typed Forgejo target for this operation."
+            }),
+        );
+        required.push("target");
+    }
+    if matches!(operation, "gateway_probe" | "create_approval") {
+        add(
+            &mut properties,
+            "requested_operation",
+            serde_json::json!({
+                "type": "string", "description": "Exact governed operation to inspect or approve."
+            }),
+        );
+        if operation == "create_approval" {
+            required.push("requested_operation");
+        }
+    }
+    if operation == "create_approval" {
+        add(
+            &mut properties,
+            "target",
+            serde_json::json!({"type": "string"}),
+        );
+        add(
+            &mut properties,
+            "state",
+            serde_json::json!({"type": "string"}),
+        );
+        add(
+            &mut properties,
+            "body",
+            serde_json::json!({
+                "description": "Exact payload for the approved operation; objects are canonicalized before hashing.",
+                "oneOf": [{"type": "object"}, {"type": "array"}, {"type": "string"}]
+            }),
+        );
+    }
+    if matches!(
+        operation,
+        "forgejo_api_coverage" | "list_repository_issues" | "list_pull_requests"
+    ) {
+        add(
+            &mut properties,
+            "query",
+            serde_json::json!({"type": "string"}),
+        );
+    }
+    if operation == "get_repository_file" {
+        add(
+            &mut properties,
+            "query",
+            serde_json::json!({
+                "type": "string", "description": "Optional branch, tag, or commit reference."
+            }),
+        );
+    }
+    if operation == "get_wiki_page" {
+        add(
+            &mut properties,
+            "query",
+            serde_json::json!({"type": "string"}),
+        );
+        required.push("query");
+    }
+    let paged = [
+        "forgejo_api_coverage",
+        "list_repository_issues",
+        "list_pull_requests",
+        "list_pull_request_reviews",
+        "list_releases",
+        "list_action_runs",
+        "list_notifications",
+        "list_wiki_pages",
+    ];
+    if paged.contains(&operation) {
+        add(
+            &mut properties,
+            "limit",
+            serde_json::json!({"type": "integer", "minimum": 1}),
+        );
+        add(
+            &mut properties,
+            "cursor",
+            serde_json::json!({"type": "string"}),
+        );
+    }
+    if matches!(
+        operation,
+        "list_repository_issues"
+            | "list_pull_requests"
+            | "list_action_runs"
+            | "list_notifications"
+            | "submit_pull_request_review"
+    ) {
+        add(
+            &mut properties,
+            "state",
+            serde_json::json!({"type": "string"}),
+        );
+    }
+    if matches!(
+        operation,
+        "create_issue_comment" | "submit_pull_request_review"
+    ) {
+        add(
+            &mut properties,
+            "body",
+            serde_json::json!({
+                "type": "string", "description": "Bounded comment or review text."
+            }),
+        );
+        required.push("body");
+    } else if let Some(body_schema) = structured_body_schema(operation) {
+        add(&mut properties, "body", body_schema);
+        required.push("body");
+    }
+    let approval_operations = [
+        "create_release",
+        "create_wiki_page",
+        "update_wiki_page",
+        "create_pull_request",
+        "update_pull_request",
+        "request_reviewers",
+        "create_repository_file",
+        "update_repository_file",
+        "commit_repository_files",
+        "delete_branch",
+        "update_repository",
+        "update_branch_protection",
+        "delete_repository",
+        "merge_pull_request",
+    ];
+    if approval_operations.contains(&operation) {
+        add(
+            &mut properties,
+            "approval_id",
+            serde_json::json!({"type": "string"}),
+        );
+    }
+    let dry_run_operations = [
+        "create_branch",
+        "submit_pull_request_review",
+        "create_release",
+        "create_wiki_page",
+        "update_wiki_page",
+        "create_pull_request",
+        "update_pull_request",
+        "request_reviewers",
+        "create_repository_file",
+        "update_repository_file",
+        "commit_repository_files",
+        "delete_branch",
+        "update_repository",
+        "update_branch_protection",
+        "delete_repository",
+        "merge_pull_request",
+    ];
+    if dry_run_operations.contains(&operation) {
+        add(
+            &mut properties,
+            "dry_run",
+            serde_json::json!({"type": "boolean", "default": false}),
+        );
+    }
+    serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "properties": properties,
+        "required": required,
+    })
 }
 
 fn policy_decision_for_request(
@@ -5496,6 +5834,69 @@ mod tests {
             Some("Rawholding/smoothie@repair/example")
         );
         assert_eq!(operation.body.as_deref(), Some("{\"from\":\"main\"}"));
+    }
+
+    #[test]
+    fn standard_mcp_tools_publish_operation_specific_schemas() {
+        let scopes = BTreeSet::from([
+            "forgejo:repo:read".to_string(),
+            "forgejo:repo:write".to_string(),
+            "forgejo:pr:read".to_string(),
+        ]);
+        let tools = mcp_tool_descriptors(&OperationRegistry::current(), &scopes);
+        let schema = |name: &str| {
+            tools.iter().find(|tool| tool["name"] == name).unwrap()["inputSchema"].clone()
+        };
+
+        let list = schema("list_pull_requests");
+        assert_eq!(list["required"], serde_json::json!(["target"]));
+        assert!(list["properties"].get("body").is_none());
+
+        let commit = schema("commit_repository_files");
+        assert_eq!(commit["required"], serde_json::json!(["target", "body"]));
+        assert_eq!(commit["properties"]["body"]["type"], "object");
+        assert_eq!(
+            commit["properties"]["body"]["properties"]["files"]["type"],
+            "array"
+        );
+    }
+
+    #[test]
+    fn standard_mcp_tool_call_canonicalizes_equivalent_structured_json_bodies() {
+        let first = serde_json::from_str::<ToolsCallParams>(
+            r#"{"name":"create_branch","arguments":{"target":"Rawholding/smoothie","body":{"old_branch_name":"main","new_branch_name":"repair/example"}}}"#,
+        )
+        .unwrap();
+        let second = serde_json::from_str::<ToolsCallParams>(
+            r#"{"name":"create_branch","arguments":{"target":"Rawholding/smoothie","body":{"new_branch_name":"repair/example","old_branch_name":"main"}}}"#,
+        )
+        .unwrap();
+
+        let first = mcp_operation_from_tool_call(first).unwrap();
+        let second = mcp_operation_from_tool_call(second).unwrap();
+        assert_eq!(first.body, second.body);
+        assert_eq!(
+            first.body.as_deref(),
+            Some("{\"new_branch_name\":\"repair/example\",\"old_branch_name\":\"main\"}")
+        );
+    }
+
+    #[test]
+    fn standard_mcp_tool_call_preserves_literal_text_body() {
+        let params = serde_json::from_value::<ToolsCallParams>(serde_json::json!({
+            "name": "create_issue_comment",
+            "arguments": {
+                "target": "Rawholding/smoothie#1",
+                "body": " {\"status\": \"reviewed\"} "
+            }
+        }))
+        .unwrap();
+
+        let operation = mcp_operation_from_tool_call(params).unwrap();
+        assert_eq!(
+            operation.body.as_deref(),
+            Some(" {\"status\": \"reviewed\"} ")
+        );
     }
 
     #[test]

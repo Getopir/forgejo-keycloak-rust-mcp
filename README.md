@@ -203,6 +203,11 @@ available for migration compatibility without server-issued session IDs.
 `tools/list` is filtered to the scopes in the validated token, and
 `tools/call` executes the same policy, principal mapping, Forgejo ACL,
 approval, response-bound, rate-limit, and audit path as the compatibility API.
+Each advertised tool publishes its operation-specific JSON schema, including
+required target and structured payload fields. JSON object or array bodies are
+canonicalized before approval binding, so equivalent key order and whitespace
+produce the same approval identity; plain text comment and review bodies retain
+their literal text semantics.
 
 The earlier typed operation body remains available for existing automation:
 
