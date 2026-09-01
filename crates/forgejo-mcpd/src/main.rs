@@ -1031,10 +1031,33 @@ fn structured_body_schema(operation: &str) -> Option<serde_json::Value> {
                     "items": {
                         "type": "object", "additionalProperties": false,
                         "properties": {
-                            "operation": string(), "path": string(), "sha": string(),
+                            "operation": {
+                                "type": "string", "enum": ["create", "update", "delete"]
+                            },
+                            "path": string(), "sha": string(),
                             "staging_id": string(), "content_sha256": string()
                         },
-                        "required": ["operation", "path"]
+                        "oneOf": [
+                            {
+                                "properties": {"operation": {"const": "create"}},
+                                "required": ["operation", "path", "staging_id", "content_sha256"],
+                                "not": {"required": ["sha"]}
+                            },
+                            {
+                                "properties": {"operation": {"const": "update"}},
+                                "required": ["operation", "path", "sha", "staging_id", "content_sha256"]
+                            },
+                            {
+                                "properties": {"operation": {"const": "delete"}},
+                                "required": ["operation", "path", "sha"],
+                                "not": {
+                                    "anyOf": [
+                                        {"required": ["staging_id"]},
+                                        {"required": ["content_sha256"]}
+                                    ]
+                                }
+                            }
+                        ]
                     }
                 }
             }),
@@ -5858,6 +5881,18 @@ mod tests {
         assert_eq!(
             commit["properties"]["body"]["properties"]["files"]["type"],
             "array"
+        );
+        let file_variants = &commit["properties"]["body"]["properties"]["files"]["items"]["oneOf"];
+        assert_eq!(
+            file_variants[1]["required"],
+            serde_json::json!(["operation", "path", "sha", "staging_id", "content_sha256"])
+        );
+        assert_eq!(
+            file_variants[2]["not"]["anyOf"],
+            serde_json::json!([
+                {"required": ["staging_id"]},
+                {"required": ["content_sha256"]}
+            ])
         );
     }
 

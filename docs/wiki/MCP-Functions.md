@@ -106,8 +106,9 @@ metadata, so the response echo does not impose a publication-size ceiling.
 Multi-file publication stages each
 path with `stage_repository_file_content`, then approves and executes
 `commit_repository_files` with one manifest binding `branch`, base `sha`,
-`message`, and every `files[]` entry (`operation`, `path`, optional blob
-`sha`, `staging_id`, `content_sha256`). The gateway rehashes staged bytes,
+`message`, and every `files[]` entry. Creates require staged content, updates
+require staged content plus the existing blob `sha`, and deletes require the
+existing blob `sha` without staged content. The gateway rehashes staged bytes,
 commits atomically through Forgejo `POST /repos/{owner}/{repo}/contents`,
 consumes each staging record once, and purges staged blobs after success. These
 calls create commits directly on Forgejo, so there is no separate REST `push`

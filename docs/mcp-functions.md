@@ -348,8 +348,10 @@ metadata, so the response echo does not impose a publication-size ceiling.
 
 Multi-file publication uses `stage_repository_file_content` once per path, then
 approves and executes `commit_repository_files` with a compact manifest binding
-`branch`, base `sha`, `message`, and every `files[]` entry
-(`operation`, `path`, optional blob `sha`, `staging_id`, `content_sha256`).
+`branch`, base `sha`, `message`, and every `files[]` entry. `create` entries
+require `operation`, `path`, `staging_id`, and `content_sha256`; `update`
+entries additionally require the existing blob `sha`; `delete` entries require
+`operation`, `path`, and the existing blob `sha` without staged content.
 The gateway rehashes staged bytes before calling Forgejo, commits atomically,
 consumes each staging record once, and purges staged blobs after success.
 
