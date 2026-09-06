@@ -246,6 +246,7 @@ Resource summaries include `resource_uri` values. Current forms are:
 | `gateway_probe` | `forgejo:repo:read` | Read private | No | Authenticates caller and returns policy decision metadata. |
 | `list_repository_metadata` | `forgejo:repo:read` | Read private | No | Maps the Keycloak principal to a Forgejo account and fetches bounded repository metadata through Forgejo API when Phase 1 config is present. |
 | `get_branch_status` | `forgejo:repo:read` | Read private | No | Returns one typed branch target, protection metadata, at most 50 required contexts, and at most 50 combined commit-status summaries. |
+| `list_repository_branches` | `forgejo:repo:read` | Read private | No | Returns one server-capped page of branch names, commit ids, protection state, and caller push/merge permissions. |
 | `get_required_checks` | `forgejo:repo:read` | Read private | No | Returns at most 50 required status-check contexts for one branch. |
 | `get_repository_file` | `forgejo:repo:read` | Read private | No | Reads one file; `query` selects an optional ref; `state=metadata` returns path/ref/blob SHA/size without decoded content. |
 | `stage_repository_file_content` | `forgejo:repo:write` | Write additive | No | Stages one repository file payload server-side and returns a hash-bound staging reference for approval. |

@@ -55,6 +55,7 @@ This project does not copy or translate GPL implementation code from other Forge
 - Shipped: unauthenticated capability discovery for agents and operators.
 - Shipped: generated Forgejo API classification coverage pinned to the Forgejo `16.0.0` Swagger document.
 - Shipped: bounded `get_branch_status` readback for one typed branch target and at most 50 commit-status summaries.
+- Shipped: bounded paginated `list_repository_branches` readback for repository branch cleanup and inventory.
 - Shipped: bounded `create_branch` execution from one named existing branch without exposing Forgejo credentials.
 - Remaining: arbitrary generated endpoint forwarding, unrelated administrator
   APIs, action-run deletion, release deletion/replacement, and release asset
@@ -62,7 +63,7 @@ This project does not copy or translate GPL implementation code from other Forge
 
 ## Current Scope
 
-`4.0.0` adds the stateless MCP `2026-07-28` protocol boundary to the governed
+`4.1.0` adds bounded repository branch listing. `4.0.0` adds the stateless MCP `2026-07-28` protocol boundary to the governed
 end-to-end source workflow. The stable release line
 includes:
 
@@ -81,6 +82,7 @@ includes:
 - Maps Keycloak `(issuer, subject)` principals to Forgejo accounts from an explicit local mapping file.
 - Executes read-only repository metadata lookup through Forgejo API using the mapped principal's configured token environment variable.
 - Reads a typed `owner/repository@branch` target with bounded branch, commit, protection, required-context, and combined-status summaries through the mapped principal.
+- Lists bounded branch summaries for one typed repository target with server-capped pagination.
 - Creates one validated branch from a named existing branch through the mapped principal.
 - Reads bounded required checks, pull-request checks, repository files, and action runs.
 - Creates and updates repository files as approval-backed server-side commits.
@@ -247,6 +249,7 @@ curl -sS \
 - [Crates.io Publishing](docs/crates-io-publishing.md)
 - [Promotion Checklist](docs/promotion/README.md)
 - [Release Notes 4.0.0](docs/release-notes/4.0.0.md)
+- [Release Notes 4.1.0](docs/release-notes/4.1.0.md)
 - [Release Notes 3.0.0](docs/release-notes/3.0.0.md)
 - [Release Notes 2.2.1](docs/release-notes/2.2.1.md)
 - [Release Notes 2.1.0](docs/release-notes/2.1.0.md)

@@ -1099,6 +1099,7 @@ fn mcp_operation_input_schema(operation: &str) -> serde_json::Value {
     };
     let target_operations = [
         "list_repository_metadata",
+        "list_repository_branches",
         "get_branch_status",
         "get_required_checks",
         "get_repository_file",
@@ -1202,6 +1203,7 @@ fn mcp_operation_input_schema(operation: &str) -> serde_json::Value {
     }
     let paged = [
         "forgejo_api_coverage",
+        "list_repository_branches",
         "list_repository_issues",
         "list_pull_requests",
         "list_pull_request_reviews",
@@ -1643,6 +1645,9 @@ async fn execute_mcp_operation_for_principal(
                 );
             }
             "list_repository_issues" => {
+                return phase2_list_response(request_id, state, principal, body, decision).await;
+            }
+            "list_repository_branches" => {
                 return phase2_list_response(request_id, state, principal, body, decision).await;
             }
             "create_issue" => {
@@ -4351,6 +4356,22 @@ async fn phase2_list_response(
         Err(response) => return response,
     };
     let response = match body.operation.as_str() {
+        "list_repository_branches" => {
+            let target = match parse_repository_target(&body, request_id) {
+                Ok(target) => target,
+                Err(response) => return response,
+            };
+            match access
+                .forgejo
+                .list_branches(&access.token, &target, page)
+                .await
+            {
+                Ok((page, status)) => (serde_json::to_value(&page).unwrap_or_default(), status),
+                Err(err) => {
+                    return forgejo_error_response(request_id, "Forgejo branch list failed", err);
+                }
+            }
+        }
         "list_repository_issues" => {
             let target = match parse_repository_target(&body, request_id) {
                 Ok(target) => target,

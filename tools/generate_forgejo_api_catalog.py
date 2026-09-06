@@ -21,6 +21,7 @@ HTTP_METHODS = {"get", "post", "put", "patch", "delete", "head"}
 SEMANTIC_OVERLAY = {
     ("GET", "/repos/{owner}/{repo}"): "list_repository_metadata",
     ("GET", "/repos/{owner}/{repo}/branches/{branch}"): "get_branch_status",
+    ("GET", "/repos/{owner}/{repo}/branches"): "list_repository_branches",
     ("POST", "/repos/{owner}/{repo}/branches"): "create_branch",
     ("DELETE", "/repos/{owner}/{repo}/branches/{branch}"): "delete_branch",
     ("PATCH", "/repos/{owner}/{repo}/branch_protections/{name}"): "update_branch_protection",

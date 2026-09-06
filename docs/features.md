@@ -47,6 +47,7 @@ Enabled mapped agents use bounded in-memory token buckets keyed by normalized Ke
 - `gateway_probe`
 - `list_repository_metadata`
 - `get_branch_status`
+- `list_repository_branches`
 - `create_branch`
 - `list_repository_issues`
 - `create_issue`

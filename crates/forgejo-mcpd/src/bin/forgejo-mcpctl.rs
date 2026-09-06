@@ -24,6 +24,7 @@ struct Cli {
 enum Command {
     GatewayProbe(TargetArgs),
     RepositoryMetadata(TargetArgs),
+    RepositoryBranches(NumberedListArgs),
     BranchStatus(TargetArgs),
     RequiredChecks(TargetArgs),
     RepositoryFile(RepositoryFileReadArgs),
@@ -370,6 +371,13 @@ impl Command {
             Command::RepositoryMetadata(args) => {
                 target_request("list_repository_metadata", args.target)
             }
+            Command::RepositoryBranches(args) => list_request(
+                "list_repository_branches",
+                Some(args.target),
+                None,
+                args.limit,
+                args.cursor,
+            ),
             Command::BranchStatus(args) => target_request("get_branch_status", args.target),
             Command::RequiredChecks(args) => target_request("get_required_checks", args.target),
             Command::RepositoryFile(args) => McpRequest {

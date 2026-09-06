@@ -44,6 +44,7 @@ The endpoint validates the token and evaluates policy for these registered opera
 - `gateway_probe`
 - `list_repository_metadata`
 - `get_branch_status`
+- `list_repository_branches`
 - `get_required_checks`
 - `get_repository_file`
 - `stage_repository_file_content`

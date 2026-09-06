@@ -466,6 +466,17 @@ pub struct BranchStatusSummary {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct BranchSummary {
+    pub resource_uri: String,
+    pub repository_uri: String,
+    pub name: String,
+    pub commit_sha: Option<String>,
+    pub protected: Option<bool>,
+    pub user_can_merge: Option<bool>,
+    pub user_can_push: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct RequiredChecksSummary {
     pub resource_uri: String,
     pub repository_uri: String,
@@ -1315,6 +1326,31 @@ impl ForgejoClient {
         Ok((
             BranchStatusSummary::from_forgejo(branch, combined, target),
             branch_status,
+        ))
+    }
+
+    pub async fn list_branches(
+        &self,
+        token: &str,
+        target: &RepositoryTarget,
+        page: PageRequest,
+    ) -> Result<(Page<BranchSummary>, u16), ForgejoError> {
+        let url = format!(
+            "{}/api/v1/repos/{}/{}/branches",
+            self.base_url, target.owner, target.repo
+        );
+        let (branches, status) = self
+            .get_json::<Vec<ForgejoBranch>>(token, url, &page.query())
+            .await?;
+        Ok((
+            Page::new(
+                branches
+                    .into_iter()
+                    .map(|branch| BranchSummary::from_forgejo(branch, target))
+                    .collect(),
+                page,
+            ),
+            status,
         ))
     }
 
@@ -4192,6 +4228,29 @@ impl BranchStatusSummary {
     }
 }
 
+impl BranchSummary {
+    fn from_forgejo(branch: ForgejoBranch, target: &RepositoryTarget) -> Self {
+        let name = branch.name;
+        Self {
+            resource_uri: format!(
+                "forgejo://branch/{}/{}/{}",
+                target.owner,
+                target.repo,
+                percent_encode_path_segment(&name)
+            ),
+            repository_uri: format!("forgejo://repository/{}/{}", target.owner, target.repo),
+            name,
+            commit_sha: branch
+                .commit
+                .as_ref()
+                .and_then(|commit| non_empty(commit.id.clone())),
+            protected: branch.protected,
+            user_can_merge: branch.user_can_merge,
+            user_can_push: branch.user_can_push,
+        }
+    }
+}
+
 impl RequiredChecksSummary {
     fn from_forgejo(branch: ForgejoBranch, target: &BranchTarget) -> Self {
         let mut required_contexts = branch
@@ -6055,6 +6114,44 @@ mod tests {
         assert_eq!(
             requests[1],
             "GET /api/v1/repos/rawholding/example/commits/abc123/status HTTP/1.1\r\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn branch_list_is_paginated_bounded_and_uses_repository_target() {
+        let branches = serde_json::json!([
+            {
+                "name": "diagnostics/worker3-lifecycle-one",
+                "commit": {"id": "abc123"},
+                "protected": false,
+                "user_can_merge": true,
+                "user_can_push": true
+            },
+            {"name": "main", "commit": {"id": "def456"}, "protected": true}
+        ])
+        .to_string();
+        let (address, server) = spawn_json_sequence(vec![("200 OK", branches)]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let target = RepositoryTarget::parse("rawholding/example").unwrap();
+
+        let (page, status) = client
+            .list_branches("token", &target, PageRequest { page: 2, limit: 2 })
+            .await
+            .unwrap();
+
+        assert_eq!(status, 200);
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.items[0].name, "diagnostics/worker3-lifecycle-one");
+        assert_eq!(page.items[0].commit_sha.as_deref(), Some("abc123"));
+        assert_eq!(page.next_cursor.as_deref(), Some("3"));
+        assert_eq!(
+            server.join().unwrap(),
+            vec!["GET /api/v1/repos/rawholding/example/branches?page=2&limit=2 HTTP/1.1\r\n"]
         );
     }
 

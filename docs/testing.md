@@ -80,6 +80,7 @@ With a valid token, test these operation decisions:
 | `gateway_probe` | `forgejo:repo:read` | `200 allowed=true` |
 | `gateway_probe` | no `forgejo:repo:read` | `403 allowed=false` |
 | `get_branch_status` | `forgejo:repo:read` | `200 allowed=true approval_required=false` |
+| `list_repository_branches` | `forgejo:repo:read` | `200 allowed=true approval_required=false` |
 | `get_branch_status` | no `forgejo:repo:read` | `403 allowed=false` before Forgejo access |
 | `submit_pull_request_review` with `COMMENT` or `REQUEST_CHANGES` | `forgejo:pr:write` | `200 allowed=true approval_required=false` |
 | `submit_pull_request_review` with `APPROVED` | only `forgejo:pr:write` | `403 allowed=false`; approval authority is not implied |

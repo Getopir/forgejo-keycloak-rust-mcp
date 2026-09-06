@@ -152,6 +152,13 @@ impl OperationRegistry {
                 description: "Read one branch and at most 50 bounded commit-status summaries through mapped Forgejo identity.",
             },
             Operation {
+                name: "list_repository_branches",
+                scope: "forgejo:repo:read",
+                risk: RiskClass::ReadPrivate,
+                approval_required: false,
+                description: "List one bounded page of repository branch summaries through mapped Forgejo identity.",
+            },
+            Operation {
                 name: "get_required_checks",
                 scope: "forgejo:repo:read",
                 risk: RiskClass::ReadPrivate,
@@ -721,6 +728,7 @@ fn semantic_operation(method: &str, path: &str) -> Option<&'static str> {
     match (method, path) {
         ("GET", "/repos/{owner}/{repo}") => Some("list_repository_metadata"),
         ("GET", "/repos/{owner}/{repo}/branches/{branch}") => Some("get_branch_status"),
+        ("GET", "/repos/{owner}/{repo}/branches") => Some("list_repository_branches"),
         ("POST", "/repos/{owner}/{repo}/branches") => Some("create_branch"),
         ("DELETE", "/repos/{owner}/{repo}/branches/{branch}") => Some("delete_branch"),
         ("POST", "/repos/{owner}/{repo}/contents/{filepath}") => Some("create_repository_file"),
@@ -940,7 +948,7 @@ mod tests {
             .iter()
             .filter(|endpoint| endpoint.exposure == EndpointExposure::SemanticOverlay)
             .count();
-        assert_eq!(semantic, 32);
+        assert_eq!(semantic, 33);
         assert!(
             catalog
                 .endpoints
@@ -1024,6 +1032,7 @@ mod tests {
             "list_pull_requests",
             "list_releases",
             "list_repository_issues",
+            "list_repository_branches",
             "list_repository_metadata",
             "list_wiki_pages",
             "merge_pull_request",

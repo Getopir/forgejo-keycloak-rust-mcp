@@ -344,7 +344,7 @@ dependencies = [
 
 [[package]]
 name = "forgejo-keycloak-mcp-policy"
-version = "4.0.6"
+version = "4.1.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -353,7 +353,7 @@ dependencies = [
 
 [[package]]
 name = "forgejo-keycloak-rust-mcp"
-version = "4.0.9"
+version = "4.1.0"
 dependencies = [
  "anyhow",
  "axum",
