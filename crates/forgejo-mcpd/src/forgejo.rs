@@ -712,27 +712,27 @@ pub struct CreatePullRequestResult {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct UpdatePullRequestOptions {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_maintainer_edit: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assignee: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assignees: Option<Vec<String>>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub labels: Option<Vec<u64>>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub milestone: Option<u64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub due_date: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unset_due_date: Option<bool>,
 }
 
@@ -6711,6 +6711,10 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(update.title.as_deref(), Some("Updated"));
+        assert_eq!(
+            serde_json::to_value(&update).unwrap(),
+            serde_json::json!({"title": "Updated", "state": "open", "labels": [1, 2]})
+        );
         assert!(UpdatePullRequestOptions::from_body(Some("{}")).is_err());
         assert!(UpdatePullRequestOptions::from_body(Some(r#"{"unsupported":true}"#)).is_err());
         assert!(UpdatePullRequestOptions::from_body(Some(r#"{"state":"invalid"}"#)).is_err());
