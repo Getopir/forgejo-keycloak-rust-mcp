@@ -54,8 +54,8 @@ Returns unauthenticated operation metadata for operators and agents:
       "name": "create_pull_request",
       "scope": "forgejo:pr:write",
       "risk": "write_mutating",
-      "approval_required": true,
-      "description": "Create a pull request and optional review requests after exact-payload approval."
+      "approval_required": false,
+      "description": "Create a pull request and optional review requests through mapped Forgejo identity."
     }
   ],
   "disabled_but_planned": [
@@ -251,19 +251,19 @@ Resource summaries include `resource_uri` values. Current forms are:
 | `get_repository_file` | `forgejo:repo:read` | Read private | No | Reads one file; `query` selects an optional ref; `state=metadata` returns path/ref/blob SHA/size without decoded content. |
 | `stage_repository_file_content` | `forgejo:repo:write` | Write additive | No | Stages one repository file payload server-side and returns a hash-bound staging reference for approval. |
 | `create_branch` | `forgejo:pr:write` | Write additive | No | Creates one validated branch from `old_branch_name` (default `main`) and returns authoritative branch metadata. `dry_run=true` validates and previews without calling Forgejo. |
-| `create_repository_file` | `forgejo:repo:write` | Write mutating | Yes | Creates one file and server-side commit from bounded base64 content. |
-| `update_repository_file` | `forgejo:repo:write` | Write mutating | Yes | Updates one file using its current blob SHA and creates a server-side commit from inline base64 content or a hash-bound staged manifest. |
-| `commit_repository_files` | `forgejo:repo:write` | Write mutating | Yes | Atomically commits multiple hash-bound staged files through one approval-backed manifest and Forgejo `POST /repos/{owner}/{repo}/contents`. |
-| `delete_branch` | `forgejo:pr:write` | Destructive | Yes | Deletes one non-default branch after approval. |
+| `create_repository_file` | `forgejo:repo:write` | Write mutating | No | Creates one file and server-side commit from bounded base64 content. |
+| `update_repository_file` | `forgejo:repo:write` | Write mutating | No | Updates one file using its current blob SHA and creates a server-side commit from inline base64 content or a hash-bound staged manifest. |
+| `commit_repository_files` | `forgejo:repo:write` | Write mutating | No | Atomically commits multiple hash-bound staged files through one manifest and Forgejo `POST /repos/{owner}/{repo}/contents`. |
+| `delete_branch` | `forgejo:pr:write` | Destructive | No | Deletes one non-default feature branch through mapped identity and Forgejo ACLs. |
 | `update_branch_protection` | `forgejo:org:admin` | Write mutating | Yes | Sets the required approval count from 0 through 100 for one existing protected branch and verifies the returned value. |
 | `update_repository` | `forgejo:org:admin` | Write mutating | Yes | Updates only the documented bounded repository fields. |
 | `list_repository_issues` | `forgejo:issue:read` | Read private | No | Lists bounded issue summaries for `owner/repository`. |
 | `create_issue` | `forgejo:issue:write` | Write additive | No | Creates a bounded Forgejo issue for `owner/repository`. |
 | `create_issue_comment` | `forgejo:issue:write` | Write additive | No | Creates an issue or pull-request conversation comment for `owner/repository#number`. |
 | `list_pull_requests` | `forgejo:pr:read` | Read private | No | Lists bounded pull-request summaries for `owner/repository`. |
-| `create_pull_request` | `forgejo:pr:write` | Write mutating | Yes | Dry-run preview without approval, or approval-backed pull-request creation for `owner/repository`. Optional reviewer requests run after PR creation and are reported separately. |
-| `update_pull_request` | `forgejo:pr:write` | Write mutating | Yes | Updates supported PR fields after exact-payload approval. |
-| `request_reviewers` | `forgejo:pr:write` | Write mutating | Yes | Requests at most 50 user/team reviewers after exact-payload approval. |
+| `create_pull_request` | `forgejo:pr:write` | Write mutating | No | Creates a pull request for `owner/repository`. Optional reviewer requests run after PR creation and are reported separately. |
+| `update_pull_request` | `forgejo:pr:write` | Write mutating | No | Updates supported PR fields through mapped identity and Forgejo ACLs. |
+| `request_reviewers` | `forgejo:pr:write` | Write mutating | No | Requests at most 50 user/team reviewers. |
 | `list_pull_request_reviews` | `forgejo:pr:read` | Read private | No | Lists bounded review summaries for `owner/repository#number`. |
 | `submit_pull_request_review` | State-specific: provisioned `forgejo:pr:write` for `COMMENT`/`REQUEST_CHANGES`; `forgejo:approval:grant` for `APPROVED` | Write mutating | No | Submits one evidence-backed review as the mapped Forgejo reviewer. Missing `state` defaults to `COMMENT`. |
 | `get_pull_request_diff` | `forgejo:pr:read` | Read private | No | Reads pull-request metadata, bounded changed-file summaries, and diff text for `owner/repository#number`. `limit` caps returned changed files at the server maximum; `FORGEJO_MCPD_MAX_DIFF_BYTES` caps diff text. |
@@ -273,12 +273,13 @@ Resource summaries include `resource_uri` values. Current forms are:
 | `list_notifications` | `forgejo:notification:read` | Read private | No | Lists bounded notification summaries for the mapped Forgejo principal. |
 | `list_wiki_pages` | `forgejo:wiki:read` | Read private | No | Lists bounded wiki page metadata for `owner/repository`. |
 | `get_wiki_page` | `forgejo:wiki:read` | Read private | No | Reads bounded wiki page metadata for `owner/repository`; `query` is the page name. |
-| `create_wiki_page` | `forgejo:wiki:write` | Write mutating | Yes | Dry-run preview without approval, or approval-backed wiki page creation. The body contains `title`, `content_base64`, and optional `message`. |
-| `update_wiki_page` | `forgejo:wiki:write` | Write mutating | Yes | Dry-run preview without approval, or approval-backed wiki page update. The body contains `title`, `content_base64`, and optional `message`. |
+| `create_wiki_page` | `forgejo:wiki:write` | Write mutating | No | Creates a wiki page. The body contains `title`, `content_base64`, and optional `message`. |
+| `update_wiki_page` | `forgejo:wiki:write` | Write mutating | No | Updates a wiki page. The body contains `title`, `content_base64`, and optional `message`. |
 | `credential_reference_status` | `forgejo:repo:read` | Read private | No | Reports mapped principal and downstream token environment-variable presence without returning token or secret values. |
 | `forgejo_api_coverage` | `forgejo:repo:read` | Read private | No | Returns bounded generated Forgejo API endpoint classification metadata from the pinned Swagger document. |
 | `create_approval` | `forgejo:approval:grant` | Write mutating | No | Creates a short-lived approval record for one exact approval-gated operation payload. |
-| `create_release` | `forgejo:release:write` | Write mutating | Yes | Dry-run preview without approval, or approval-backed release creation with single-use approval consumption. |
+| `create_release` | `forgejo:release:write` | Write mutating | No | Create an ordinary release through mapped identity and Forgejo ACLs. |
+| `upload_release_asset` | `forgejo:release:write` | Write additive | No | Upload one at-most-8-MiB hash-bound staged binary asset to an existing release. |
 | `merge_pull_request` | `forgejo:pr:merge` | Write mutating | Yes | Dry-run preview without approval, or approval-backed merge execution with single-use approval consumption. |
 | `delete_repository` | `forgejo:org:admin` | Destructive | Yes | Deletes one repository after exact-payload, different-principal, single-use approval and Forgejo ACL enforcement. |
 
@@ -415,7 +416,7 @@ consumes each staging record once, and purges staged blobs after success.
 {"operation":"credential_reference_status"}
 ```
 
-`create_issue` and `create_issue_comment` are additive and still rely on Forgejo ACLs for the mapped user. `create_pull_request`, `merge_pull_request`, `create_release`, `create_wiki_page`, and `update_wiki_page` are executable writes and require valid approval records created by different mapped principals. Successful `create_pull_request` responses return the normalized PR directly at `result.pull_request`.
+Ordinary issue, branch, file, pull-request, release, release-asset, and wiki work relies on scopes and Forgejo ACLs for the mapped user without a second principal. Protected-branch merge and destructive repository administration retain exact-payload approval. `upload_release_asset` accepts `owner/repository#release-id` plus `name`, `staging_id`, `content_sha256`, and optional `content_type`; the staged payload is consumed only after Forgejo accepts it. Successful `create_pull_request` responses return the normalized PR directly at `result.pull_request`.
 
 Create pull-request dry-run preview:
 

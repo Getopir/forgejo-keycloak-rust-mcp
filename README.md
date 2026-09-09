@@ -50,7 +50,7 @@ This project does not copy or translate GPL implementation code from other Forge
 - Shipped: principal mapping with duplicate-map validation, token-env validation, and trusted-header spoof rejection.
 - Shipped: curated bounded Forgejo tools, typed resource URIs, and CLI wrappers for common agent/operator calls.
 - Shipped: file-backed approval gates with exact payload and principal binding.
-- Shipped: single-use approval-backed pull-request creation, pull-request merges, and release creation with dry-run preview.
+- Shipped: ordinary pull-request and release creation plus single-use approval-backed protected-main merges.
 - Shipped: bounded per-agent token-bucket rate limiting with `429` retry guidance and denied audit records.
 - Shipped: unauthenticated capability discovery for agents and operators.
 - Shipped: generated Forgejo API classification coverage pinned to the Forgejo `16.0.0` Swagger document.
@@ -63,7 +63,7 @@ This project does not copy or translate GPL implementation code from other Forge
 
 ## Current Scope
 
-`4.1.0` adds bounded repository branch listing. `4.0.0` adds the stateless MCP `2026-07-28` protocol boundary to the governed
+`4.2.0` adds bounded staged release-asset upload and removes second-principal approval from ordinary feature-branch, pull-request, wiki, and release work while retaining Forgejo ACLs and protected-branch review. `4.1.0` adds bounded repository branch listing. `4.0.0` adds the stateless MCP `2026-07-28` protocol boundary to the governed
 end-to-end source workflow. The stable release line
 includes:
 
@@ -85,22 +85,22 @@ includes:
 - Lists bounded branch summaries for one typed repository target with server-capped pagination.
 - Creates one validated branch from a named existing branch through the mapped principal.
 - Reads bounded required checks, pull-request checks, repository files, and action runs.
-- Creates and updates repository files as approval-backed server-side commits.
-- Updates pull requests and requests reviewers after exact-payload approval.
-- Updates repositories and deletes non-default branches or repositories only after exact-payload approval.
+- Creates and updates repository files as mapped-identity server-side commits.
+- Updates pull requests and requests reviewers through the mapped identity.
+- Deletes non-default feature branches through mapped identity; repository updates, repository deletion, and branch-protection changes retain exact-payload approval.
 - Builds trusted reverse-proxy identity headers from the mapped principal for deployments that use Forgejo reverse-proxy authentication.
 - Rejects duplicate or malformed principal-map entries and caller-supplied trusted identity headers.
 - Lists bounded issue, pull-request, pull-request review, release, and notification summaries, and submits evidence-backed PR reviews as the mapped reviewer identity. `COMMENT` and `REQUEST_CHANGES` use the already provisioned `forgejo:pr:write` capability; `APPROVED` retains `forgejo:approval:grant`.
 - Reads bounded pull-request metadata, changed-file summaries, and diff text for independent review without exposing a Forgejo token to the caller.
 - Creates additive issue or pull-request comments through the mapped Forgejo principal.
-- Creates approval-backed pull requests and returns a normalized PR directly at `result.pull_request`.
+- Creates pull requests through mapped identity and returns a normalized PR directly at `result.pull_request`.
 - Persists authoritative PR readback at `result.readback`, including PR number, head SHA, state, merged state, merge commit SHA, branch-ref existence, combined check state, and stale classification.
 - Falls back to authoritative base/head or open-PR readback when Forgejo returns a sparse PR creation response.
 - Closes open no-diff stale PRs with a comment instead of reporting them as unfinished work.
 - Reports exact failing check contexts and URLs before merge when required status checks are not green.
-- Creates pull requests through the mapped Forgejo principal after exact-payload approval, with optional assignee and reviewer request inputs.
+- Creates pull requests through the mapped Forgejo principal, with optional assignee and reviewer request inputs.
 - Creates bounded Forgejo issues through the mapped principal with `forgejo:issue:write`.
-- Lists and reads bounded wiki page metadata, and creates or updates wiki pages after exact-payload approval.
+- Lists, reads, creates, and updates bounded wiki pages through the mapped Forgejo principal.
 - Reports mapped credential-reference presence without returning downstream token or secret values.
 - Enforces server-capped `limit` and page-token `cursor` handling for list operations.
 - Returns stable `forgejo://...` resource URIs in repository, issue, pull-request, review, release, notification, comment, and wiki summaries.
@@ -111,8 +111,7 @@ includes:
 - Applies bounded in-memory token buckets to enabled mapped agents keyed by immutable Keycloak issuer and subject.
 - Requires approver and executor to be different mapped principals.
 - Executes `merge_pull_request` only after a valid approval and Forgejo ACL check.
-- Executes `create_release` only after a valid approval and Forgejo ACL check.
-- Executes `create_pull_request` only after a valid approval and Forgejo ACL check.
+- Executes ordinary `create_release` and `create_pull_request` operations through mapped identity and Forgejo ACL checks.
 - Sets one protected branch's required approval count only after an independent exact-payload approval and verifies Forgejo's returned value.
 - Exposes `GET /capabilities` for operation names, scopes, risk classes, approval requirements, and planned-but-disabled PR workflow operations.
 - Provides dry-run merge previews that do not mutate Forgejo.
@@ -249,6 +248,7 @@ curl -sS \
 - [Crates.io Publishing](docs/crates-io-publishing.md)
 - [Promotion Checklist](docs/promotion/README.md)
 - [Release Notes 4.0.0](docs/release-notes/4.0.0.md)
+- [Release Notes 4.2.0](docs/release-notes/4.2.0.md)
 - [Release Notes 4.1.0](docs/release-notes/4.1.0.md)
 - [Release Notes 3.0.0](docs/release-notes/3.0.0.md)
 - [Release Notes 2.2.1](docs/release-notes/2.2.1.md)

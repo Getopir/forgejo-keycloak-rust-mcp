@@ -183,8 +183,8 @@ impl OperationRegistry {
                 name: "create_repository_file",
                 scope: "forgejo:repo:write",
                 risk: RiskClass::WriteMutating,
-                approval_required: true,
-                description: "Create one bounded repository file and server-side commit after exact-payload approval.",
+                approval_required: false,
+                description: "Create one bounded repository file and server-side commit through mapped Forgejo identity.",
             },
             Operation {
                 name: "get_repository_file",
@@ -204,22 +204,22 @@ impl OperationRegistry {
                 name: "update_repository_file",
                 scope: "forgejo:repo:write",
                 risk: RiskClass::WriteMutating,
-                approval_required: true,
-                description: "Update one bounded repository file and server-side commit after exact-payload or hash-bound staged-content approval.",
+                approval_required: false,
+                description: "Update one bounded repository file and server-side commit through mapped Forgejo identity.",
             },
             Operation {
                 name: "commit_repository_files",
                 scope: "forgejo:repo:write",
                 risk: RiskClass::WriteMutating,
-                approval_required: true,
-                description: "Atomically commit multiple hash-bound staged repository files through one approval-backed manifest and Forgejo change-files API.",
+                approval_required: false,
+                description: "Atomically commit multiple hash-bound staged repository files through the Forgejo change-files API.",
             },
             Operation {
                 name: "delete_branch",
                 scope: "forgejo:pr:write",
                 risk: RiskClass::Destructive,
-                approval_required: true,
-                description: "Delete one non-default repository branch after exact-payload approval.",
+                approval_required: false,
+                description: "Delete one non-default repository branch through mapped Forgejo identity.",
             },
             Operation {
                 name: "update_repository",
@@ -267,22 +267,22 @@ impl OperationRegistry {
                 name: "create_pull_request",
                 scope: "forgejo:pr:write",
                 risk: RiskClass::WriteMutating,
-                approval_required: true,
-                description: "Create a pull request and optional review requests after exact-payload approval.",
+                approval_required: false,
+                description: "Create a pull request and optional review requests through mapped Forgejo identity.",
             },
             Operation {
                 name: "update_pull_request",
                 scope: "forgejo:pr:write",
                 risk: RiskClass::WriteMutating,
-                approval_required: true,
-                description: "Update supported pull-request fields after exact-payload approval.",
+                approval_required: false,
+                description: "Update supported pull-request fields through mapped Forgejo identity.",
             },
             Operation {
                 name: "request_reviewers",
                 scope: "forgejo:pr:write",
                 risk: RiskClass::WriteMutating,
-                approval_required: true,
-                description: "Request bounded user or team reviewers after exact-payload approval.",
+                approval_required: false,
+                description: "Request bounded user or team reviewers through mapped Forgejo identity.",
             },
             Operation {
                 name: "list_pull_request_reviews",
@@ -344,15 +344,15 @@ impl OperationRegistry {
                 name: "create_wiki_page",
                 scope: "forgejo:wiki:write",
                 risk: RiskClass::WriteMutating,
-                approval_required: true,
-                description: "Create a Forgejo wiki page after exact-payload approval.",
+                approval_required: false,
+                description: "Create a Forgejo wiki page through mapped Forgejo identity.",
             },
             Operation {
                 name: "update_wiki_page",
                 scope: "forgejo:wiki:write",
                 risk: RiskClass::WriteMutating,
-                approval_required: true,
-                description: "Update a Forgejo wiki page after exact-payload approval.",
+                approval_required: false,
+                description: "Update a Forgejo wiki page through mapped Forgejo identity.",
             },
             Operation {
                 name: "credential_reference_status",
@@ -379,8 +379,15 @@ impl OperationRegistry {
                 name: "create_release",
                 scope: "forgejo:release:write",
                 risk: RiskClass::WriteMutating,
-                approval_required: true,
-                description: "Create or publish a repository release after exact-payload approval.",
+                approval_required: false,
+                description: "Create or publish a repository release through mapped Forgejo identity.",
+            },
+            Operation {
+                name: "upload_release_asset",
+                scope: "forgejo:release:write",
+                risk: RiskClass::WriteAdditive,
+                approval_required: false,
+                description: "Upload one bounded hash-verified staged binary asset to a repository release through mapped Forgejo identity.",
             },
             Operation {
                 name: "merge_pull_request",
@@ -761,6 +768,7 @@ fn semantic_operation(method: &str, path: &str) -> Option<&'static str> {
         ("GET", "/repos/{owner}/{repo}/releases") => Some("list_releases"),
         ("GET", "/repos/{owner}/{repo}/actions/runs") => Some("list_action_runs"),
         ("POST", "/repos/{owner}/{repo}/releases") => Some("create_release"),
+        ("POST", "/repos/{owner}/{repo}/releases/{id}/assets") => Some("upload_release_asset"),
         ("GET", "/repos/{owner}/{repo}/wiki/pages") => Some("list_wiki_pages"),
         ("GET", "/repos/{owner}/{repo}/wiki/page/{pageName}") => Some("get_wiki_page"),
         ("POST", "/repos/{owner}/{repo}/wiki/new") => Some("create_wiki_page"),
@@ -948,7 +956,7 @@ mod tests {
             .iter()
             .filter(|endpoint| endpoint.exposure == EndpointExposure::SemanticOverlay)
             .count();
-        assert_eq!(semantic, 33);
+        assert_eq!(semantic, 34);
         assert!(
             catalog
                 .endpoints
@@ -984,6 +992,34 @@ mod tests {
                 .all(|endpoint| endpoint.approval_required
                     && endpoint.exposure == EndpointExposure::Disabled)
         );
+    }
+
+    #[test]
+    fn ordinary_development_lifecycle_never_requires_second_principal() {
+        let registry = OperationRegistry::current();
+        for operation in [
+            "create_repository_file",
+            "update_repository_file",
+            "commit_repository_files",
+            "create_pull_request",
+            "update_pull_request",
+            "request_reviewers",
+            "delete_branch",
+            "create_wiki_page",
+            "update_wiki_page",
+            "create_release",
+            "upload_release_asset",
+        ] {
+            assert!(!registry.operation(operation).unwrap().approval_required);
+        }
+        for operation in [
+            "merge_pull_request",
+            "update_repository",
+            "update_branch_protection",
+            "delete_repository",
+        ] {
+            assert!(registry.operation(operation).unwrap().approval_required);
+        }
     }
 
     #[test]
@@ -1043,6 +1079,7 @@ mod tests {
             "update_repository",
             "update_repository_file",
             "update_wiki_page",
+            "upload_release_asset",
         ]);
 
         assert_eq!(actual, expected);

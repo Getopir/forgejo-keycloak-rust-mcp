@@ -32,8 +32,8 @@ listening and exposes the required and verified versions in `/health`.
 
 - Maps immutable Keycloak `(issuer, subject)` identity to a Forgejo principal.
 - Provides bounded required-check, pull-request-check, repository-file, and
-  action-run reads plus approval-backed PR, reviewer, repository-content,
-  branch-deletion, and repository-lifecycle writes.
+  action-run reads plus mapped-identity PR, reviewer, repository-content,
+  feature-branch deletion, and repository-lifecycle writes.
 - Rejects unknown, disabled, duplicate, or malformed mappings.
 - Reads mapped Forgejo API tokens from runtime environment variables only.
 - Builds trusted reverse-proxy headers from the server-side mapping when deployments use Forgejo trusted-header auth.
@@ -67,6 +67,7 @@ Enabled mapped agents use bounded in-memory token buckets keyed by normalized Ke
 - `forgejo_api_coverage`
 - `create_approval`
 - `create_release`
+- `upload_release_asset`
 - `merge_pull_request`
 
 List tools use server-capped `limit` and page-token `cursor` values. Summaries return stable `forgejo://...` resource URIs.
@@ -86,7 +87,7 @@ High-risk operations use file-backed, single-use approval records:
 - executor and approver must be different mapped principals;
 - approvals are consumed before Forgejo mutation calls.
 
-`create_pull_request`, `merge_pull_request`, `create_release`, `create_wiki_page`, and `update_wiki_page` are executable after approval and Forgejo ACL checks. Successful `create_pull_request` responses return a normalized PR directly at `result.pull_request` and a richer `result.readback`; sparse Forgejo create responses trigger authoritative base/head or open-PR readback. Merge reads back the PR by number, reports exact failing check contexts, and closes open no-diff PRs as stale with a comment. Destructive and admin execution remains disabled.
+Protected-branch merge and destructive repository administration retain approval. Ordinary file, branch, pull-request, release, release-asset, and wiki work relies on mapped identity, scopes, Forgejo ACLs, and audit records without requiring a second principal. `upload_release_asset` consumes an at-most-8-MiB hash-bound staged payload only after Forgejo accepts the multipart upload. Successful `create_pull_request` responses return a normalized PR directly at `result.pull_request` and a richer `result.readback`; sparse Forgejo create responses trigger authoritative base/head or open-PR readback. Merge reads back the PR by number, reports exact failing check contexts, and closes open no-diff PRs as stale with a comment.
 
 ## Generated API Coverage
 

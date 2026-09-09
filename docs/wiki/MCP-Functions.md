@@ -77,6 +77,7 @@ The endpoint validates the token and evaluates policy for these registered opera
 - `forgejo_api_coverage`
 - `create_approval`
 - `create_release`
+- `upload_release_asset`
 - `merge_pull_request`
 - `delete_repository`
 
@@ -123,7 +124,7 @@ Phase 2 baseline tools:
 - `create_issue`: additive issue creation for `owner/repository`.
 - `create_issue_comment`: additive issue or pull-request comment for `owner/repository#number`.
 - `list_pull_requests`: bounded pull-request summaries.
-- `create_pull_request`: approval-backed PR creation from a pushed branch, with optional assignee and reviewer request inputs. Successful responses return the normalized PR at `result.pull_request`.
+- `create_pull_request`: PR creation from a pushed branch through mapped identity, with optional assignee and reviewer request inputs. Successful responses return the normalized PR at `result.pull_request`.
 - `list_pull_request_reviews`: bounded review summaries for `owner/repository#number`.
 - `submit_pull_request_review`: submit an evidence-backed `COMMENT`, `REQUEST_CHANGES`, or `APPROVED` review as the mapped reviewer identity; pass the review text in `body` and the verdict in `state`. `COMMENT` and `REQUEST_CHANGES` require the provisioned `forgejo:pr:write`; `APPROVED` requires `forgejo:approval:grant`. Missing `state` defaults to `COMMENT`. `dry_run=true` returns a non-executing preview.
 - `get_pull_request_diff`: bounded pull-request metadata, changed-file summaries, and diff text for `owner/repository#number`.
@@ -131,8 +132,8 @@ Phase 2 baseline tools:
 - `list_notifications`: bounded notification summaries for the mapped Forgejo principal.
 - `list_wiki_pages`: bounded wiki page metadata for `owner/repository`.
 - `get_wiki_page`: bounded wiki page metadata for `owner/repository`; pass the page name in `query`.
-- `create_wiki_page`: approval-backed wiki page creation with `title`, `content_base64`, and optional `message`.
-- `update_wiki_page`: approval-backed wiki page update with `title`, `content_base64`, and optional `message`.
+- `create_wiki_page`: mapped-identity wiki page creation with `title`, `content_base64`, and optional `message`.
+- `update_wiki_page`: mapped-identity wiki page update with `title`, `content_base64`, and optional `message`.
 - `credential_reference_status`: mapped identity and downstream token environment-variable presence without secret values.
 
 Phase 3 generated coverage tool:
@@ -161,14 +162,14 @@ and approval; unrelated administrator operations remain disabled. Release
 per-agent admission control, pull-request diff inspection, evidence-backed
 review submission, additive issue creation, atomic approval consumption,
 normalized PR readback, merge status reporting, stale no-diff PR closure,
-release creation, approval-backed wiki publication, bounded outbound Forgejo
+release creation, mapped-identity wiki publication, bounded outbound Forgejo
 requests, safe credential-reference status, generated API classification,
 Forgejo 16 startup verification, and HTTPS setup guards while keeping
 non-reviewed generated endpoints disabled.
 
 For pull-request merge readiness, the gateway enforces only contexts configured as required on the pull request's base branch. Within that required set, `skipped` Forgejo contexts are terminal and non-blocking; pending, missing, error, and failure contexts remain blocking. Advisory checks do not become an additional merge policy.
 
-`create_approval` creates a short-lived record for one exact approval-gated operation payload. The gateway binds that record to the requested operation, target, state, SHA-256 body hash, and approving principal. Execution requires a different mapped principal, consumes the approval before the Forgejo call, and denies replay. `create_pull_request`, `merge_pull_request`, `create_release`, `create_wiki_page`, and `update_wiki_page` also support dry-run preview with no Forgejo mutation.
+`create_approval` creates a short-lived record for one exact approval-gated operation payload. The gateway binds that record to the requested operation, target, state, SHA-256 body hash, and approving principal. Execution requires a different mapped principal, consumes the approval before the Forgejo call, and denies replay. Protected-branch merge and destructive repository administration retain this gate. Ordinary feature-branch, pull-request, wiki, and release operations do not. `upload_release_asset` accepts `owner/repository#release-id` plus a filename, staging ID, SHA-256 hash, and optional content type; it consumes staged content after a successful multipart upload.
 
 `submit_pull_request_review` is state-scoped but not approval-gated.
 `create_approval` therefore correctly rejects it as a requested operation;

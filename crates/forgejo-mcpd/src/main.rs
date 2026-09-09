@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use anyhow::{Context, ensure};
-use approval::{ApprovalError, ApprovalStore};
+use approval::{ApprovalError, ApprovalStore, ApprovalValidation};
 use audit::{AuditDecision, AuditEvent, JsonlAuditSink, PrincipalType};
 use axum::body::{Body, to_bytes};
 use axum::extract::State;
@@ -17,7 +17,7 @@ use forgejo::{
     CreateReleaseOptions, ForgejoClient, ForgejoError, MergePullRequestOptions, NumberedTarget,
     PageRequest, REQUIRED_FORGEJO_VERSION, RepositoryFileTarget, RepositoryFileWriteOptions,
     RepositoryMetadata, RepositoryTarget, RequestReviewersOptions, UpdateBranchProtectionOptions,
-    UpdatePullRequestOptions, UpdateRepositoryOptions, WikiPageOptions,
+    UpdatePullRequestOptions, UpdateRepositoryOptions, UploadReleaseAssetOptions, WikiPageOptions,
 };
 use identity::JwtValidator;
 use policy::OperationRegistry;
@@ -108,7 +108,7 @@ struct Args {
     #[arg(
         long,
         env = "FORGEJO_MCPD_AGENT_RATE_LIMIT_REQUESTS",
-        default_value_t = 60
+        default_value_t = 600
     )]
     agent_rate_limit_requests: u32,
     #[arg(
@@ -1003,6 +1003,13 @@ fn structured_body_schema(operation: &str) -> Option<serde_json::Value> {
             }),
             &["tag_name"],
         )),
+        "upload_release_asset" => Some(body_object_schema(
+            serde_json::json!({
+                "name": string(), "staging_id": string(), "content_sha256": string(),
+                "content_type": string()
+            }),
+            &["name", "staging_id", "content_sha256"],
+        )),
         "create_wiki_page" | "update_wiki_page" => Some(serde_json::json!({
             "type": "object",
             "additionalProperties": false,
@@ -1130,6 +1137,7 @@ fn mcp_operation_input_schema(operation: &str) -> serde_json::Value {
         "create_wiki_page",
         "update_wiki_page",
         "create_release",
+        "upload_release_asset",
         "merge_pull_request",
     ];
     if target_operations.contains(&operation) {
@@ -1255,16 +1263,6 @@ fn mcp_operation_input_schema(operation: &str) -> serde_json::Value {
         required.push("body");
     }
     let approval_operations = [
-        "create_release",
-        "create_wiki_page",
-        "update_wiki_page",
-        "create_pull_request",
-        "update_pull_request",
-        "request_reviewers",
-        "create_repository_file",
-        "update_repository_file",
-        "commit_repository_files",
-        "delete_branch",
         "update_repository",
         "update_branch_protection",
         "delete_repository",
@@ -1563,6 +1561,10 @@ async fn execute_mcp_operation_for_principal(
             "create_release" => {
                 return create_release_response(request_id, state, principal, body, decision).await;
             }
+            "upload_release_asset" => {
+                return upload_release_asset_response(request_id, state, principal, body, decision)
+                    .await;
+            }
             "create_wiki_page" | "update_wiki_page" => {
                 return write_wiki_page_response(request_id, state, principal, body, decision)
                     .await;
@@ -1764,22 +1766,6 @@ async fn create_pull_request_response(
         Ok(access) => access,
         Err(response) => return response,
     };
-    let Some(store) = state.approval_store.as_ref() else {
-        audit_decision(
-            request_id,
-            &principal,
-            Some(&access.mapping),
-            &body,
-            &decision,
-            AuditDecision::Deny,
-            None,
-        );
-        return error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            request_id,
-            &ApprovalError::NotConfigured.to_string(),
-        );
-    };
     audit_decision(
         request_id,
         &principal,
@@ -1789,9 +1775,16 @@ async fn create_pull_request_response(
         AuditDecision::Allow,
         None,
     );
-    let approval = match store.consume(&body, &principal, &access.mapping) {
+    let approval = match consume_approval_when_required(
+        request_id,
+        &state,
+        &principal,
+        &access.mapping,
+        &body,
+        &decision,
+    ) {
         Ok(approval) => approval,
-        Err(err) => {
+        Err(response) => {
             audit_decision(
                 request_id,
                 &principal,
@@ -1801,7 +1794,7 @@ async fn create_pull_request_response(
                 AuditDecision::Deny,
                 None,
             );
-            return error_response(StatusCode::FORBIDDEN, request_id, &err.to_string());
+            return response;
         }
     };
     let (pull_request_result, forgejo_status) = match access
@@ -1863,9 +1856,9 @@ async fn create_pull_request_response(
             trusted_delegation_headers: state.trusted_headers.delegated_headers(&access.mapping),
             operation: body.operation.clone(),
             allowed: true,
-            reason: "approval consumed and pull request created by Forgejo".to_string(),
+            reason: "required scope present and pull request created by Forgejo".to_string(),
             required_scope: decision.required_scope.to_string(),
-            approval_required: true,
+            approval_required: decision.approval_required,
             target: body.target,
             repository: None,
             result: Some(result),
@@ -1966,11 +1959,11 @@ fn stage_repository_file_content_response(
             "repository file target is required",
         );
     };
-    if RepositoryFileTarget::parse(target).is_err() {
+    if RepositoryFileTarget::parse(target).is_err() && NumberedTarget::parse(target).is_err() {
         return error_response(
             StatusCode::BAD_REQUEST,
             request_id,
-            "repository file target must be owner/repository:path or forgejo://file/owner/repository/path",
+            "staging target must be a repository file or owner/repository#number release target",
         );
     }
     let Some(store) = state.content_staging_store.as_ref() else {
@@ -2191,14 +2184,14 @@ async fn repository_mutation_response(
                 allowed: true,
                 reason: "dry-run preview only; no Forgejo mutation executed".to_string(),
                 required_scope: decision.required_scope.to_string(),
-                approval_required: true,
+                approval_required: decision.approval_required,
                 target: body.target,
                 repository: None,
                 result: Some(serde_json::json!({
                     "dry_run": true,
                     "would_execute": false,
                     "operation": body.operation,
-                    "approval_required": true,
+                    "approval_required": decision.approval_required,
                     "approval_store_configured": state.approval_store.is_some(),
                 })),
                 limit: None,
@@ -2211,16 +2204,16 @@ async fn repository_mutation_response(
         Ok(access) => access,
         Err(response) => return response,
     };
-    let Some(store) = state.approval_store.as_ref() else {
-        return error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            request_id,
-            &ApprovalError::NotConfigured.to_string(),
-        );
-    };
-    let approval = match store.consume(&body, &principal, &access.mapping) {
+    let approval = match consume_approval_when_required(
+        request_id,
+        &state,
+        &principal,
+        &access.mapping,
+        &body,
+        &decision,
+    ) {
         Ok(approval) => approval,
-        Err(err) => {
+        Err(response) => {
             audit_decision(
                 request_id,
                 &principal,
@@ -2230,7 +2223,7 @@ async fn repository_mutation_response(
                 AuditDecision::Deny,
                 None,
             );
-            return error_response(StatusCode::FORBIDDEN, request_id, &err.to_string());
+            return response;
         }
     };
     let mutation = match resolve_repository_mutation_staging(&state, &mutation, &body) {
@@ -2393,10 +2386,10 @@ async fn repository_mutation_response(
             trusted_delegation_headers: state.trusted_headers.delegated_headers(&access.mapping),
             operation: body.operation,
             allowed: true,
-            reason: "approval consumed and governed Forgejo repository mutation completed"
+            reason: "required scope present and governed Forgejo repository mutation completed"
                 .to_string(),
             required_scope: decision.required_scope.to_string(),
-            approval_required: true,
+            approval_required: decision.approval_required,
             target: body.target,
             repository: None,
             result: Some(serde_json::json!({"approval": approval, "result": result})),
@@ -2470,7 +2463,7 @@ async fn pull_request_mutation_response(
                 allowed: true,
                 reason: "dry-run preview only; no Forgejo mutation executed".to_string(),
                 required_scope: decision.required_scope.to_string(),
-                approval_required: true,
+                approval_required: decision.approval_required,
                 target: body.target,
                 repository: None,
                 result: Some(serde_json::json!({
@@ -2482,7 +2475,7 @@ async fn pull_request_mutation_response(
                         target.repository.owner, target.repository.repo, target.number
                     ),
                     "mutation": preview,
-                    "approval_required": true,
+                    "approval_required": decision.approval_required,
                     "approval_store_configured": state.approval_store.is_some(),
                 })),
                 limit: None,
@@ -2495,22 +2488,6 @@ async fn pull_request_mutation_response(
         Ok(access) => access,
         Err(response) => return response,
     };
-    let Some(store) = state.approval_store.as_ref() else {
-        audit_decision(
-            request_id,
-            &principal,
-            Some(&access.mapping),
-            &body,
-            &decision,
-            AuditDecision::Deny,
-            None,
-        );
-        return error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            request_id,
-            &ApprovalError::NotConfigured.to_string(),
-        );
-    };
     audit_decision(
         request_id,
         &principal,
@@ -2520,9 +2497,16 @@ async fn pull_request_mutation_response(
         AuditDecision::Allow,
         None,
     );
-    let approval = match store.consume(&body, &principal, &access.mapping) {
+    let approval = match consume_approval_when_required(
+        request_id,
+        &state,
+        &principal,
+        &access.mapping,
+        &body,
+        &decision,
+    ) {
         Ok(approval) => approval,
-        Err(err) => {
+        Err(response) => {
             audit_decision(
                 request_id,
                 &principal,
@@ -2532,7 +2516,7 @@ async fn pull_request_mutation_response(
                 AuditDecision::Deny,
                 None,
             );
-            return error_response(StatusCode::FORBIDDEN, request_id, &err.to_string());
+            return response;
         }
     };
     let operation = body.operation.clone();
@@ -2545,7 +2529,7 @@ async fn pull_request_mutation_response(
                 (
                     serde_json::json!({"pull_request": pull_request}),
                     status,
-                    "approval consumed and pull request updated by Forgejo",
+                    "required scope present and pull request updated by Forgejo",
                 )
             }),
         PullRequestMutation::Reviewers(options) => access
@@ -2556,7 +2540,7 @@ async fn pull_request_mutation_response(
                 (
                     serde_json::json!({"requested_reviewers": reviewers}),
                     status,
-                    "approval consumed and reviewers requested through Forgejo",
+                    "required scope present and reviewers requested through Forgejo",
                 )
             }),
     };
@@ -2597,7 +2581,7 @@ async fn pull_request_mutation_response(
             allowed: true,
             reason: reason.to_string(),
             required_scope: decision.required_scope.to_string(),
-            approval_required: true,
+            approval_required: decision.approval_required,
             target: body.target,
             repository: None,
             result: Some(serde_json::json!({
@@ -2772,7 +2756,7 @@ fn create_pull_request_preview_response(
             allowed: true,
             reason: "dry-run preview only; no Forgejo mutation executed".to_string(),
             required_scope: decision.required_scope.to_string(),
-            approval_required: true,
+            approval_required: decision.approval_required,
             target: body.target,
             repository: None,
             result: Some(serde_json::json!({
@@ -2781,7 +2765,7 @@ fn create_pull_request_preview_response(
                 "operation": "create_pull_request",
                 "resource_uri": target.resource_uri(),
                 "pull_request_options": options,
-                "approval_required": true,
+                "approval_required": decision.approval_required,
                 "approval_store_configured": state.approval_store.is_some(),
             })),
             limit: None,
@@ -3098,22 +3082,6 @@ async fn create_release_response(
         Ok(access) => access,
         Err(response) => return response,
     };
-    let Some(store) = state.approval_store.as_ref() else {
-        audit_decision(
-            request_id,
-            &principal,
-            Some(&access.mapping),
-            &body,
-            &decision,
-            AuditDecision::Deny,
-            None,
-        );
-        return error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            request_id,
-            &ApprovalError::NotConfigured.to_string(),
-        );
-    };
     audit_decision(
         request_id,
         &principal,
@@ -3123,9 +3091,16 @@ async fn create_release_response(
         AuditDecision::Allow,
         None,
     );
-    let approval = match store.consume(&body, &principal, &access.mapping) {
+    let approval = match consume_approval_when_required(
+        request_id,
+        &state,
+        &principal,
+        &access.mapping,
+        &body,
+        &decision,
+    ) {
         Ok(approval) => approval,
-        Err(err) => {
+        Err(response) => {
             audit_decision(
                 request_id,
                 &principal,
@@ -3135,7 +3110,7 @@ async fn create_release_response(
                 AuditDecision::Deny,
                 None,
             );
-            return error_response(StatusCode::FORBIDDEN, request_id, &err.to_string());
+            return response;
         }
     };
     let (release_result, forgejo_status) = match access
@@ -3177,15 +3152,139 @@ async fn create_release_response(
             trusted_delegation_headers: state.trusted_headers.delegated_headers(&access.mapping),
             operation: body.operation,
             allowed: true,
-            reason: "approval consumed and release created by Forgejo".to_string(),
+            reason: "required scope present and release created by Forgejo".to_string(),
             required_scope: decision.required_scope.to_string(),
-            approval_required: true,
+            approval_required: decision.approval_required,
             target: body.target,
             repository: None,
             result: Some(serde_json::json!({
                 "approval": approval,
                 "release": release_result,
             })),
+            limit: None,
+            next_cursor: None,
+        }),
+    )
+        .into_response()
+}
+
+async fn upload_release_asset_response(
+    request_id: Uuid,
+    state: AppState,
+    principal: identity::Principal,
+    body: McpProbeRequest,
+    decision: policy::PolicyDecision,
+) -> axum::response::Response {
+    let target = match parse_numbered_target(&body, request_id) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let options = match UploadReleaseAssetOptions::from_body(body.body.as_deref()) {
+        Ok(options) => options,
+        Err(err) => return error_response(StatusCode::BAD_REQUEST, request_id, &err.to_string()),
+    };
+    let Some(store) = state.content_staging_store.as_ref() else {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            request_id,
+            &ContentStagingError::NotConfigured.to_string(),
+        );
+    };
+    let request_target = body.target.as_deref().unwrap_or_default();
+    let resolved = match store.inspect(&options.staging_id, request_target, &options.content_sha256)
+    {
+        Ok(resolved) => resolved,
+        Err(err) => return error_response(StatusCode::BAD_REQUEST, request_id, &err.to_string()),
+    };
+    let content = match base64::engine::general_purpose::STANDARD
+        .decode(resolved.content_base64.as_bytes())
+    {
+        Ok(content) => content,
+        Err(_) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                request_id,
+                "staged release asset could not be decoded",
+            );
+        }
+    };
+    if body.dry_run {
+        return (
+            StatusCode::OK,
+            Json(McpResponse {
+                request_id,
+                subject: principal.subject,
+                oauth_client: principal.oauth_client,
+                preferred_username: principal.preferred_username,
+                forgejo_login: None,
+                forgejo_user_id: None,
+                trusted_delegation_headers: Vec::new(),
+                operation: body.operation,
+                allowed: true,
+                reason: "dry-run preview only; no release asset uploaded".to_string(),
+                required_scope: decision.required_scope.to_string(),
+                approval_required: false,
+                target: body.target,
+                repository: None,
+                result: Some(serde_json::json!({
+                    "dry_run": true,
+                    "name": options.name,
+                    "byte_length": resolved.byte_length,
+                    "content_sha256": resolved.content_sha256,
+                })),
+                limit: None,
+                next_cursor: None,
+            }),
+        )
+            .into_response();
+    }
+    let access = match forgejo_access(&state, &principal, request_id) {
+        Ok(access) => access,
+        Err(response) => return response,
+    };
+    let (asset, forgejo_status) = match access
+        .forgejo
+        .upload_release_asset(&access.token, &target, &options, content)
+        .await
+    {
+        Ok(result) => result,
+        Err(err) => {
+            return forgejo_error_response(request_id, "Forgejo release asset upload failed", err);
+        }
+    };
+    if let Err(err) = store.consume(&options.staging_id, request_target, &options.content_sha256) {
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            request_id,
+            &err.to_string(),
+        );
+    }
+    audit_success(
+        request_id,
+        &principal,
+        &access.mapping,
+        &body,
+        &decision,
+        forgejo_status,
+    );
+    (
+        StatusCode::OK,
+        Json(McpResponse {
+            request_id,
+            subject: principal.subject,
+            oauth_client: principal.oauth_client,
+            preferred_username: principal.preferred_username,
+            forgejo_login: Some(access.mapping.forgejo_login.clone()),
+            forgejo_user_id: access.mapping.forgejo_user_id,
+            trusted_delegation_headers: state.trusted_headers.delegated_headers(&access.mapping),
+            operation: body.operation,
+            allowed: true,
+            reason: "required scope present and release asset uploaded by Forgejo".to_string(),
+            required_scope: decision.required_scope.to_string(),
+            approval_required: false,
+            target: body.target,
+            repository: None,
+            result: Some(serde_json::to_value(asset).unwrap_or_default()),
             limit: None,
             next_cursor: None,
         }),
@@ -3234,7 +3333,7 @@ fn create_release_preview_response(
             allowed: true,
             reason: "dry-run preview only; no Forgejo mutation executed".to_string(),
             required_scope: decision.required_scope.to_string(),
-            approval_required: true,
+            approval_required: decision.approval_required,
             target: body.target,
             repository: None,
             result: Some(serde_json::json!({
@@ -3246,7 +3345,7 @@ fn create_release_preview_response(
                     target.owner, target.repo, options.tag_name
                 ),
                 "release_options": options,
-                "approval_required": true,
+                "approval_required": decision.approval_required,
                 "approval_store_configured": state.approval_store.is_some(),
             })),
             limit: None,
@@ -3407,22 +3506,6 @@ async fn write_wiki_page_response(
         Ok(access) => access,
         Err(response) => return response,
     };
-    let Some(store) = state.approval_store.as_ref() else {
-        audit_decision(
-            request_id,
-            &principal,
-            Some(&access.mapping),
-            &body,
-            &decision,
-            AuditDecision::Deny,
-            None,
-        );
-        return error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            request_id,
-            &ApprovalError::NotConfigured.to_string(),
-        );
-    };
     audit_decision(
         request_id,
         &principal,
@@ -3432,9 +3515,16 @@ async fn write_wiki_page_response(
         AuditDecision::Allow,
         None,
     );
-    let approval = match store.consume(&body, &principal, &access.mapping) {
+    let approval = match consume_approval_when_required(
+        request_id,
+        &state,
+        &principal,
+        &access.mapping,
+        &body,
+        &decision,
+    ) {
         Ok(approval) => approval,
-        Err(err) => {
+        Err(response) => {
             audit_decision(
                 request_id,
                 &principal,
@@ -3444,7 +3534,7 @@ async fn write_wiki_page_response(
                 AuditDecision::Deny,
                 None,
             );
-            return error_response(StatusCode::FORBIDDEN, request_id, &err.to_string());
+            return response;
         }
     };
     let write_result = if body.operation == "create_wiki_page" {
@@ -3482,9 +3572,9 @@ async fn write_wiki_page_response(
             trusted_delegation_headers: state.trusted_headers.delegated_headers(&access.mapping),
             operation: body.operation,
             allowed: true,
-            reason: "approval consumed and wiki page written by Forgejo".to_string(),
+            reason: "required scope present and wiki page written by Forgejo".to_string(),
             required_scope: decision.required_scope.to_string(),
-            approval_required: true,
+            approval_required: decision.approval_required,
             target: body.target,
             repository: None,
             result: Some(serde_json::json!({
@@ -3539,7 +3629,7 @@ fn write_wiki_page_preview_response(
             allowed: true,
             reason: "dry-run preview only; no Forgejo mutation executed".to_string(),
             required_scope: decision.required_scope.to_string(),
-            approval_required: true,
+            approval_required: decision.approval_required,
             target: body.target,
             repository: None,
             result: Some(serde_json::json!({
@@ -3552,7 +3642,7 @@ fn write_wiki_page_preview_response(
                     "has_content_base64": true,
                     "message": options.message,
                 },
-                "approval_required": true,
+                "approval_required": decision.approval_required,
                 "approval_store_configured": state.approval_store.is_some(),
             })),
             limit: None,
@@ -5042,6 +5132,31 @@ fn forgejo_access(
         forgejo: forgejo.clone(),
         token,
     })
+}
+
+#[allow(clippy::result_large_err)]
+fn consume_approval_when_required(
+    request_id: Uuid,
+    state: &AppState,
+    principal: &identity::Principal,
+    mapping: &PrincipalMapping,
+    body: &McpProbeRequest,
+    decision: &policy::PolicyDecision,
+) -> Result<Option<ApprovalValidation>, axum::response::Response> {
+    if !decision.approval_required {
+        return Ok(None);
+    }
+    let Some(store) = state.approval_store.as_ref() else {
+        return Err(error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            request_id,
+            &ApprovalError::NotConfigured.to_string(),
+        ));
+    };
+    store
+        .consume(body, principal, mapping)
+        .map(Some)
+        .map_err(|err| error_response(StatusCode::FORBIDDEN, request_id, &err.to_string()))
 }
 
 #[allow(clippy::result_large_err)]

@@ -86,7 +86,7 @@ With a valid token, test these operation decisions:
 | `submit_pull_request_review` with `APPROVED` | only `forgejo:pr:write` | `403 allowed=false`; approval authority is not implied |
 | `submit_pull_request_review` with `APPROVED` | `forgejo:approval:grant` | `200 allowed=true approval_required=false` |
 | `submit_pull_request_review` with `dry_run=true` | state-appropriate scope | `200 allowed=true result.would_execute=false`; no Forgejo review is submitted |
-| `create_pull_request` | `forgejo:pr:write` | `200 allowed=true approval_required=true` |
+| `create_pull_request` | `forgejo:pr:write` | `200 allowed=true approval_required=false` |
 | `merge_pull_request` | `forgejo:pr:merge` | `200 allowed=true approval_required=true` |
 | `delete_repository` | `forgejo:org:admin` | `200 allowed=true approval_required=true` |
 | `unknown_operation` | any | `400` |

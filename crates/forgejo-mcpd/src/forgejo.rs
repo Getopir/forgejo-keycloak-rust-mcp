@@ -902,6 +902,16 @@ struct ForgejoRelease {
     html_url: Option<String>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+struct ForgejoReleaseAsset {
+    id: i64,
+    name: String,
+    size: Option<i64>,
+    browser_download_url: Option<String>,
+    created_at: Option<String>,
+    download_count: Option<i64>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ReleaseSummary {
     pub resource_uri: String,
@@ -1033,6 +1043,27 @@ pub struct CreateReleaseResult {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct UploadReleaseAssetOptions {
+    pub name: String,
+    pub staging_id: String,
+    pub content_sha256: String,
+    #[serde(default)]
+    pub content_type: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ReleaseAssetSummary {
+    pub resource_uri: String,
+    pub id: i64,
+    pub name: String,
+    pub size: Option<i64>,
+    pub browser_download_url: Option<String>,
+    pub created_at: Option<String>,
+    pub download_count: Option<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct MergePullRequestOptions {
     #[serde(default = "default_merge_method")]
     pub method: String,
@@ -1097,6 +1128,10 @@ pub enum ForgejoError {
     InvalidReleaseOptions,
     #[error("release tag_name is required")]
     MissingReleaseTag,
+    #[error("release asset options body must be valid JSON")]
+    InvalidReleaseAssetOptions,
+    #[error("release asset name, staging_id, and content_sha256 are required")]
+    MissingReleaseAssetFields,
     #[error("pull request options body must be JSON when supplied")]
     InvalidPullRequestOptions,
     #[error("pull request update body must be a JSON object with at least one supported field")]
@@ -2659,6 +2694,64 @@ impl ForgejoClient {
         ))
     }
 
+    pub async fn upload_release_asset(
+        &self,
+        token: &str,
+        target: &NumberedTarget,
+        options: &UploadReleaseAssetOptions,
+        content: Vec<u8>,
+    ) -> Result<(ReleaseAssetSummary, u16), ForgejoError> {
+        options.validate()?;
+        let url = format!(
+            "{}/api/v1/repos/{}/{}/releases/{}/assets",
+            self.base_url, target.repository.owner, target.repository.repo, target.number
+        );
+        let mut part = reqwest::multipart::Part::bytes(content).file_name(options.name.clone());
+        if let Some(content_type) = options
+            .content_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            part = part
+                .mime_str(content_type)
+                .map_err(|_| ForgejoError::InvalidReleaseAssetOptions)?;
+        }
+        let response = self
+            .http
+            .post(url)
+            .header(reqwest::header::AUTHORIZATION, format!("token {token}"))
+            .query(&[("name", options.name.trim())])
+            .multipart(reqwest::multipart::Form::new().part("attachment", part))
+            .send()
+            .await
+            .map_err(|err| ForgejoError::Request(err.to_string()))?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            return Err(ForgejoError::Api { status, body });
+        }
+        let asset = response
+            .json::<ForgejoReleaseAsset>()
+            .await
+            .map_err(|err| ForgejoError::Request(err.to_string()))?;
+        Ok((
+            ReleaseAssetSummary {
+                resource_uri: format!(
+                    "forgejo://release-asset/{}/{}/{}/{}",
+                    target.repository.owner, target.repository.repo, target.number, asset.id
+                ),
+                id: asset.id,
+                name: asset.name,
+                size: asset.size,
+                browser_download_url: asset.browser_download_url,
+                created_at: asset.created_at,
+                download_count: asset.download_count,
+            },
+            status.as_u16(),
+        ))
+    }
+
     pub async fn list_notifications(
         &self,
         token: &str,
@@ -3407,6 +3500,28 @@ impl CreateReleaseOptions {
             value["hide_archive_links"] = serde_json::json!(hide_archive_links);
         }
         value
+    }
+}
+
+impl UploadReleaseAssetOptions {
+    pub fn from_body(body: Option<&str>) -> Result<Self, ForgejoError> {
+        let Some(body) = body.map(str::trim).filter(|body| !body.is_empty()) else {
+            return Err(ForgejoError::MissingReleaseAssetFields);
+        };
+        let options: Self =
+            serde_json::from_str(body).map_err(|_| ForgejoError::InvalidReleaseAssetOptions)?;
+        options.validate()?;
+        Ok(options)
+    }
+
+    fn validate(&self) -> Result<(), ForgejoError> {
+        if self.name.trim().is_empty()
+            || self.staging_id.trim().is_empty()
+            || self.content_sha256.trim().is_empty()
+        {
+            return Err(ForgejoError::MissingReleaseAssetFields);
+        }
+        Ok(())
     }
 }
 
@@ -6573,6 +6688,20 @@ mod tests {
         assert!(CreateReleaseOptions::from_body(Some("not json")).is_err());
         assert!(CreateReleaseOptions::from_body(Some(r#"{"name":"missing tag"}"#)).is_err());
         assert!(CreateReleaseOptions::from_body(None).is_err());
+    }
+
+    #[test]
+    fn parses_hash_bound_release_asset_options() {
+        let options = UploadReleaseAssetOptions::from_body(Some(
+            r#"{"name":"punch.tar.zst","staging_id":"0199-test","content_sha256":"abc123","content_type":"application/zstd"}"#,
+        ))
+        .unwrap();
+
+        assert_eq!(options.name, "punch.tar.zst");
+        assert_eq!(options.staging_id, "0199-test");
+        assert_eq!(options.content_sha256, "abc123");
+        assert!(UploadReleaseAssetOptions::from_body(Some("{}")).is_err());
+        assert!(UploadReleaseAssetOptions::from_body(None).is_err());
     }
 
     #[test]
