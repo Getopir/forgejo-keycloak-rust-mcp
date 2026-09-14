@@ -44,6 +44,9 @@ SEMANTIC_OVERLAY = {
     ("GET", "/repos/{owner}/{repo}/pulls/{index}.{diffType}"): "get_pull_request_diff",
     ("GET", "/repos/{owner}/{repo}/releases"): "list_releases",
     ("GET", "/repos/{owner}/{repo}/actions/runs"): "list_action_runs",
+    ("GET", "/repos/{owner}/{repo}/actions/runs/{run_id}/artifacts"): "list_action_run_artifacts",
+    ("GET", "/repos/{owner}/{repo}/actions/artifacts/{artifact_id}"): "list_action_run_artifacts",
+    ("GET", "/repos/{owner}/{repo}/actions/artifacts/{artifact_id}/zip"): "list_action_run_artifacts",
     ("POST", "/repos/{owner}/{repo}/releases"): "create_release",
     ("GET", "/repos/{owner}/{repo}/wiki/pages"): "list_wiki_pages",
     ("GET", "/repos/{owner}/{repo}/wiki/page/{pageName}"): "get_wiki_page",
@@ -206,7 +209,7 @@ def main() -> None:
             f"| `{row['method']}` | `{row['path']}` | `{row['operation_id']}` | `{row['risk']}` | `{row['target_type']}` |"
         )
 
-    REPORT_PATH.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    REPORT_PATH.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
     print(f"wrote {REPORT_PATH.relative_to(ROOT)} from {len(rows)} operations")
 
 

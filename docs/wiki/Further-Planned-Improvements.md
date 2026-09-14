@@ -58,8 +58,7 @@ release.
 | Add a bounded `list_action_run_jobs` read operation. | Remaining |
 | Add a bounded `get_action_job_logs` read operation with output limits. | Remaining |
 | Add a bounded `get_action_run_logs` read operation with output limits. | Remaining |
-| Add a bounded `list_action_artifacts` read operation. | Remaining |
-| Add a bounded `download_action_artifact` operation with size limits. | Remaining |
+| Add bounded action-run artifact metadata and credential-safe streamed downloads. | Complete in `4.3.0` |
 | Add an approval-gated `cancel_action_run` operation. | Remaining |
 | Add a bounded `get_repository_branch` read operation. | Remaining |
 | Add a bounded `list_repository_commits` read operation. | Remaining |

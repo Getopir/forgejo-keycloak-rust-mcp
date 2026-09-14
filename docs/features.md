@@ -31,8 +31,8 @@ listening and exposes the required and verified versions in `/health`.
 ## Forgejo Principal Mapping
 
 - Maps immutable Keycloak `(issuer, subject)` identity to a Forgejo principal.
-- Provides bounded required-check, pull-request-check, repository-file, and
-  action-run reads plus mapped-identity PR, reviewer, repository-content,
+- Provides bounded required-check, pull-request-check, repository-file,
+  action-run, and action-artifact reads plus credential-safe artifact streaming and mapped-identity PR, reviewer, repository-content,
   feature-branch deletion, and repository-lifecycle writes.
 - Rejects unknown, disabled, duplicate, or malformed mappings.
 - Reads mapped Forgejo API tokens from runtime environment variables only.

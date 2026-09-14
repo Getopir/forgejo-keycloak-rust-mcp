@@ -19,6 +19,7 @@
 | `--trusted-full-name-header` | `FORGEJO_MCPD_TRUSTED_FULL_NAME_HEADER` | No | Optional trusted reverse-proxy full-name header generated from the mapping. |
 | `--max-page-limit` | `FORGEJO_MCPD_MAX_PAGE_LIMIT` | No | Maximum item count for list-style Phase 2 responses. Defaults to `50`. |
 | `--max-diff-bytes` | `FORGEJO_MCPD_MAX_DIFF_BYTES` | No | Maximum UTF-8 bytes returned by `get_pull_request_diff`. Defaults to `65536`. |
+| `--max-artifact-bytes` | `FORGEJO_MCPD_MAX_ARTIFACT_BYTES` | No | Maximum declared and streamed bytes for one action artifact download. Defaults to `2147483648`; zero is rejected at startup. |
 | `--approval-store` | `FORGEJO_MCPD_APPROVAL_STORE` | No | Path to an append-only JSONL file for short-lived approval records. Required to validate approval IDs for high-risk gates. |
 | `--audit-log` | `FORGEJO_MCPD_AUDIT_LOG` | No | Path to an append-only JSONL file that receives structured audit events. |
 | `--approval-ttl-seconds` | `FORGEJO_MCPD_APPROVAL_TTL_SECONDS` | No | Approval lifetime in seconds. Defaults to `900`. |
@@ -172,6 +173,8 @@ Forgejo reverse-proxy authentication can read trusted user, email, and full-name
 ## Pagination
 
 List-style tools accept `limit` and `cursor` request fields. The gateway treats `cursor` as an opaque page token and caps `limit` at `FORGEJO_MCPD_MAX_PAGE_LIMIT`.
+
+Action artifact downloads use the URL returned by `list_action_run_artifacts` and require the same Keycloak bearer token as MCP. The gateway resolves the mapped Forgejo identity internally, verifies that the artifact belongs to the requested run, rejects expired or oversized artifacts before streaming, and aborts a stream that crosses `FORGEJO_MCPD_MAX_ARTIFACT_BYTES`. `FORGEJO_MCPD_FORGEJO_REQUEST_TIMEOUT_SECONDS` is an inactivity timeout between artifact response reads rather than a deadline for the complete archive, so an active large transfer may safely run longer. The downstream Forgejo credential never appears in the URL, response, or audit record.
 
 Example:
 

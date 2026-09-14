@@ -67,6 +67,7 @@ The endpoint validates the token and evaluates policy for these registered opera
 - `get_pull_request_diff`
 - `get_pr_checks`
 - `list_action_runs`
+- `list_action_run_artifacts`
 - `list_releases`
 - `list_notifications`
 - `list_wiki_pages`
@@ -145,6 +146,8 @@ Capability discovery:
 - `GET /capabilities` lists registered operation names, required scopes, risk classes, and approval requirements.
 
 List operations accept `limit` and `cursor`. The server caps `limit` with `FORGEJO_MCPD_MAX_PAGE_LIMIT` and returns `next_cursor` when another page may exist.
+
+`list_action_run_artifacts` uses `owner/repository#run_id` and returns metadata plus a gateway download URL. A download repeats Keycloak authentication, `forgejo:repo:read`, principal mapping, Forgejo repository authorization, run ownership, expiry, and configured byte-limit checks. Artifact bytes travel over the authenticated HTTP response rather than through MCP or model context.
 
 Resource summaries include stable `forgejo://...` resource URIs. Examples:
 

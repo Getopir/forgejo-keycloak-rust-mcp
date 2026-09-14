@@ -14,6 +14,7 @@ pub const REQUIRED_FORGEJO_VERSION: &str = "16.0.0";
 pub struct ForgejoClient {
     base_url: String,
     http: reqwest::Client,
+    artifact_http: reqwest::Client,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -826,6 +827,49 @@ pub struct ActionRunPage {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+struct ForgejoActionArtifact {
+    id: u64,
+    run_id: u64,
+    name: String,
+    size_in_bytes: u64,
+    #[serde(default)]
+    expired: bool,
+    #[serde(default)]
+    created_at: Option<String>,
+    #[serde(default)]
+    expires_at: Option<String>,
+    #[serde(default)]
+    updated_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ActionArtifactSummary {
+    pub resource_uri: String,
+    pub id: u64,
+    pub run_id: u64,
+    pub name: String,
+    pub size_in_bytes: u64,
+    pub expired: bool,
+    pub created_at: Option<String>,
+    pub expires_at: Option<String>,
+    pub updated_at: Option<String>,
+    pub download_url: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ActionArtifactPage {
+    pub items: Vec<ActionArtifactSummary>,
+    pub limit: u32,
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Debug)]
+pub struct ActionArtifactDownload {
+    pub response: reqwest::Response,
+    pub size_in_bytes: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 struct ForgejoPullRequestReview {
     id: i64,
     state: Option<String>,
@@ -1144,6 +1188,14 @@ pub enum ForgejoError {
         "action-run status must be unknown, waiting, running, success, failure, cancelled, skipped, or blocked"
     )]
     InvalidActionRunStatus,
+    #[error("action run and artifact IDs must be positive integers")]
+    InvalidArtifactId,
+    #[error("artifact does not belong to the requested action run")]
+    ArtifactNotInRun,
+    #[error("artifact has expired")]
+    ArtifactExpired,
+    #[error("artifact exceeds the configured {limit}-byte download limit")]
+    ArtifactTooLarge { limit: u64 },
     #[error("branch options body must be JSON")]
     InvalidBranchOptions,
     #[error("new_branch_name is required and must be a valid branch name")]
@@ -1247,9 +1299,16 @@ impl ForgejoClient {
             .timeout(request_timeout)
             .build()
             .map_err(|err| ForgejoError::Request(err.to_string()))?;
+        let artifact_http = reqwest::Client::builder()
+            .connect_timeout(connect_timeout)
+            .read_timeout(request_timeout)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|err| ForgejoError::Request(err.to_string()))?;
         Ok(Self {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             http,
+            artifact_http,
         })
     }
 
@@ -1921,6 +1980,124 @@ impl ForgejoClient {
             },
             forgejo_status,
         ))
+    }
+
+    pub async fn list_action_run_artifacts(
+        &self,
+        token: &str,
+        target: &NumberedTarget,
+        page: PageRequest,
+        gateway_base_url: &str,
+    ) -> Result<(ActionArtifactPage, u16), ForgejoError> {
+        let url = format!(
+            "{}/api/v1/repos/{}/{}/actions/runs/{}/artifacts",
+            self.base_url, target.repository.owner, target.repository.repo, target.number
+        );
+        let (artifacts, status) = self
+            .get_json_bounded::<Vec<ForgejoActionArtifact>>(
+                token,
+                url,
+                &page.query(),
+                Self::MAX_STATUS_RESPONSE_BYTES,
+            )
+            .await?;
+        let returned_count = artifacts.len();
+        let next_cursor = (returned_count == page.limit as usize)
+            .then(|| page.page.saturating_add(1).to_string());
+        let base = gateway_base_url.trim_end_matches('/');
+        let items = artifacts
+            .into_iter()
+            .take(page.limit as usize)
+            .map(|artifact| ActionArtifactSummary {
+                resource_uri: format!(
+                    "forgejo://action-artifact/{}/{}/{}",
+                    target.repository.owner, target.repository.repo, artifact.id
+                ),
+                id: artifact.id,
+                run_id: artifact.run_id,
+                name: bounded_string(artifact.name, 512),
+                size_in_bytes: artifact.size_in_bytes,
+                expired: artifact.expired,
+                created_at: artifact.created_at.map(|value| bounded_string(value, 64)),
+                expires_at: artifact.expires_at.map(|value| bounded_string(value, 64)),
+                updated_at: artifact.updated_at.map(|value| bounded_string(value, 64)),
+                download_url: format!(
+                    "{base}/artifacts/{}/{}/{}/{}",
+                    target.repository.owner, target.repository.repo, target.number, artifact.id
+                ),
+            })
+            .collect();
+        Ok((
+            ActionArtifactPage {
+                items,
+                limit: page.limit,
+                next_cursor,
+            },
+            status,
+        ))
+    }
+
+    pub async fn open_action_artifact(
+        &self,
+        token: &str,
+        repository: &RepositoryTarget,
+        run_id: u64,
+        artifact_id: u64,
+        max_bytes: u64,
+    ) -> Result<ActionArtifactDownload, ForgejoError> {
+        if run_id == 0 || artifact_id == 0 {
+            return Err(ForgejoError::InvalidArtifactId);
+        }
+        let metadata_url = format!(
+            "{}/api/v1/repos/{}/{}/actions/artifacts/{artifact_id}",
+            self.base_url, repository.owner, repository.repo
+        );
+        let (artifact, _) = self
+            .get_json_bounded::<ForgejoActionArtifact>(
+                token,
+                metadata_url,
+                &[],
+                Self::MAX_STATUS_RESPONSE_BYTES,
+            )
+            .await?;
+        if artifact.run_id != run_id || artifact.id != artifact_id {
+            return Err(ForgejoError::ArtifactNotInRun);
+        }
+        if artifact.expired {
+            return Err(ForgejoError::ArtifactExpired);
+        }
+        if artifact.size_in_bytes > max_bytes {
+            return Err(ForgejoError::ArtifactTooLarge { limit: max_bytes });
+        }
+        let url = format!(
+            "{}/api/v1/repos/{}/{}/actions/artifacts/{artifact_id}/zip",
+            self.base_url, repository.owner, repository.repo
+        );
+        let response = self
+            .artifact_http
+            .get(url)
+            .header(reqwest::header::AUTHORIZATION, format!("token {token}"))
+            .send()
+            .await
+            .map_err(|err| ForgejoError::Request(err.to_string()))?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = read_bounded_body(response, 4096).await?;
+            return Err(ForgejoError::Api {
+                status,
+                body: bounded_utf8(&body, 4096),
+            });
+        }
+        if response
+            .content_length()
+            .is_some_and(|content_length| content_length > max_bytes)
+        {
+            return Err(ForgejoError::ArtifactTooLarge { limit: max_bytes });
+        }
+        Ok(ActionArtifactDownload {
+            response,
+            size_in_bytes: artifact.size_in_bytes,
+        })
     }
 
     pub async fn create_issue(
@@ -3802,7 +3979,10 @@ impl RepositoryTarget {
         let mut parts = value.split('/');
         let owner = parts.next().unwrap_or_default().trim();
         let repo = parts.next().unwrap_or_default().trim();
-        if owner.is_empty() || repo.is_empty() || parts.next().is_some() {
+        if !valid_repository_segment(owner)
+            || !valid_repository_segment(repo)
+            || parts.next().is_some()
+        {
             return Err(ForgejoError::InvalidTarget);
         }
         Ok(Self {
@@ -3818,6 +3998,16 @@ impl RepositoryTarget {
     pub fn full_name(&self) -> String {
         format!("{}/{}", self.owner, self.repo)
     }
+}
+
+fn valid_repository_segment(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 255
+        && value != "."
+        && value != ".."
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
 }
 
 impl BranchTarget {
@@ -6430,6 +6620,140 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn action_artifact_list_returns_bounded_metadata_and_gateway_urls() {
+        let response = serde_json::json!([{
+            "id": 91,
+            "run_id": 44,
+            "name": "punch-linux-deadbeef",
+            "size_in_bytes": 1234,
+            "expired": false,
+            "created_at": "2026-09-15T00:00:00Z",
+            "archive_download_url": "https://forgejo.example/secret-upstream-url"
+        }])
+        .to_string();
+        let (address, server) = spawn_json_sequence(vec![("200 OK", response)]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let target = NumberedTarget::parse("rawholding/example#44").unwrap();
+
+        let (page, status) = client
+            .list_action_run_artifacts(
+                "credential-must-not-escape",
+                &target,
+                PageRequest { page: 1, limit: 10 },
+                "https://mcp.example",
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(status, 200);
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].id, 91);
+        assert_eq!(page.items[0].run_id, 44);
+        assert_eq!(
+            page.items[0].download_url,
+            "https://mcp.example/artifacts/rawholding/example/44/91"
+        );
+        let serialized = serde_json::to_string(&page).unwrap();
+        assert!(!serialized.contains("credential-must-not-escape"));
+        assert!(!serialized.contains("secret-upstream-url"));
+        assert_eq!(
+            server.join().unwrap(),
+            vec![
+                "GET /api/v1/repos/rawholding/example/actions/runs/44/artifacts?page=1&limit=10 HTTP/1.1\r\n"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn artifact_download_rejects_metadata_over_the_configured_limit() {
+        let response = serde_json::json!({
+            "id": 91,
+            "run_id": 44,
+            "name": "punch-linux-deadbeef",
+            "size_in_bytes": 4097,
+            "expired": false
+        })
+        .to_string();
+        let (address, server) = spawn_json_sequence(vec![("200 OK", response)]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let repository = RepositoryTarget::parse("rawholding/example").unwrap();
+
+        let error = client
+            .open_action_artifact("token", &repository, 44, 91, 4096)
+            .await
+            .unwrap_err();
+
+        assert!(matches!(
+            error,
+            ForgejoError::ArtifactTooLarge { limit: 4096 }
+        ));
+        assert_eq!(server.join().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn artifact_download_uses_run_bound_metadata_before_streaming_the_archive() {
+        let metadata = serde_json::json!({
+            "id": 91,
+            "run_id": 44,
+            "name": "punch-linux-deadbeef",
+            "size_in_bytes": 8,
+            "expired": false
+        })
+        .to_string();
+        let (address, server) = spawn_json_sequence(vec![
+            ("200 OK", metadata),
+            ("200 OK", "12345678".to_string()),
+        ]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let repository = RepositoryTarget::parse("rawholding/example").unwrap();
+
+        let download = client
+            .open_action_artifact("token", &repository, 44, 91, 8)
+            .await
+            .unwrap();
+        assert_eq!(download.size_in_bytes, 8);
+        assert_eq!(
+            download.response.bytes().await.unwrap().as_ref(),
+            b"12345678"
+        );
+        assert_eq!(
+            server.join().unwrap(),
+            vec![
+                "GET /api/v1/repos/rawholding/example/actions/artifacts/91 HTTP/1.1\r\n",
+                "GET /api/v1/repos/rawholding/example/actions/artifacts/91/zip HTTP/1.1\r\n",
+            ]
+        );
+    }
+
+    #[test]
+    fn repository_segments_reject_path_traversal_and_encoded_separators() {
+        for target in [
+            "../repo",
+            "owner/..",
+            "owner/repo/extra",
+            "owner%2Frepo/name",
+            "owner/name%2Fextra",
+        ] {
+            assert!(RepositoryTarget::parse(target).is_err(), "{target}");
+        }
     }
 
     #[tokio::test]

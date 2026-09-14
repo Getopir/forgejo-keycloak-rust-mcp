@@ -23,7 +23,7 @@ Clean-room Rust MCP gateway for Forgejo with Keycloak identity and Forgejo ACL e
 | `3.x` starting with `3.0.1` | Stable Forgejo `16.0.x` patch releases |
 | `4.x` starting with `4.0.0` | Stable Forgejo `16.0.x`; MCP `2026-07-28` with bounded `2025-03-26` compatibility |
 
-Version `4.0.0` makes final MCP `2026-07-28` the primary stateless protocol,
+Version `4.3.0` adds bounded action-run artifact metadata and an authenticated gateway download stream that never exposes the mapped Forgejo credential or artifact bytes through MCP. Version `4.0.0` makes final MCP `2026-07-28` the primary stateless protocol,
 adds `server/discover` and Streamable HTTP metadata validation, and retains the
 existing `2025-03-26` initialization profile for migration compatibility.
 Version `3.0.1` accepts stable Forgejo `16.0.x` security and bug-fix patches.
@@ -63,7 +63,7 @@ This project does not copy or translate GPL implementation code from other Forge
 
 ## Current Scope
 
-`4.2.0` adds bounded staged release-asset upload and removes second-principal approval from ordinary feature-branch, pull-request, wiki, and release work while retaining Forgejo ACLs and protected-branch review. `4.1.0` adds bounded repository branch listing. `4.0.0` adds the stateless MCP `2026-07-28` protocol boundary to the governed
+`4.3.0` adds bounded action-run artifact discovery and credential-safe streaming downloads. `4.2.0` adds bounded staged release-asset upload and removes second-principal approval from ordinary feature-branch, pull-request, wiki, and release work while retaining Forgejo ACLs and protected-branch review. `4.1.0` adds bounded repository branch listing. `4.0.0` adds the stateless MCP `2026-07-28` protocol boundary to the governed
 end-to-end source workflow. The stable release line
 includes:
 
@@ -85,6 +85,7 @@ includes:
 - Lists bounded branch summaries for one typed repository target with server-capped pagination.
 - Creates one validated branch from a named existing branch through the mapped principal.
 - Reads bounded required checks, pull-request checks, repository files, and action runs.
+- Lists bounded metadata for one action run's artifacts and returns gateway URLs whose downloads repeat Keycloak, scope, principal-map, Forgejo ACL, and byte-limit enforcement.
 - Creates and updates repository files as mapped-identity server-side commits.
 - Updates pull requests and requests reviewers through the mapped identity.
 - Deletes non-default feature branches through mapped identity; repository updates, repository deletion, and branch-protection changes retain exact-payload approval.
@@ -182,6 +183,7 @@ export FORGEJO_MCPD_TLS=true
 export FORGEJO_MCPD_FORGEJO_URL=https://forgejo.example.org
 export FORGEJO_MCPD_FORGEJO_CONNECT_TIMEOUT_SECONDS=5
 export FORGEJO_MCPD_FORGEJO_REQUEST_TIMEOUT_SECONDS=30
+export FORGEJO_MCPD_MAX_ARTIFACT_BYTES=2147483648
 export FORGEJO_MCPD_BIND=127.0.0.1:7080
 export FORGEJO_MCPD_APPROVAL_STORE=/var/lib/forgejo-mcpd/approvals.jsonl
 forgejo-keycloak-rust-mcpd
@@ -193,6 +195,7 @@ forgejo-keycloak-rust-mcpd
 - `GET /.well-known/oauth-protected-resource`
 - `GET /.well-known/oauth-protected-resource/mcp`
 - `GET /capabilities`
+- `GET /artifacts/{owner}/{repo}/{run_id}/{artifact_id}`
 - `POST /mcp`
 
 `POST /mcp` requires `Authorization: Bearer <keycloak access token>`. Its
@@ -249,6 +252,7 @@ curl -sS \
 - [Promotion Checklist](docs/promotion/README.md)
 - [Release Notes 4.0.0](docs/release-notes/4.0.0.md)
 - [Release Notes 4.2.0](docs/release-notes/4.2.0.md)
+- [Release Notes 4.3.0](docs/release-notes/4.3.0.md)
 - [Release Notes 4.1.0](docs/release-notes/4.1.0.md)
 - [Release Notes 3.0.0](docs/release-notes/3.0.0.md)
 - [Release Notes 2.2.1](docs/release-notes/2.2.1.md)

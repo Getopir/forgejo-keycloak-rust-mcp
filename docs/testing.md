@@ -55,14 +55,16 @@ For a configured `2.x` deployment, `/health` must report required version
 `16.0.0` and the verified Forgejo version. Startup must fail before listening
 when `/api/v1/version` reports an older, newer, prerelease, malformed, or
 unreachable contract. Unit tests also assert that all existing semantic
-operations remain mapped to the pinned Forgejo 16 document while all 15 new
-upstream endpoints remain disabled.
+operations remain mapped to the pinned Forgejo 16 document. Three reviewed
+action-artifact read endpoints are enabled; the other new upstream endpoints remain disabled.
 
 The `2.1.0` branch-status tests additionally cover typed and malformed targets,
 unknown and inapplicable request fields, scope denial, approval-free policy,
 encoded branch names, successful two-request readback, downstream failure,
 request timeout inheritance, 64 KiB and 256 KiB downstream byte caps, 50-item
 context/status caps, and bounded UTF-8 string fields.
+
+The `4.3.0` artifact tests cover repository-read scope, Keycloak authentication, path and ID validation, bounded metadata, omission of upstream URLs and credentials, declared oversize rejection, and mid-stream byte-cap termination.
 
 Unauthenticated `/mcp` requests should return `401`:
 
@@ -81,6 +83,7 @@ With a valid token, test these operation decisions:
 | `gateway_probe` | no `forgejo:repo:read` | `403 allowed=false` |
 | `get_branch_status` | `forgejo:repo:read` | `200 allowed=true approval_required=false` |
 | `list_repository_branches` | `forgejo:repo:read` | `200 allowed=true approval_required=false` |
+| `list_action_run_artifacts` | `forgejo:repo:read` | `200 allowed=true approval_required=false`; returned metadata contains gateway URLs only |
 | `get_branch_status` | no `forgejo:repo:read` | `403 allowed=false` before Forgejo access |
 | `submit_pull_request_review` with `COMMENT` or `REQUEST_CHANGES` | `forgejo:pr:write` | `200 allowed=true approval_required=false` |
 | `submit_pull_request_review` with `APPROVED` | only `forgejo:pr:write` | `403 allowed=false`; approval authority is not implied |

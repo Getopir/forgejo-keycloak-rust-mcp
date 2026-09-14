@@ -8,6 +8,8 @@ Configure the daemon with these values:
 - Public MCP resource URL.
 - Optional HTTPS guard: `--tls`, `--ssl`, or `FORGEJO_MCPD_TLS=true`.
 - Bounded PR review output: `FORGEJO_MCPD_MAX_DIFF_BYTES` caps `get_pull_request_diff` text at 65536 bytes by default.
+- Bounded artifact transfer: `FORGEJO_MCPD_MAX_ARTIFACT_BYTES` caps both declared and streamed action artifact bytes at 2147483648 by default and must be positive.
+- Artifact stream timeout: `FORGEJO_MCPD_FORGEJO_REQUEST_TIMEOUT_SECONDS` limits inactivity between response reads, not the total duration of an active artifact download.
 - Listen address.
 - Forgejo base URL for Forgejo-backed tools.
 - Forgejo connect and total request timeouts, defaulting to 5 and 30 seconds.

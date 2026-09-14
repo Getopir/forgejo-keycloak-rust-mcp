@@ -269,6 +269,7 @@ Resource summaries include `resource_uri` values. Current forms are:
 | `get_pull_request_diff` | `forgejo:pr:read` | Read private | No | Reads pull-request metadata, bounded changed-file summaries, and diff text for `owner/repository#number`. `limit` caps returned changed files at the server maximum; `FORGEJO_MCPD_MAX_DIFF_BYTES` caps diff text. |
 | `get_pr_checks` | `forgejo:pr:read` | Read private | No | Returns at most 50 bounded check summaries for the PR head SHA. |
 | `list_action_runs` | `forgejo:repo:read` | Read private | No | Lists at most 50 bounded action-run summaries with pagination and an optional status filter. |
+| `list_action_run_artifacts` | `forgejo:repo:read` | Read private | No | Lists bounded metadata for `owner/repository#run_id`; each item contains a gateway download URL, never an upstream URL or credential. |
 | `list_releases` | `forgejo:release:read` | Read private | No | Lists bounded release summaries for `owner/repository`. |
 | `list_notifications` | `forgejo:notification:read` | Read private | No | Lists bounded notification summaries for the mapped Forgejo principal. |
 | `list_wiki_pages` | `forgejo:wiki:read` | Read private | No | Lists bounded wiki page metadata for `owner/repository`. |
@@ -317,6 +318,8 @@ List tools accept:
 - `limit`: optional item limit, capped by `FORGEJO_MCPD_MAX_PAGE_LIMIT`
 - `cursor`: optional page token returned as `next_cursor`
 - `state`: optional Forgejo state or notification status filter where the endpoint supports it
+
+`list_action_run_artifacts` accepts `target`, `limit`, and `cursor`. Download the selected artifact from its returned `/artifacts/{owner}/{repo}/{run_id}/{artifact_id}` URL with the caller's Keycloak bearer token. Downloads are not MCP results: the gateway streams bytes directly from Forgejo while enforcing repository ACLs and `FORGEJO_MCPD_MAX_ARTIFACT_BYTES` before and during transfer.
 
 Examples:
 
