@@ -143,3 +143,9 @@ export ACCESS_JWT="<keycloak-access-token-from-your-token-broker>"
 forgejo-mcpctl repository-metadata forgejo://repository/GetOpir/forgejo-keycloak-rust-mcp
 forgejo-mcpctl repository-issues GetOpir/forgejo-keycloak-rust-mcp --state open --limit 25
 ```
+
+## Reverse Proxy Routes
+
+The public reverse proxy must send the exact MCP endpoint, protected-resource metadata, capability metadata, and every `/artifacts/` request to the gateway bind. Install `deploy/nginx/forgejo-mcp-locations.conf` and include it inside the TLS `server` block before the general Forgejo `location /` route.
+
+After each gateway or reverse-proxy deployment, run `nginx -t`, reload nginx, and verify one complete artifact download with a mapped Keycloak identity. A request without a bearer token must be rejected by the gateway. An authenticated request must stream the archive, and the archive's checksum manifest must match its release tarball.
