@@ -2,7 +2,7 @@
 
 [package]
 name = "forgejo-keycloak-rust-mcp"
-version = "4.2.0"
+version = "4.3.0"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
@@ -28,9 +28,10 @@ audit = { package = "forgejo-keycloak-mcp-audit", path = "../audit", version = "
 axum.workspace = true
 base64.workspace = true
 flate2.workspace = true
+futures-util.workspace = true
 clap.workspace = true
 identity = { package = "forgejo-keycloak-mcp-identity", path = "../identity", version = "4.0.6" }
-policy = { package = "forgejo-keycloak-mcp-policy", path = "../policy", version = "4.2.0" }
+policy = { package = "forgejo-keycloak-mcp-policy", path = "../policy", version = "4.3.0" }
 reqwest.workspace = true
 semver.workspace = true
 serde.workspace = true

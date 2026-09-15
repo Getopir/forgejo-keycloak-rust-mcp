@@ -327,6 +327,20 @@ impl OperationRegistry {
                 description: "List a bounded page of repository action-run summaries through mapped Forgejo identity.",
             },
             Operation {
+                name: "list_action_run_artifacts",
+                scope: "forgejo:repo:read",
+                risk: RiskClass::ReadPrivate,
+                approval_required: false,
+                description: "List bounded artifact metadata for one action run and return credential-safe gateway download URLs.",
+            },
+            Operation {
+                name: "download_action_artifact",
+                scope: "forgejo:repo:read",
+                risk: RiskClass::ReadPrivate,
+                approval_required: false,
+                description: "Stream one identified action artifact through the authenticated gateway HTTP endpoint.",
+            },
+            Operation {
                 name: "list_wiki_pages",
                 scope: "forgejo:wiki:read",
                 risk: RiskClass::ReadPrivate,
@@ -767,6 +781,15 @@ fn semantic_operation(method: &str, path: &str) -> Option<&'static str> {
         ("GET", "/repos/{owner}/{repo}/pulls/{index}.{diffType}") => Some("get_pull_request_diff"),
         ("GET", "/repos/{owner}/{repo}/releases") => Some("list_releases"),
         ("GET", "/repos/{owner}/{repo}/actions/runs") => Some("list_action_runs"),
+        ("GET", "/repos/{owner}/{repo}/actions/runs/{run_id}/artifacts") => {
+            Some("list_action_run_artifacts")
+        }
+        ("GET", "/repos/{owner}/{repo}/actions/artifacts/{artifact_id}") => {
+            Some("download_action_artifact")
+        }
+        ("GET", "/repos/{owner}/{repo}/actions/artifacts/{artifact_id}/zip") => {
+            Some("download_action_artifact")
+        }
         ("POST", "/repos/{owner}/{repo}/releases") => Some("create_release"),
         ("POST", "/repos/{owner}/{repo}/releases/{id}/assets") => Some("upload_release_asset"),
         ("GET", "/repos/{owner}/{repo}/wiki/pages") => Some("list_wiki_pages"),
@@ -888,6 +911,31 @@ mod tests {
     }
 
     #[test]
+    fn action_artifact_reads_require_repository_read_scope_without_approval() {
+        let registry = OperationRegistry::current();
+        for operation_name in ["list_action_run_artifacts", "download_action_artifact"] {
+            let operation = registry.operation(operation_name).unwrap();
+            assert_eq!(operation.scope, "forgejo:repo:read");
+            assert!(!operation.approval_required);
+            assert!(
+                !registry
+                    .decide(operation_name, &BTreeSet::new())
+                    .unwrap()
+                    .allowed
+            );
+            assert!(
+                registry
+                    .decide(
+                        operation_name,
+                        &BTreeSet::from(["forgejo:repo:read".to_string()]),
+                    )
+                    .unwrap()
+                    .allowed
+            );
+        }
+    }
+
+    #[test]
     fn pinned_forgejo_api_catalog_classifies_every_operation() {
         let catalog = ForgejoApiCatalog::current().unwrap();
         assert_eq!(catalog.source_version, "16.0.0");
@@ -902,7 +950,7 @@ mod tests {
     }
 
     #[test]
-    fn forgejo_16_refresh_endpoints_remain_disabled() {
+    fn forgejo_16_refresh_endpoints_are_disabled_except_reviewed_artifact_reads() {
         let catalog = ForgejoApiCatalog::current().unwrap();
         let added = [
             ("GET", "/actions/run"),
@@ -941,8 +989,27 @@ mod tests {
                 .iter()
                 .find(|endpoint| endpoint.method == method && endpoint.path == path)
                 .unwrap_or_else(|| panic!("missing reviewed Forgejo 16 endpoint: {method} {path}"));
-            assert_eq!(endpoint.exposure, EndpointExposure::Disabled);
-            assert!(endpoint.semantic_operation.is_none());
+            if path == "/repos/{owner}/{repo}/actions/runs/{run_id}/artifacts" && method == "GET" {
+                assert_eq!(endpoint.exposure, EndpointExposure::SemanticOverlay);
+                assert_eq!(
+                    endpoint.semantic_operation.as_deref(),
+                    Some("list_action_run_artifacts")
+                );
+            } else if matches!(
+                path,
+                "/repos/{owner}/{repo}/actions/artifacts/{artifact_id}"
+                    | "/repos/{owner}/{repo}/actions/artifacts/{artifact_id}/zip"
+            ) && method == "GET"
+            {
+                assert_eq!(endpoint.exposure, EndpointExposure::SemanticOverlay);
+                assert_eq!(
+                    endpoint.semantic_operation.as_deref(),
+                    Some("download_action_artifact")
+                );
+            } else {
+                assert_eq!(endpoint.exposure, EndpointExposure::Disabled);
+                assert!(endpoint.semantic_operation.is_none());
+            }
             approval_required += usize::from(endpoint.approval_required);
         }
         assert_eq!(approval_required, 7);
@@ -956,7 +1023,7 @@ mod tests {
             .iter()
             .filter(|endpoint| endpoint.exposure == EndpointExposure::SemanticOverlay)
             .count();
-        assert_eq!(semantic, 34);
+        assert_eq!(semantic, 37);
         assert!(
             catalog
                 .endpoints
@@ -1058,11 +1125,13 @@ mod tests {
             "create_wiki_page",
             "delete_branch",
             "delete_repository",
+            "download_action_artifact",
             "get_pull_request_diff",
             "get_repository_file",
             "get_branch_status",
             "get_wiki_page",
             "list_notifications",
+            "list_action_run_artifacts",
             "list_action_runs",
             "list_pull_request_reviews",
             "list_pull_requests",

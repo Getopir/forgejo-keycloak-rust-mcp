@@ -3,7 +3,7 @@
 Clean-room Rust MCP gateway for Forgejo with Keycloak identity and Forgejo ACL
 enforcement.
 
-Release `4.0.0` implements final stateless MCP `2026-07-28`, including
+Release `4.3.0` adds bounded action artifact metadata and Keycloak-authenticated HTTP streaming without exposing Forgejo credentials or binary payloads through MCP. The stream uses an artifact-specific policy and audit target, sends a private non-cacheable response, and emits one terminal audit record at EOF, stream failure, byte-cap termination, or client drop. Release `4.0.0` implements final stateless MCP `2026-07-28`, including
 `server/discover`, per-request protocol metadata, Streamable HTTP routing-header
 validation, private scope-aware discovery caching, and bounded legacy
 `2025-03-26` initialization compatibility.

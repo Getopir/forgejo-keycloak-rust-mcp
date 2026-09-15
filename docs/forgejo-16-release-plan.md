@@ -74,8 +74,7 @@ Every new operation must satisfy all of these requirements before release:
 | `2.7.0` | Open before work starts | Add bounded `list_action_run_jobs` | Read; no approval |
 | `2.8.0` | Open before work starts | Add bounded `get_action_job_logs` | Read; no approval; byte limit |
 | `2.9.0` | Open before work starts | Add bounded `get_action_run_logs` | Read; no approval; byte limit |
-| `2.10.0` | Open before work starts | Add bounded `list_action_artifacts` | Read; no approval |
-| `2.11.0` | Open before work starts | Add bounded `download_action_artifact` | Read; no approval; size and content limits |
+| `4.3.0` | Complete | Add bounded action-run artifact metadata and credential-safe streamed downloads | Read; no approval; Keycloak, Forgejo ACL, and byte limits |
 | `2.12.0` | Open before work starts | Add `cancel_action_run` | Exact-payload approval |
 | `2.13.0` | Open before work starts | Add bounded `get_repository_branch` | Read; no approval |
 | `2.14.0` | Open before work starts | Add bounded `list_repository_commits` | Read; no approval |
