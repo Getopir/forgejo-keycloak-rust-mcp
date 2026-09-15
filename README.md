@@ -198,6 +198,8 @@ forgejo-keycloak-rust-mcpd
 - `GET /artifacts/{owner}/{repo}/{run_id}/{artifact_id}`
 - `POST /mcp`
 
+The artifact endpoint authorizes and audits `download_action_artifact` against an artifact-specific `forgejo://action-artifact/{owner}/{repo}/{run_id}/{artifact_id}` target. It sends `Cache-Control: private, no-store`, records success only after upstream EOF, and records one downstream failure for an upstream read failure, byte-cap termination, or response body dropped before EOF.
+
 `POST /mcp` requires `Authorization: Bearer <keycloak access token>`. Its
 primary protocol is stateless MCP `2026-07-28` (`server/discover`, `ping`,
 `tools/list`, and `tools/call`). Modern requests carry protocol metadata in

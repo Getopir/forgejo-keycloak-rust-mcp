@@ -319,7 +319,7 @@ List tools accept:
 - `cursor`: optional page token returned as `next_cursor`
 - `state`: optional Forgejo state or notification status filter where the endpoint supports it
 
-`list_action_run_artifacts` accepts `target`, `limit`, and `cursor`. Download the selected artifact from its returned `/artifacts/{owner}/{repo}/{run_id}/{artifact_id}` URL with the caller's Keycloak bearer token. Downloads are not MCP results: the gateway streams bytes directly from Forgejo while enforcing repository ACLs and `FORGEJO_MCPD_MAX_ARTIFACT_BYTES` before and during transfer.
+`list_action_run_artifacts` accepts `target`, `limit`, and `cursor`. Download the selected artifact from its returned `/artifacts/{owner}/{repo}/{run_id}/{artifact_id}` URL with the caller's Keycloak bearer token. Downloads are not MCP results: the gateway applies the separate `download_action_artifact` policy to the exact run and artifact identity, then streams bytes directly from Forgejo while enforcing repository ACLs and `FORGEJO_MCPD_MAX_ARTIFACT_BYTES` before and during transfer. The HTTP response is private and non-cacheable. Audit records report success only at upstream EOF and report an incomplete or failed stream once as `downstream_failure`.
 
 Examples:
 

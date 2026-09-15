@@ -64,7 +64,7 @@ encoded branch names, successful two-request readback, downstream failure,
 request timeout inheritance, 64 KiB and 256 KiB downstream byte caps, 50-item
 context/status caps, and bounded UTF-8 string fields.
 
-The `4.3.0` artifact tests cover repository-read scope, Keycloak authentication, path and ID validation, bounded metadata, omission of upstream URLs and credentials, declared oversize rejection, and mid-stream byte-cap termination.
+The `4.3.0` artifact tests cover repository-read scope, Keycloak authentication, path and ID validation, exact run-and-artifact audit identity, bounded metadata, omission of upstream URLs and credentials, declared oversize rejection, mid-stream byte-cap termination, success only at EOF, and one downstream-failure audit on stream error or client drop.
 
 Unauthenticated `/mcp` requests should return `401`:
 

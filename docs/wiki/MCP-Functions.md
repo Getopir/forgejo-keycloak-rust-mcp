@@ -147,7 +147,7 @@ Capability discovery:
 
 List operations accept `limit` and `cursor`. The server caps `limit` with `FORGEJO_MCPD_MAX_PAGE_LIMIT` and returns `next_cursor` when another page may exist.
 
-`list_action_run_artifacts` uses `owner/repository#run_id` and returns metadata plus a gateway download URL. A download repeats Keycloak authentication, `forgejo:repo:read`, principal mapping, Forgejo repository authorization, run ownership, expiry, and configured byte-limit checks. Artifact bytes travel over the authenticated HTTP response rather than through MCP or model context.
+`list_action_run_artifacts` uses `owner/repository#run_id` and returns metadata plus a gateway download URL. A download applies the separate `download_action_artifact` policy to an audit target containing the repository, run ID, and artifact ID, then repeats Keycloak authentication, `forgejo:repo:read`, principal mapping, Forgejo repository authorization, run ownership, expiry, and configured byte-limit checks. Artifact bytes travel over a private, non-cacheable authenticated HTTP response rather than through MCP or model context. Success is audited only after upstream EOF; incomplete and failed streams produce one downstream-failure record.
 
 Resource summaries include stable `forgejo://...` resource URIs. Examples:
 

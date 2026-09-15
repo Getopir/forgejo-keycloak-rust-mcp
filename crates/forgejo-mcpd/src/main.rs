@@ -931,6 +931,7 @@ fn mcp_tool_descriptors(
 ) -> Vec<serde_json::Value> {
     registry
         .operations()
+        .filter(|operation| operation.name != "download_action_artifact")
         .filter(|operation| {
             scopes.contains(operation.scope)
                 || (operation.name == "submit_pull_request_review"
@@ -1533,8 +1534,8 @@ async fn download_action_artifact(
                 .into_response();
         }
     };
-    let operation = "list_action_run_artifacts";
-    let target_text = format!("{owner}/{repo}#{run_id}");
+    let operation = "download_action_artifact";
+    let target_text = artifact_download_target(&owner, &repo, run_id, artifact_id);
     let body = McpProbeRequest {
         operation: operation.to_string(),
         requested_operation: None,
@@ -1670,25 +1671,40 @@ async fn download_action_artifact(
             return forgejo_error_response(request_id, "Forgejo artifact download failed", err);
         }
     };
-    audit_success(
-        request_id,
-        &principal,
-        &access.mapping,
-        &body,
-        &decision,
-        StatusCode::OK.as_u16(),
+    let forgejo_status = download.response.status().as_u16();
+    let audit = ArtifactTerminalAudit::new(
+        AuditEvent {
+            request_id,
+            issuer: principal.issuer,
+            subject: principal.subject,
+            oauth_client: principal.oauth_client,
+            principal_type: PrincipalType::from(access.mapping.principal_type),
+            forgejo_user_id: access.mapping.forgejo_user_id,
+            forgejo_login: Some(access.mapping.forgejo_login),
+            tool: body.operation,
+            target: body.target,
+            risk: decision.risk,
+            decision: AuditDecision::DownstreamFailure,
+            approval_id: None,
+            forgejo_status: Some(forgejo_status),
+            duration_ms: 0,
+            response_bytes: 0,
+        },
+        Arc::new(record_audit),
     );
     let disposition = format!("attachment; filename=\"artifact-{artifact_id}.zip\"");
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/zip")
         .header(header::CONTENT_DISPOSITION, disposition)
+        .header(header::CACHE_CONTROL, "private, no-store")
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .header("x-punch-artifact-size", download.size_in_bytes)
         .body(bounded_artifact_body(
             download.response,
             state.max_artifact_bytes,
             request_id,
+            audit,
         ))
         .unwrap_or_else(|_| {
             error_response(
@@ -1699,30 +1715,93 @@ async fn download_action_artifact(
         })
 }
 
-fn bounded_artifact_body(response: reqwest::Response, max_bytes: u64, request_id: Uuid) -> Body {
+fn artifact_download_target(owner: &str, repo: &str, run_id: u64, artifact_id: u64) -> String {
+    format!("forgejo://action-artifact/{owner}/{repo}/{run_id}/{artifact_id}")
+}
+
+type ArtifactAuditRecorder = Arc<dyn Fn(&AuditEvent) + Send + Sync>;
+
+struct ArtifactTerminalAudit {
+    event: Option<AuditEvent>,
+    recorder: ArtifactAuditRecorder,
+    transferred: u64,
+}
+
+impl ArtifactTerminalAudit {
+    fn new(event: AuditEvent, recorder: ArtifactAuditRecorder) -> Self {
+        Self {
+            event: Some(event),
+            recorder,
+            transferred: 0,
+        }
+    }
+
+    fn finish(&mut self, decision: AuditDecision) {
+        if let Some(mut event) = self.event.take() {
+            event.decision = decision;
+            event.response_bytes = usize::try_from(self.transferred).unwrap_or(usize::MAX);
+            (self.recorder)(&event);
+        }
+    }
+}
+
+impl Drop for ArtifactTerminalAudit {
+    fn drop(&mut self) {
+        // A body dropped before EOF, including a disconnected client, has no
+        // proven complete transfer and is recorded as one downstream failure.
+        self.finish(AuditDecision::DownstreamFailure);
+    }
+}
+
+struct ArtifactStreamState {
+    response: reqwest::Response,
+    max_bytes: u64,
+    request_id: Uuid,
+    audit: ArtifactTerminalAudit,
+}
+
+fn bounded_artifact_body(
+    response: reqwest::Response,
+    max_bytes: u64,
+    request_id: Uuid,
+    audit: ArtifactTerminalAudit,
+) -> Body {
     let stream = futures_util::stream::try_unfold(
-        (response, 0_u64),
-        move |(mut response, transferred)| async move {
-            match response.chunk().await {
+        ArtifactStreamState {
+            response,
+            max_bytes,
+            request_id,
+            audit,
+        },
+        |mut state| async move {
+            match state.response.chunk().await {
                 Ok(Some(chunk)) => {
-                    let transferred = transferred.saturating_add(chunk.len() as u64);
-                    if transferred > max_bytes {
+                    state.audit.transferred =
+                        state.audit.transferred.saturating_add(chunk.len() as u64);
+                    if state.audit.transferred > state.max_bytes {
                         warn!(
-                            request_id = %request_id,
-                            transferred,
-                            max_bytes,
+                            request_id = %state.request_id,
+                            transferred = state.audit.transferred,
+                            max_bytes = state.max_bytes,
                             "artifact stream stopped at configured byte limit"
                         );
+                        state.audit.finish(AuditDecision::DownstreamFailure);
                         return Err(std::io::Error::other(
                             "artifact stream exceeded configured byte limit",
                         ));
                     }
-                    Ok(Some((chunk, (response, transferred))))
+                    Ok(Some((chunk, state)))
                 }
-                Ok(None) => Ok(None),
-                Err(err) => Err(std::io::Error::other(format!(
-                    "Forgejo artifact stream failed: {err}"
-                ))),
+                Ok(None) => {
+                    state.audit.finish(AuditDecision::Allow);
+                    Ok(None)
+                }
+                Err(err) => {
+                    state.audit.finish(AuditDecision::DownstreamFailure);
+                    Err(std::io::Error::other(format!(
+                        "Forgejo artifact stream failed: {err}"
+                    )))
+                }
             }
         },
     );
@@ -5613,14 +5692,14 @@ fn error_response(status: StatusCode, request_id: Uuid, error: &str) -> axum::re
 #[cfg(test)]
 mod tests {
     use super::{
-        AppState, JsonRpcRequest, LEGACY_MCP_PROTOCOL_VERSION, MODERN_MCP_PROTOCOL_VERSION,
-        McpProbeRequest, RepositoryMutation, ToolsCallParams, accept_includes_media_type,
-        bounded_artifact_body, branch_status_request_error, download_action_artifact,
-        execute_mcp_operation_for_principal, is_modern_request, json_rpc_handler_for_principal,
-        mcp_operation_from_tool_call, mcp_tool_descriptors, policy_decision_for_request,
-        resolve_repository_mutation_staging, validate_artifact_config,
-        validate_forgejo_timeout_config, validate_modern_http_request, validate_origin,
-        validate_rate_limit_config, validate_tls_urls,
+        AppState, ArtifactTerminalAudit, JsonRpcRequest, LEGACY_MCP_PROTOCOL_VERSION,
+        MODERN_MCP_PROTOCOL_VERSION, McpProbeRequest, RepositoryMutation, ToolsCallParams,
+        accept_includes_media_type, artifact_download_target, bounded_artifact_body,
+        branch_status_request_error, download_action_artifact, execute_mcp_operation_for_principal,
+        is_modern_request, json_rpc_handler_for_principal, mcp_operation_from_tool_call,
+        mcp_tool_descriptors, policy_decision_for_request, resolve_repository_mutation_staging,
+        validate_artifact_config, validate_forgejo_timeout_config, validate_modern_http_request,
+        validate_origin, validate_rate_limit_config, validate_tls_urls,
     };
     use crate::content_staging::ContentStagingStore;
     use crate::forgejo::ForgejoClient;
@@ -5635,7 +5714,7 @@ mod tests {
     use std::collections::BTreeSet;
     use std::io::{BufRead, BufReader, ErrorKind, Write};
     use std::net::TcpListener;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
     use uuid::Uuid;
 
@@ -5646,6 +5725,26 @@ mod tests {
     fn artifact_download_limit_must_be_positive() {
         assert!(validate_artifact_config(1).is_ok());
         assert!(validate_artifact_config(0).is_err());
+    }
+
+    #[test]
+    fn artifact_download_identity_includes_run_and_artifact_ids() {
+        assert_eq!(
+            artifact_download_target("Rawholding", "Punch", 733, 91),
+            "forgejo://action-artifact/Rawholding/Punch/733/91"
+        );
+        let registry = OperationRegistry::current();
+        let operation = registry.operation("download_action_artifact").unwrap();
+        assert_eq!(operation.scope, "forgejo:repo:read");
+        assert!(!operation.approval_required);
+        assert!(
+            !mcp_tool_descriptors(
+                &registry,
+                &BTreeSet::from(["forgejo:repo:read".to_string()])
+            )
+            .iter()
+            .any(|tool| tool["name"] == "download_action_artifact")
+        );
     }
 
     #[tokio::test]
@@ -6435,8 +6534,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    #[tokio::test]
-    async fn artifact_body_aborts_when_the_stream_exceeds_its_byte_cap() {
+    fn artifact_audit(records: Arc<Mutex<Vec<audit::AuditEvent>>>) -> ArtifactTerminalAudit {
+        ArtifactTerminalAudit::new(
+            audit::AuditEvent {
+                request_id: Uuid::now_v7(),
+                issuer: TEST_ISSUER.to_string(),
+                subject: TEST_SUBJECT.to_string(),
+                oauth_client: Some("artifact-test".to_string()),
+                principal_type: audit::PrincipalType::Agent,
+                forgejo_user_id: Some(466),
+                forgejo_login: Some("review-agent".to_string()),
+                tool: "download_action_artifact".to_string(),
+                target: Some("forgejo://action-artifact/rawholding/example/44/91".to_string()),
+                risk: policy::RiskClass::ReadPrivate,
+                decision: audit::AuditDecision::DownstreamFailure,
+                approval_id: None,
+                forgejo_status: Some(200),
+                duration_ms: 0,
+                response_bytes: 0,
+            },
+            Arc::new(move |event| records.lock().unwrap().push(event.clone())),
+        )
+    }
+
+    async fn artifact_response(body: &'static str, declared_length: usize) -> reqwest::Response {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
@@ -6451,15 +6572,84 @@ mod tests {
             }
             write!(
                 stream,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Length: 8\r\nConnection: close\r\n\r\n12345678"
+                "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Length: {declared_length}\r\nConnection: close\r\n\r\n{body}"
             )
             .unwrap();
         });
         let response = reqwest::get(format!("http://{address}")).await.unwrap();
+        server.join().unwrap();
+        response
+    }
 
-        let result = to_bytes(bounded_artifact_body(response, 4, Uuid::now_v7()), 64).await;
+    #[tokio::test]
+    async fn artifact_body_records_one_success_only_after_eof() {
+        let records = Arc::new(Mutex::new(Vec::new()));
+        let response = artifact_response("1234", 4).await;
+        let body =
+            bounded_artifact_body(response, 4, Uuid::now_v7(), artifact_audit(records.clone()));
+
+        assert!(records.lock().unwrap().is_empty());
+        let bytes = to_bytes(body, 64).await.unwrap();
+
+        assert_eq!(&bytes[..], b"1234");
+        let records = records.lock().unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].decision, audit::AuditDecision::Allow);
+        assert_eq!(records[0].response_bytes, 4);
+        assert_eq!(records[0].tool, "download_action_artifact");
+        assert_eq!(
+            records[0].target.as_deref(),
+            Some("forgejo://action-artifact/rawholding/example/44/91")
+        );
+    }
+
+    #[tokio::test]
+    async fn artifact_body_aborts_and_records_one_failure_when_stream_exceeds_cap() {
+        let records = Arc::new(Mutex::new(Vec::new()));
+        let response = artifact_response("12345678", 8).await;
+
+        let result = to_bytes(
+            bounded_artifact_body(response, 4, Uuid::now_v7(), artifact_audit(records.clone())),
+            64,
+        )
+        .await;
 
         assert!(result.is_err());
-        server.join().unwrap();
+        let records = records.lock().unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].decision, audit::AuditDecision::DownstreamFailure);
+        assert_eq!(records[0].response_bytes, 8);
+    }
+
+    #[tokio::test]
+    async fn artifact_body_records_one_failure_when_upstream_body_is_truncated() {
+        let records = Arc::new(Mutex::new(Vec::new()));
+        let response = artifact_response("12", 4).await;
+
+        let result = to_bytes(
+            bounded_artifact_body(response, 4, Uuid::now_v7(), artifact_audit(records.clone())),
+            64,
+        )
+        .await;
+
+        assert!(result.is_err());
+        let records = records.lock().unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].decision, audit::AuditDecision::DownstreamFailure);
+    }
+
+    #[tokio::test]
+    async fn artifact_body_records_client_drop_as_one_failure() {
+        let records = Arc::new(Mutex::new(Vec::new()));
+        let response = artifact_response("1234", 4).await;
+        let body =
+            bounded_artifact_body(response, 4, Uuid::now_v7(), artifact_audit(records.clone()));
+
+        drop(body);
+
+        let records = records.lock().unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].decision, audit::AuditDecision::DownstreamFailure);
+        assert_eq!(records[0].response_bytes, 0);
     }
 }

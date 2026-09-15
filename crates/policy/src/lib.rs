@@ -334,6 +334,13 @@ impl OperationRegistry {
                 description: "List bounded artifact metadata for one action run and return credential-safe gateway download URLs.",
             },
             Operation {
+                name: "download_action_artifact",
+                scope: "forgejo:repo:read",
+                risk: RiskClass::ReadPrivate,
+                approval_required: false,
+                description: "Stream one identified action artifact through the authenticated gateway HTTP endpoint.",
+            },
+            Operation {
                 name: "list_wiki_pages",
                 scope: "forgejo:wiki:read",
                 risk: RiskClass::ReadPrivate,
@@ -778,10 +785,10 @@ fn semantic_operation(method: &str, path: &str) -> Option<&'static str> {
             Some("list_action_run_artifacts")
         }
         ("GET", "/repos/{owner}/{repo}/actions/artifacts/{artifact_id}") => {
-            Some("list_action_run_artifacts")
+            Some("download_action_artifact")
         }
         ("GET", "/repos/{owner}/{repo}/actions/artifacts/{artifact_id}/zip") => {
-            Some("list_action_run_artifacts")
+            Some("download_action_artifact")
         }
         ("POST", "/repos/{owner}/{repo}/releases") => Some("create_release"),
         ("POST", "/repos/{owner}/{repo}/releases/{id}/assets") => Some("upload_release_asset"),
@@ -906,24 +913,26 @@ mod tests {
     #[test]
     fn action_artifact_reads_require_repository_read_scope_without_approval() {
         let registry = OperationRegistry::current();
-        let operation = registry.operation("list_action_run_artifacts").unwrap();
-        assert_eq!(operation.scope, "forgejo:repo:read");
-        assert!(!operation.approval_required);
-        assert!(
-            !registry
-                .decide("list_action_run_artifacts", &BTreeSet::new())
-                .unwrap()
-                .allowed
-        );
-        assert!(
-            registry
-                .decide(
-                    "list_action_run_artifacts",
-                    &BTreeSet::from(["forgejo:repo:read".to_string()]),
-                )
-                .unwrap()
-                .allowed
-        );
+        for operation_name in ["list_action_run_artifacts", "download_action_artifact"] {
+            let operation = registry.operation(operation_name).unwrap();
+            assert_eq!(operation.scope, "forgejo:repo:read");
+            assert!(!operation.approval_required);
+            assert!(
+                !registry
+                    .decide(operation_name, &BTreeSet::new())
+                    .unwrap()
+                    .allowed
+            );
+            assert!(
+                registry
+                    .decide(
+                        operation_name,
+                        &BTreeSet::from(["forgejo:repo:read".to_string()]),
+                    )
+                    .unwrap()
+                    .allowed
+            );
+        }
     }
 
     #[test]
@@ -980,17 +989,22 @@ mod tests {
                 .iter()
                 .find(|endpoint| endpoint.method == method && endpoint.path == path)
                 .unwrap_or_else(|| panic!("missing reviewed Forgejo 16 endpoint: {method} {path}"));
-            if matches!(
+            if path == "/repos/{owner}/{repo}/actions/runs/{run_id}/artifacts" && method == "GET" {
+                assert_eq!(endpoint.exposure, EndpointExposure::SemanticOverlay);
+                assert_eq!(
+                    endpoint.semantic_operation.as_deref(),
+                    Some("list_action_run_artifacts")
+                );
+            } else if matches!(
                 path,
                 "/repos/{owner}/{repo}/actions/artifacts/{artifact_id}"
                     | "/repos/{owner}/{repo}/actions/artifacts/{artifact_id}/zip"
-                    | "/repos/{owner}/{repo}/actions/runs/{run_id}/artifacts"
             ) && method == "GET"
             {
                 assert_eq!(endpoint.exposure, EndpointExposure::SemanticOverlay);
                 assert_eq!(
                     endpoint.semantic_operation.as_deref(),
-                    Some("list_action_run_artifacts")
+                    Some("download_action_artifact")
                 );
             } else {
                 assert_eq!(endpoint.exposure, EndpointExposure::Disabled);
@@ -1111,6 +1125,7 @@ mod tests {
             "create_wiki_page",
             "delete_branch",
             "delete_repository",
+            "download_action_artifact",
             "get_pull_request_diff",
             "get_repository_file",
             "get_branch_status",

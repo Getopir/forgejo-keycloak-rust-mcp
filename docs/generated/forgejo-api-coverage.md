@@ -56,8 +56,8 @@ scope, risk class, output limit, and approval policy.
 | `delete_repository` | `DELETE` | `/repos/{owner}/{repo}` | `repoDelete` | `destructive` | `yes` |
 | `list_repository_metadata` | `GET` | `/repos/{owner}/{repo}` | `repoGet` | `read_private` | `no` |
 | `update_repository` | `PATCH` | `/repos/{owner}/{repo}` | `repoEdit` | `write_mutating` | `yes` |
-| `list_action_run_artifacts` | `GET` | `/repos/{owner}/{repo}/actions/artifacts/{artifact_id}` | `GetActionArtifact` | `read_private` | `no` |
-| `list_action_run_artifacts` | `GET` | `/repos/{owner}/{repo}/actions/artifacts/{artifact_id}/zip` | `DownloadActionArtifact` | `read_private` | `no` |
+| `download_action_artifact` | `GET` | `/repos/{owner}/{repo}/actions/artifacts/{artifact_id}` | `GetActionArtifact` | `read_private` | `no` |
+| `download_action_artifact` | `GET` | `/repos/{owner}/{repo}/actions/artifacts/{artifact_id}/zip` | `DownloadActionArtifact` | `read_private` | `no` |
 | `list_action_runs` | `GET` | `/repos/{owner}/{repo}/actions/runs` | `ListActionRuns` | `read_private` | `no` |
 | `list_action_run_artifacts` | `GET` | `/repos/{owner}/{repo}/actions/runs/{run_id}/artifacts` | `ListActionRunArtifacts` | `read_private` | `no` |
 | `update_branch_protection` | `PATCH` | `/repos/{owner}/{repo}/branch_protections/{name}` | `repoEditBranchProtection` | `write_mutating` | `yes` |
