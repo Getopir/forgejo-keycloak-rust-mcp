@@ -1191,7 +1191,10 @@ fn mcp_operation_input_schema(operation: &str) -> serde_json::Value {
         add(
             &mut properties,
             "state",
-            serde_json::json!({"type": "string"}),
+            serde_json::json!({
+                "type": "string",
+                "description": "Exact state only when the approved operation's own input schema exposes state; otherwise omit it."
+            }),
         );
         add(
             &mut properties,
@@ -1328,6 +1331,26 @@ fn mcp_operation_input_schema(operation: &str) -> serde_json::Value {
         "properties": properties,
         "required": required,
     })
+}
+
+fn validate_approval_state_field(
+    requested_operation: &str,
+    state: Option<&str>,
+) -> Result<(), String> {
+    if state.is_none() {
+        return Ok(());
+    }
+    let schema = mcp_operation_input_schema(requested_operation);
+    let accepts_state = schema
+        .get("properties")
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(|properties| properties.contains_key("state"));
+    if accepts_state {
+        return Ok(());
+    }
+    Err(format!(
+        "state is not accepted by {requested_operation}; omit state and bind supported preconditions in the exact operation body"
+    ))
 }
 
 fn policy_decision_for_request(
@@ -5373,6 +5396,10 @@ fn create_approval_response(
             "requested_operation does not require approval",
         );
     }
+    if let Err(message) = validate_approval_state_field(requested_operation, body.state.as_deref())
+    {
+        return error_response(StatusCode::BAD_REQUEST, request_id, &message);
+    }
     if body.target.as_deref().unwrap_or_default().trim().is_empty() {
         return error_response(
             StatusCode::BAD_REQUEST,
@@ -5698,8 +5725,9 @@ mod tests {
         branch_status_request_error, download_action_artifact, execute_mcp_operation_for_principal,
         is_modern_request, json_rpc_handler_for_principal, mcp_operation_from_tool_call,
         mcp_tool_descriptors, policy_decision_for_request, resolve_repository_mutation_staging,
-        validate_artifact_config, validate_forgejo_timeout_config, validate_modern_http_request,
-        validate_origin, validate_rate_limit_config, validate_tls_urls,
+        validate_approval_state_field, validate_artifact_config, validate_forgejo_timeout_config,
+        validate_modern_http_request, validate_origin, validate_rate_limit_config,
+        validate_tls_urls,
     };
     use crate::content_staging::ContentStagingStore;
     use crate::forgejo::ForgejoClient;
@@ -6288,6 +6316,18 @@ mod tests {
             policy_decision_for_request(&registry, &request(Some("APPROVED")), &approval_scopes)
                 .unwrap()
                 .allowed
+        );
+    }
+
+    #[test]
+    fn approval_state_must_exist_on_the_executable_operation_schema() {
+        assert!(validate_approval_state_field("merge_pull_request", None).is_ok());
+        assert_eq!(
+            validate_approval_state_field("merge_pull_request", Some("approved")),
+            Err("state is not accepted by merge_pull_request; omit state and bind supported preconditions in the exact operation body".to_string())
+        );
+        assert!(
+            validate_approval_state_field("submit_pull_request_review", Some("APPROVED")).is_ok()
         );
     }
 

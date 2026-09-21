@@ -83,7 +83,7 @@ High-risk operations use file-backed, single-use approval records:
 
 - approval IDs are UUIDs;
 - approvals expire;
-- approvals bind operation, target, state, body hash, Keycloak identity, OAuth client, and mapped Forgejo principal; an omitted or empty body is the canonical empty JSON object `{}`, while every non-empty body remains byte-exact;
+- approvals bind operation, target, executable-schema-supported state, body hash, Keycloak identity, OAuth client, and mapped Forgejo principal; unsupported state fields are rejected when the approval is created, an omitted or empty body is the canonical empty JSON object `{}`, and every non-empty body remains byte-exact;
 - executor and approver must be different mapped principals;
 - approvals are consumed before Forgejo mutation calls.
 

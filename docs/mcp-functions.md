@@ -520,7 +520,7 @@ Use the returned `approval_id` with the exact same operation payload:
 }
 ```
 
-The gateway rejects approval IDs when the record is missing, expired, revoked, already consumed, created by the same mapped principal that tries to execute it, or bound to a different operation, target, state, or body hash.
+The gateway rejects approval IDs when the record is missing, expired, revoked, already consumed, created by the same mapped principal that tries to execute it, or bound to a different operation, target, supported state, or body hash. `create_approval` rejects a `state` value when the requested operation's executable MCP schema does not expose `state`; omit it for merges and bind the expected head with `head_commit_id` in the exact merge body.
 
 Preview a merge without mutating Forgejo:
 
