@@ -1191,7 +1191,10 @@ fn mcp_operation_input_schema(operation: &str) -> serde_json::Value {
         add(
             &mut properties,
             "state",
-            serde_json::json!({"type": "string"}),
+            serde_json::json!({
+                "type": "string",
+                "description": "Exact state only when the approved operation's own input schema exposes state; otherwise omit it."
+            }),
         );
         add(
             &mut properties,
@@ -1328,6 +1331,26 @@ fn mcp_operation_input_schema(operation: &str) -> serde_json::Value {
         "properties": properties,
         "required": required,
     })
+}
+
+fn validate_approval_state_field(
+    requested_operation: &str,
+    state: Option<&str>,
+) -> Result<(), String> {
+    if state.is_none() {
+        return Ok(());
+    }
+    let schema = mcp_operation_input_schema(requested_operation);
+    let accepts_state = schema
+        .get("properties")
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(|properties| properties.contains_key("state"));
+    if accepts_state {
+        return Ok(());
+    }
+    Err(format!(
+        "state is not accepted by {requested_operation}; omit state and bind supported preconditions in the exact operation body"
+    ))
 }
 
 fn policy_decision_for_request(
@@ -5373,6 +5396,10 @@ fn create_approval_response(
             "requested_operation does not require approval",
         );
     }
+    if let Err(message) = validate_approval_state_field(requested_operation, body.state.as_deref())
+    {
+        return error_response(StatusCode::BAD_REQUEST, request_id, &message);
+    }
     if body.target.as_deref().unwrap_or_default().trim().is_empty() {
         return error_response(
             StatusCode::BAD_REQUEST,
@@ -5692,14 +5719,15 @@ fn error_response(status: StatusCode, request_id: Uuid, error: &str) -> axum::re
 #[cfg(test)]
 mod tests {
     use super::{
-        AppState, ArtifactTerminalAudit, JsonRpcRequest, LEGACY_MCP_PROTOCOL_VERSION,
-        MODERN_MCP_PROTOCOL_VERSION, McpProbeRequest, RepositoryMutation, ToolsCallParams,
-        accept_includes_media_type, artifact_download_target, bounded_artifact_body,
-        branch_status_request_error, download_action_artifact, execute_mcp_operation_for_principal,
-        is_modern_request, json_rpc_handler_for_principal, mcp_operation_from_tool_call,
-        mcp_tool_descriptors, policy_decision_for_request, resolve_repository_mutation_staging,
-        validate_artifact_config, validate_forgejo_timeout_config, validate_modern_http_request,
-        validate_origin, validate_rate_limit_config, validate_tls_urls,
+        AppState, ApprovalStore, ArtifactTerminalAudit, JsonRpcRequest,
+        LEGACY_MCP_PROTOCOL_VERSION, MODERN_MCP_PROTOCOL_VERSION, McpProbeRequest,
+        RepositoryMutation, ToolsCallParams, accept_includes_media_type, artifact_download_target,
+        bounded_artifact_body, branch_status_request_error, create_approval_response,
+        download_action_artifact, execute_mcp_operation_for_principal, is_modern_request,
+        json_rpc_handler_for_principal, mcp_operation_from_tool_call, mcp_tool_descriptors,
+        policy_decision_for_request, resolve_repository_mutation_staging, validate_artifact_config,
+        validate_forgejo_timeout_config, validate_modern_http_request, validate_origin,
+        validate_rate_limit_config, validate_tls_urls,
     };
     use crate::content_staging::ContentStagingStore;
     use crate::forgejo::ForgejoClient;
@@ -5807,17 +5835,27 @@ mod tests {
         }))
         .unwrap();
         let mapping = serde_json::json!({
-            "mappings": [{
-                "issuer": TEST_ISSUER,
-                "subject": TEST_SUBJECT,
-                "forgejo_login": "review-agent",
-                "forgejo_user_id": 466,
-                "principal_type": "agent",
-                // A ubiquitous non-secret value ensures any accidental
-                // execution reaches the recording boundary instead of
-                // stopping at credential lookup.
-                "api_token_env": "PATH"
-            }]
+            "mappings": [
+                {
+                    "issuer": TEST_ISSUER,
+                    "subject": TEST_SUBJECT,
+                    "forgejo_login": "review-agent",
+                    "forgejo_user_id": 466,
+                    "principal_type": "agent",
+                    // A ubiquitous non-secret value ensures any accidental
+                    // execution reaches the recording boundary instead of
+                    // stopping at credential lookup.
+                    "api_token_env": "PATH"
+                },
+                {
+                    "issuer": TEST_ISSUER,
+                    "subject": "merge-executor",
+                    "forgejo_login": "merge-executor",
+                    "forgejo_user_id": 467,
+                    "principal_type": "agent",
+                    "api_token_env": "PATH"
+                }
+            ]
         });
         AppState {
             validator: Arc::new(identity::JwtValidator::from_jwks(
@@ -6289,6 +6327,157 @@ mod tests {
                 .unwrap()
                 .allowed
         );
+    }
+
+    #[tokio::test]
+    async fn create_approval_rejects_state_absent_from_the_executable_operation_schema() {
+        let boundary = RecordingForgejoBoundary::bind();
+        let state = review_test_state(&boundary);
+        let body = McpProbeRequest {
+            operation: "create_approval".to_string(),
+            requested_operation: Some("merge_pull_request".to_string()),
+            target: Some("Rawholding/example#7".to_string()),
+            query: None,
+            limit: None,
+            cursor: None,
+            state: Some("approved".to_string()),
+            body: Some(r#"{"head_commit_id":"0123456789abcdef"}"#.to_string()),
+            approval_id: None,
+            dry_run: false,
+            unknown_fields: Default::default(),
+        };
+        let scopes = BTreeSet::from([policy::APPROVAL_GRANT_SCOPE.to_string()]);
+        let decision = policy_decision_for_request(&state.registry, &body, &scopes).unwrap();
+        assert!(decision.allowed);
+
+        let response = create_approval_response(
+            Uuid::now_v7(),
+            state,
+            Principal {
+                issuer: TEST_ISSUER.to_string(),
+                subject: TEST_SUBJECT.to_string(),
+                oauth_client: Some("approval-test".to_string()),
+                scopes,
+                preferred_username: Some("review-agent".to_string()),
+            },
+            body,
+            decision,
+        );
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let bytes = to_bytes(response.into_body(), 1_048_576).await.unwrap();
+        let payload = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap();
+        assert_eq!(
+            payload["error"],
+            "state is not accepted by merge_pull_request; omit state and bind supported preconditions in the exact operation body"
+        );
+        assert_eq!(boundary.recorded_request_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn stateless_merge_approval_round_trips_across_mapped_principals() {
+        let boundary = RecordingForgejoBoundary::bind();
+        let approval_path =
+            std::env::temp_dir().join(format!("approval-schema-parity-{}.jsonl", Uuid::now_v7()));
+        let mut state = review_test_state(&boundary);
+        state.approval_store = Some(ApprovalStore::new(approval_path.clone(), 60));
+        let scopes = BTreeSet::from([policy::APPROVAL_GRANT_SCOPE.to_string()]);
+        let approver = Principal {
+            issuer: TEST_ISSUER.to_string(),
+            subject: TEST_SUBJECT.to_string(),
+            oauth_client: Some("approval-test".to_string()),
+            scopes: scopes.clone(),
+            preferred_username: Some("review-agent".to_string()),
+        };
+        let executor = Principal {
+            issuer: TEST_ISSUER.to_string(),
+            subject: "merge-executor".to_string(),
+            oauth_client: Some("merge-test".to_string()),
+            scopes: BTreeSet::from(["forgejo:pr:merge".to_string()]),
+            preferred_username: Some("merge-executor".to_string()),
+        };
+        let executor_mapping = state
+            .principal_mapper
+            .as_ref()
+            .unwrap()
+            .resolve(&executor)
+            .unwrap()
+            .clone();
+        let exact_body = r#"{"head_commit_id":"0123456789abcdef","merge_method":"merge"}"#;
+
+        let create = |state: AppState| {
+            let body = McpProbeRequest {
+                operation: "create_approval".to_string(),
+                requested_operation: Some("merge_pull_request".to_string()),
+                target: Some("Rawholding/example#7".to_string()),
+                query: None,
+                limit: None,
+                cursor: None,
+                state: None,
+                body: Some(exact_body.to_string()),
+                approval_id: None,
+                dry_run: false,
+                unknown_fields: Default::default(),
+            };
+            let decision = policy_decision_for_request(&state.registry, &body, &scopes).unwrap();
+            create_approval_response(Uuid::now_v7(), state, approver.clone(), body, decision)
+        };
+
+        let response = create(state.clone());
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 1_048_576).await.unwrap();
+        let payload = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap();
+        let approval_id = payload["result"]["approval_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let mut merge_request = McpProbeRequest {
+            operation: "merge_pull_request".to_string(),
+            requested_operation: None,
+            target: Some("Rawholding/example#7".to_string()),
+            query: None,
+            limit: None,
+            cursor: None,
+            state: None,
+            body: Some(exact_body.to_string()),
+            approval_id: Some(approval_id),
+            dry_run: false,
+            unknown_fields: Default::default(),
+        };
+        assert!(
+            state
+                .approval_store
+                .as_ref()
+                .unwrap()
+                .consume(&merge_request, &executor, &executor_mapping)
+                .is_ok()
+        );
+
+        let response = create(state.clone());
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 1_048_576).await.unwrap();
+        let payload = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap();
+        merge_request.approval_id = Some(
+            payload["result"]["approval_id"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        );
+        merge_request.body =
+            Some(r#"{"head_commit_id":"fedcba9876543210","merge_method":"merge"}"#.to_string());
+        assert!(matches!(
+            state.approval_store.as_ref().unwrap().consume(
+                &merge_request,
+                &executor,
+                &executor_mapping
+            ),
+            Err(crate::approval::ApprovalError::BodyMismatch)
+        ));
+        assert_eq!(boundary.recorded_request_count(), 0);
+        let _ = std::fs::remove_file(&approval_path);
+        let mut lock_path = approval_path.as_os_str().to_os_string();
+        lock_path.push(".lock");
+        let _ = std::fs::remove_file(lock_path);
     }
 
     #[tokio::test]
