@@ -5719,15 +5719,15 @@ fn error_response(status: StatusCode, request_id: Uuid, error: &str) -> axum::re
 #[cfg(test)]
 mod tests {
     use super::{
-        AppState, ArtifactTerminalAudit, JsonRpcRequest, LEGACY_MCP_PROTOCOL_VERSION,
-        MODERN_MCP_PROTOCOL_VERSION, McpProbeRequest, RepositoryMutation, ToolsCallParams,
-        accept_includes_media_type, artifact_download_target, bounded_artifact_body,
-        branch_status_request_error, create_approval_response, download_action_artifact,
-        execute_mcp_operation_for_principal, is_modern_request, json_rpc_handler_for_principal,
-        mcp_operation_from_tool_call, mcp_tool_descriptors, policy_decision_for_request,
-        resolve_repository_mutation_staging, validate_artifact_config,
-        validate_forgejo_timeout_config, validate_modern_http_request,
-        validate_origin, validate_rate_limit_config, validate_tls_urls, ApprovalStore,
+        AppState, ApprovalStore, ArtifactTerminalAudit, JsonRpcRequest,
+        LEGACY_MCP_PROTOCOL_VERSION, MODERN_MCP_PROTOCOL_VERSION, McpProbeRequest,
+        RepositoryMutation, ToolsCallParams, accept_includes_media_type, artifact_download_target,
+        bounded_artifact_body, branch_status_request_error, create_approval_response,
+        download_action_artifact, execute_mcp_operation_for_principal, is_modern_request,
+        json_rpc_handler_for_principal, mcp_operation_from_tool_call, mcp_tool_descriptors,
+        policy_decision_for_request, resolve_repository_mutation_staging, validate_artifact_config,
+        validate_forgejo_timeout_config, validate_modern_http_request, validate_origin,
+        validate_rate_limit_config, validate_tls_urls,
     };
     use crate::content_staging::ContentStagingStore;
     use crate::forgejo::ForgejoClient;
@@ -6377,10 +6377,8 @@ mod tests {
     #[tokio::test]
     async fn stateless_merge_approval_round_trips_across_mapped_principals() {
         let boundary = RecordingForgejoBoundary::bind();
-        let approval_path = std::env::temp_dir().join(format!(
-            "approval-schema-parity-{}.jsonl",
-            Uuid::now_v7()
-        ));
+        let approval_path =
+            std::env::temp_dir().join(format!("approval-schema-parity-{}.jsonl", Uuid::now_v7()));
         let mut state = review_test_state(&boundary);
         state.approval_store = Some(ApprovalStore::new(approval_path.clone(), 60));
         let scopes = BTreeSet::from([policy::APPROVAL_GRANT_SCOPE.to_string()]);
@@ -6422,20 +6420,17 @@ mod tests {
                 unknown_fields: Default::default(),
             };
             let decision = policy_decision_for_request(&state.registry, &body, &scopes).unwrap();
-            create_approval_response(
-                Uuid::now_v7(),
-                state,
-                approver.clone(),
-                body,
-                decision,
-            )
+            create_approval_response(Uuid::now_v7(), state, approver.clone(), body, decision)
         };
 
         let response = create(state.clone());
         assert_eq!(response.status(), StatusCode::OK);
         let bytes = to_bytes(response.into_body(), 1_048_576).await.unwrap();
         let payload = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap();
-        let approval_id = payload["result"]["approval_id"].as_str().unwrap().to_string();
+        let approval_id = payload["result"]["approval_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
         let mut merge_request = McpProbeRequest {
             operation: "merge_pull_request".to_string(),
             requested_operation: None,
@@ -6468,15 +6463,14 @@ mod tests {
                 .unwrap()
                 .to_string(),
         );
-        merge_request.body = Some(
-            r#"{"head_commit_id":"fedcba9876543210","merge_method":"merge"}"#.to_string(),
-        );
+        merge_request.body =
+            Some(r#"{"head_commit_id":"fedcba9876543210","merge_method":"merge"}"#.to_string());
         assert!(matches!(
-            state
-                .approval_store
-                .as_ref()
-                .unwrap()
-                .consume(&merge_request, &executor, &executor_mapping),
+            state.approval_store.as_ref().unwrap().consume(
+                &merge_request,
+                &executor,
+                &executor_mapping
+            ),
             Err(crate::approval::ApprovalError::BodyMismatch)
         ));
         assert_eq!(boundary.recorded_request_count(), 0);
