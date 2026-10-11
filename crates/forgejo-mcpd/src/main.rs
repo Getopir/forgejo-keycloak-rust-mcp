@@ -13,10 +13,11 @@ use base64::Engine;
 use clap::Parser;
 use content_staging::{ContentStagingError, ContentStagingStore};
 use forgejo::{
-    BranchTarget, CreateBranchOptions, CreateIssueOptions, CreatePullRequestOptions,
-    CreateReleaseOptions, ForgejoClient, ForgejoError, MergePullRequestOptions, NumberedTarget,
-    PageRequest, REQUIRED_FORGEJO_VERSION, RepositoryFileTarget, RepositoryFileWriteOptions,
-    RepositoryMetadata, RepositoryTarget, RequestReviewersOptions, UpdateBranchProtectionOptions,
+    ActionLogError, ActionLogLimits, ActionLogRequest, ActionRunJobsRequest, BranchTarget,
+    CreateBranchOptions, CreateIssueOptions, CreatePullRequestOptions, CreateReleaseOptions,
+    ForgejoClient, ForgejoError, MergePullRequestOptions, NumberedTarget, PageRequest,
+    REQUIRED_FORGEJO_VERSION, RepositoryFileTarget, RepositoryFileWriteOptions, RepositoryMetadata,
+    RepositoryTarget, RequestReviewersOptions, UpdateBranchProtectionOptions,
     UpdatePullRequestOptions, UpdateRepositoryOptions, UploadReleaseAssetOptions, WikiPageOptions,
 };
 use identity::JwtValidator;
@@ -95,10 +96,34 @@ struct Args {
     max_diff_bytes: usize,
     #[arg(
         long,
+        env = "FORGEJO_MCPD_MAX_PR_DIAGNOSTIC_INPUT_BYTES",
+        default_value_t = 262_144
+    )]
+    max_pr_diagnostic_input_bytes: usize,
+    #[arg(
+        long,
         env = "FORGEJO_MCPD_MAX_ARTIFACT_BYTES",
         default_value_t = 2_147_483_648
     )]
     max_artifact_bytes: u64,
+    #[arg(
+        long,
+        env = "FORGEJO_MCPD_MAX_ACTION_LOG_INPUT_BYTES",
+        default_value_t = 8_388_608
+    )]
+    max_action_log_input_bytes: usize,
+    #[arg(
+        long,
+        env = "FORGEJO_MCPD_MAX_ACTION_LOG_OUTPUT_BYTES",
+        default_value_t = 65_536
+    )]
+    max_action_log_output_bytes: usize,
+    #[arg(
+        long,
+        env = "FORGEJO_MCPD_ACTION_LOG_TIMEOUT_SECONDS",
+        default_value_t = 30
+    )]
+    action_log_timeout_seconds: u64,
     #[arg(long, env = "FORGEJO_MCPD_APPROVAL_STORE")]
     approval_store: Option<PathBuf>,
     #[arg(long, env = "FORGEJO_MCPD_AUDIT_LOG")]
@@ -144,6 +169,9 @@ struct AppState {
     max_page_limit: u32,
     max_diff_bytes: usize,
     max_artifact_bytes: u64,
+    action_log_limits: ActionLogLimits,
+    action_audit_recorder: ArtifactAuditRecorder,
+    max_pr_diagnostic_input_bytes: usize,
     approval_store: Option<ApprovalStore>,
     content_staging_store: Option<ContentStagingStore>,
     agent_rate_limiter: AgentRateLimiter,
@@ -181,7 +209,7 @@ struct PlannedOperation {
     reason: &'static str,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct McpProbeRequest {
     #[serde(default = "default_operation")]
     operation: String,
@@ -317,6 +345,20 @@ async fn main() -> anyhow::Result<()> {
         args.forgejo_request_timeout_seconds,
     )?;
     validate_artifact_config(args.max_artifact_bytes)?;
+    let action_log_limits = ActionLogLimits {
+        input_bytes: args.max_action_log_input_bytes,
+        output_bytes: args.max_action_log_output_bytes,
+        max_jobs: args.max_page_limit as usize,
+        timeout: Duration::from_secs(args.action_log_timeout_seconds),
+    };
+    ensure!(
+        action_log_limits.validate(),
+        "Actions diagnostic limits must be positive and output bytes must not exceed input bytes"
+    );
+    ensure!(
+        args.max_pr_diagnostic_input_bytes > 0,
+        "Pull-request diagnostic input limit must be positive"
+    );
     let discovery_url = args.discovery_url.clone().unwrap_or_else(|| {
         format!(
             "{}/.well-known/openid-configuration",
@@ -373,6 +415,9 @@ async fn main() -> anyhow::Result<()> {
         max_page_limit: args.max_page_limit.max(1),
         max_diff_bytes: args.max_diff_bytes.max(1),
         max_artifact_bytes: args.max_artifact_bytes,
+        action_log_limits,
+        action_audit_recorder: Arc::new(record_audit),
+        max_pr_diagnostic_input_bytes: args.max_pr_diagnostic_input_bytes,
         approval_store: args
             .approval_store
             .as_ref()
@@ -975,6 +1020,20 @@ fn structured_body_schema(operation: &str) -> Option<serde_json::Value> {
     let strings = || serde_json::json!({"type": "array", "items": {"type": "string"}});
     let integers = || serde_json::json!({"type": "array", "items": {"type": "integer"}});
     match operation {
+        "list_action_run_jobs" => Some(body_object_schema(
+            serde_json::json!({"expected_head_sha": {"type": "string", "pattern": "^[0-9a-fA-F]{40}([0-9a-fA-F]{24})?$"}}),
+            &["expected_head_sha"],
+        )),
+        "get_action_job_logs" => Some(body_object_schema(
+            serde_json::json!({
+                "expected_head_sha": {"type": "string", "pattern": "^[0-9a-fA-F]{40}([0-9a-fA-F]{24})?$"},
+                "job_id": {"type": "integer", "minimum": 1},
+                "attempt": {"type": "integer", "minimum": 1},
+                "max_bytes": {"type": "integer", "minimum": 1},
+                "tail": {"type": "boolean"}
+            }),
+            &["expected_head_sha", "job_id", "attempt"],
+        )),
         "stage_repository_file_content" => Some(body_object_schema(
             serde_json::json!({
                 "content": string(), "content_sha256": string(), "content_encoding": string()
@@ -1151,6 +1210,8 @@ fn mcp_operation_input_schema(operation: &str) -> serde_json::Value {
         "get_pull_request_diff",
         "list_releases",
         "list_action_runs",
+        "list_action_run_jobs",
+        "get_action_job_logs",
         "list_action_run_artifacts",
         "list_wiki_pages",
         "get_wiki_page",
@@ -1976,6 +2037,10 @@ async fn execute_mcp_operation_for_principal(
             }
             "get_pr_checks" => {
                 return pull_request_checks_response(request_id, state, principal, body, decision)
+                    .await;
+            }
+            "list_action_run_jobs" | "get_action_job_logs" => {
+                return action_diagnostic_response(request_id, state, principal, body, decision)
                     .await;
             }
             "create_branch" => {
@@ -4849,13 +4914,32 @@ async fn phase2_list_response(
                 Ok(target) => target,
                 Err(response) => return response,
             };
+            info!(%request_id, operation = "list_pull_request_reviews", phase = "upstream-start", "Forgejo diagnostic progress");
             match access
                 .forgejo
-                .list_pull_request_reviews(&access.token, &target, page)
+                .list_pull_request_reviews(
+                    &access.token,
+                    &target,
+                    page,
+                    state.max_pr_diagnostic_input_bytes,
+                )
                 .await
             {
-                Ok((page, status)) => (serde_json::to_value(&page).unwrap_or_default(), status),
+                Ok((page, status)) => {
+                    info!(%request_id, operation = "list_pull_request_reviews", phase = "upstream-complete", status, "Forgejo diagnostic progress");
+                    (serde_json::to_value(&page).unwrap_or_default(), status)
+                }
                 Err(err) => {
+                    info!(%request_id, operation = "list_pull_request_reviews", phase = "upstream-failed", "Forgejo diagnostic progress");
+                    audit_decision(
+                        request_id,
+                        &principal,
+                        Some(&access.mapping),
+                        &body,
+                        &decision,
+                        AuditDecision::DownstreamFailure,
+                        None,
+                    );
                     return forgejo_error_response(request_id, "Forgejo review list failed", err);
                 }
             }
@@ -5017,6 +5101,204 @@ async fn phase2_list_response(
         .into_response()
 }
 
+async fn action_diagnostic_response(
+    request_id: Uuid,
+    state: AppState,
+    principal: identity::Principal,
+    body: McpProbeRequest,
+    decision: policy::PolicyDecision,
+) -> Response {
+    let mut audit_body = body.clone();
+    audit_body.target = None;
+    audit_body.approval_id = None;
+    let record_decision =
+        |mapping: Option<&PrincipalMapping>, audit_body: &McpProbeRequest, verdict, upstream| {
+            (state.action_audit_recorder)(&decision_audit_event(
+                request_id, &principal, mapping, audit_body, &decision, verdict, upstream,
+            ));
+        };
+    let parsed = (|| {
+        if body.requested_operation.is_some()
+            || body.query.is_some()
+            || body.state.is_some()
+            || body.limit.is_some()
+            || body.cursor.is_some()
+            || body.approval_id.is_some()
+            || body.dry_run
+            || !body.unknown_fields.is_empty()
+        {
+            return Err(ActionLogError::InvalidRequest);
+        }
+        let target = NumberedTarget::parse(
+            body.target
+                .as_deref()
+                .ok_or(ActionLogError::InvalidRequest)?,
+        )
+        .map_err(|_| ActionLogError::InvalidRequest)?;
+        let value = body.body.as_deref().ok_or(ActionLogError::InvalidRequest)?;
+        Ok((target, value))
+    })();
+    let (target, value) = match parsed {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            record_decision(None, &audit_body, AuditDecision::Deny, None);
+            return error_response(StatusCode::BAD_REQUEST, request_id, &error.to_string());
+        }
+    };
+    audit_body.target = Some(format!(
+        "{}/{}#{}",
+        target.repository.owner, target.repository.repo, target.number
+    ));
+    let access = match forgejo_access(&state, &principal, request_id) {
+        Ok(access) => access,
+        Err(response) => return response,
+    };
+    let mut envelope = McpResponse {
+        request_id,
+        subject: principal.subject.clone(),
+        oauth_client: principal.oauth_client.clone(),
+        preferred_username: principal.preferred_username.clone(),
+        forgejo_login: Some(access.mapping.forgejo_login.clone()),
+        forgejo_user_id: access.mapping.forgejo_user_id,
+        trusted_delegation_headers: state.trusted_headers.delegated_headers(&access.mapping),
+        operation: body.operation.clone(),
+        allowed: true,
+        reason: "exact-candidate bounded Actions diagnostic returned".to_string(),
+        required_scope: decision.required_scope.to_string(),
+        approval_required: false,
+        target: body.target.clone(),
+        repository: None,
+        result: Some(serde_json::Value::Null),
+        limit: None,
+        next_cursor: None,
+    };
+    let envelope_bytes = serde_json::to_vec(&envelope)
+        .expect("typed diagnostic envelope serializes")
+        .len()
+        - 4;
+    let mut limits = state.action_log_limits;
+    limits.output_bytes = limits.output_bytes.saturating_sub(envelope_bytes);
+    if limits.output_bytes == 0 {
+        record_decision(
+            Some(&access.mapping),
+            &audit_body,
+            AuditDecision::Deny,
+            None,
+        );
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            request_id,
+            "Actions diagnostic identity envelope exceeds configured output bytes",
+        );
+    }
+    let result = if body.operation == "list_action_run_jobs" {
+        match serde_json::from_str::<ActionRunJobsRequest>(value) {
+            Ok(mut request)
+                if forgejo::canonical_action_head(&request.expected_head_sha).is_some() =>
+            {
+                request.expected_head_sha =
+                    forgejo::canonical_action_head(&request.expected_head_sha)
+                        .expect("validated candidate ID");
+                audit_body.target = Some(format!(
+                    "forgejo://action-run-jobs/{}/{}/{}?head={}",
+                    target.repository.owner,
+                    target.repository.repo,
+                    target.number,
+                    request.expected_head_sha
+                ));
+                access
+                    .forgejo
+                    .list_action_run_jobs(&access.token, &target, &request, limits)
+                    .await
+                    .and_then(|summary| {
+                        serde_json::to_value(summary).map_err(|_| ActionLogError::InvalidResponse)
+                    })
+            }
+            _ => Err(ActionLogError::InvalidRequest),
+        }
+    } else {
+        match serde_json::from_str::<ActionLogRequest>(value) {
+            Ok(mut request)
+                if forgejo::canonical_action_head(&request.expected_head_sha).is_some()
+                    && request.job_id > 0
+                    && request.attempt > 0 =>
+            {
+                request.expected_head_sha =
+                    forgejo::canonical_action_head(&request.expected_head_sha)
+                        .expect("validated candidate ID");
+                if request
+                    .max_bytes
+                    .is_some_and(|size| size == 0 || size > state.action_log_limits.output_bytes)
+                {
+                    record_decision(
+                        Some(&access.mapping),
+                        &audit_body,
+                        AuditDecision::Deny,
+                        None,
+                    );
+                    return error_response(
+                        StatusCode::BAD_REQUEST,
+                        request_id,
+                        "Actions diagnostic max_bytes exceeds configured output bytes",
+                    );
+                }
+                request.max_bytes = request.max_bytes.map(|size| size.min(limits.output_bytes));
+                // Audit the exact job/attempt/head, without logging diagnostic content.
+                audit_body.target = Some(format!(
+                    "forgejo://action-job-log/{}/{}/{}/{}/{}?head={}",
+                    target.repository.owner,
+                    target.repository.repo,
+                    target.number,
+                    request.job_id,
+                    request.attempt,
+                    request.expected_head_sha
+                ));
+                access
+                    .forgejo
+                    .get_action_job_logs(&access.token, &target, &request, limits)
+                    .await
+                    .and_then(|summary| {
+                        serde_json::to_value(summary).map_err(|_| ActionLogError::InvalidResponse)
+                    })
+            }
+            _ => Err(ActionLogError::InvalidRequest),
+        }
+    };
+    let result = match result {
+        Ok(result) => result,
+        Err(error) => {
+            record_decision(
+                Some(&access.mapping),
+                &audit_body,
+                if error == ActionLogError::InvalidRequest {
+                    AuditDecision::Deny
+                } else {
+                    AuditDecision::DownstreamFailure
+                },
+                error.upstream_status(),
+            );
+            let status = match error {
+                ActionLogError::InvalidRequest => StatusCode::BAD_REQUEST,
+                ActionLogError::StaleIdentity | ActionLogError::Nonterminal => StatusCode::CONFLICT,
+                ActionLogError::Timeout => StatusCode::GATEWAY_TIMEOUT,
+                ActionLogError::Upstream { status: Some(401) } => StatusCode::UNAUTHORIZED,
+                ActionLogError::Upstream { status: Some(403) } => StatusCode::FORBIDDEN,
+                ActionLogError::Upstream { status: Some(404) } => StatusCode::NOT_FOUND,
+                _ => StatusCode::BAD_GATEWAY,
+            };
+            return error_response(status, request_id, &error.to_string());
+        }
+    };
+    record_decision(
+        Some(&access.mapping),
+        &audit_body,
+        AuditDecision::Allow,
+        Some(200),
+    );
+    envelope.result = Some(result);
+    (StatusCode::OK, Json(envelope)).into_response()
+}
+
 fn action_runs_request_error(body: &McpProbeRequest) -> Option<&'static str> {
     (body.requested_operation.is_some()
         || body.query.is_some()
@@ -5057,16 +5339,34 @@ async fn pull_request_diff_response(
         Ok(access) => access,
         Err(response) => return response,
     };
+    info!(%request_id, operation = "get_pull_request_diff", phase = "upstream-start", "Forgejo diagnostic progress");
     let (diff, forgejo_status) = match access
         .forgejo
-        .get_pull_request_diff(&access.token, &target, max_files, state.max_diff_bytes)
+        .get_pull_request_diff(
+            &access.token,
+            &target,
+            max_files,
+            state.max_diff_bytes,
+            state.max_pr_diagnostic_input_bytes,
+        )
         .await
     {
         Ok(result) => result,
         Err(err) => {
+            info!(%request_id, operation = "get_pull_request_diff", phase = "upstream-failed", "Forgejo diagnostic progress");
+            audit_decision(
+                request_id,
+                &principal,
+                Some(&access.mapping),
+                &body,
+                &decision,
+                AuditDecision::DownstreamFailure,
+                None,
+            );
             return forgejo_error_response(request_id, "Forgejo pull-request diff failed", err);
         }
     };
+    info!(%request_id, operation = "get_pull_request_diff", phase = "upstream-complete", status = forgejo_status, "Forgejo diagnostic progress");
     audit_success(
         request_id,
         &principal,
@@ -5676,7 +5976,27 @@ fn audit_decision(
     audit_decision: AuditDecision,
     forgejo_status: Option<u16>,
 ) {
-    let event = AuditEvent {
+    record_audit(&decision_audit_event(
+        request_id,
+        principal,
+        mapping,
+        body,
+        decision,
+        audit_decision,
+        forgejo_status,
+    ));
+}
+
+fn decision_audit_event(
+    request_id: Uuid,
+    principal: &identity::Principal,
+    mapping: Option<&PrincipalMapping>,
+    body: &McpProbeRequest,
+    decision: &policy::PolicyDecision,
+    audit_decision: AuditDecision,
+    forgejo_status: Option<u16>,
+) -> AuditEvent {
+    AuditEvent {
         request_id,
         issuer: principal.issuer.clone(),
         subject: principal.subject.clone(),
@@ -5694,8 +6014,7 @@ fn audit_decision(
         forgejo_status,
         duration_ms: 0,
         response_bytes: 0,
-    };
-    record_audit(&event);
+    }
 }
 
 fn record_audit(event: &AuditEvent) {
@@ -5730,7 +6049,7 @@ mod tests {
         validate_rate_limit_config, validate_tls_urls,
     };
     use crate::content_staging::ContentStagingStore;
-    use crate::forgejo::ForgejoClient;
+    use crate::forgejo::{ActionLogLimits, ForgejoClient};
     use crate::forgejo::{RepositoryFileTarget, RepositoryFileWriteOptions};
     use crate::principal::{PrincipalMapper, TrustedHeaderConfig};
     use crate::rate_limit::AgentRateLimiter;
@@ -5749,10 +6068,565 @@ mod tests {
     const TEST_ISSUER: &str = "https://issuer.example/realms/agents";
     const TEST_SUBJECT: &str = "review-agent";
 
+    struct ActionDispatcherFixture {
+        state: AppState,
+        requests: Arc<Mutex<Vec<(String, bool)>>>,
+        server: std::thread::JoinHandle<()>,
+        audit_path: std::path::PathBuf,
+        headers: HeaderMap,
+    }
+
+    impl ActionDispatcherFixture {
+        fn new(responses: Vec<(u16, &'static str, String)>, output_bytes: usize) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let captured = Arc::clone(&requests);
+            let server = std::thread::spawn(move || {
+                for (status, content_type, body) in responses {
+                    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                    let mut stream = loop {
+                        match listener.accept() {
+                            Ok((stream, _)) => break stream,
+                            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                                assert!(
+                                    std::time::Instant::now() < deadline,
+                                    "missing upstream request"
+                                );
+                                std::thread::sleep(Duration::from_millis(1));
+                            }
+                            Err(error) => panic!("upstream accept failed: {error}"),
+                        }
+                    };
+                    stream.set_nonblocking(false).unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut request = String::new();
+                    reader.read_line(&mut request).unwrap();
+                    let mut authorized = false;
+                    loop {
+                        let mut line = String::new();
+                        reader.read_line(&mut line).unwrap();
+                        if line == "\r\n" || line.is_empty() {
+                            break;
+                        }
+                        authorized |= line
+                            .to_ascii_lowercase()
+                            .starts_with("authorization: token ");
+                    }
+                    captured
+                        .lock()
+                        .unwrap()
+                        .push((request.trim().to_string(), authorized));
+                    write!(stream, "HTTP/1.1 {status} Fixture\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                }
+            });
+            let boundary = RecordingForgejoBoundary::bind();
+            let mut state = review_test_state(&boundary);
+            use base64::Engine;
+            use ring::signature::KeyPair;
+            let random = ring::rand::SystemRandom::new();
+            let document = ring::signature::EcdsaKeyPair::generate_pkcs8(
+                &ring::signature::ECDSA_P256_SHA256_ASN1_SIGNING,
+                &random,
+            )
+            .unwrap();
+            let key = ring::signature::EcdsaKeyPair::from_pkcs8(
+                &ring::signature::ECDSA_P256_SHA256_ASN1_SIGNING,
+                document.as_ref(),
+                &random,
+            )
+            .unwrap();
+            let public = key.public_key().as_ref();
+            state.validator = Arc::new(identity::JwtValidator::from_jwks(
+                TEST_ISSUER,
+                "forgejo-mcp",
+                serde_json::from_value(serde_json::json!({"keys":[{
+                    "kty":"EC","kid":"action-fixture","alg":"ES256","use":"sig","crv":"P-256",
+                    "x":base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&public[1..33]),
+                    "y":base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&public[33..65])
+                }]}))
+                .unwrap(),
+            ));
+            let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256);
+            header.kid = Some("action-fixture".to_string());
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            let token = jsonwebtoken::encode(
+                &header,
+                &serde_json::json!({
+                    "iss":TEST_ISSUER,"sub":TEST_SUBJECT,"aud":"forgejo-mcp","exp":now+300,
+                    "iat":now,"scope":"forgejo:repo:read","preferred_username":"review-agent"
+                }),
+                &jsonwebtoken::EncodingKey::from_ec_der(document.as_ref()),
+            )
+            .unwrap();
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::AUTHORIZATION,
+                format!("Bearer {token}").parse().unwrap(),
+            );
+            state.forgejo = Some(
+                ForgejoClient::with_timeouts(url, Duration::from_secs(1), Duration::from_secs(1))
+                    .unwrap(),
+            );
+            state.action_log_limits.timeout = Duration::from_secs(2);
+            state.action_log_limits.output_bytes = output_bytes;
+            let audit_path = std::env::temp_dir()
+                .join(format!("action-dispatch-audit-{}.jsonl", Uuid::now_v7()));
+            let sink = audit::JsonlAuditSink::open(&audit_path).unwrap();
+            state.action_audit_recorder = Arc::new(move |event| sink.record(event).unwrap());
+            Self {
+                state,
+                requests,
+                server,
+                audit_path,
+                headers,
+            }
+        }
+
+        async fn call(
+            self,
+            name: &str,
+            body: serde_json::Value,
+        ) -> (
+            StatusCode,
+            Vec<u8>,
+            Vec<(String, bool)>,
+            Vec<audit::AuditEvent>,
+            String,
+        ) {
+            self.call_mode(name, body, false).await
+        }
+
+        async fn call_mode(
+            self,
+            name: &str,
+            body: serde_json::Value,
+            rpc: bool,
+        ) -> (
+            StatusCode,
+            Vec<u8>,
+            Vec<(String, bool)>,
+            Vec<audit::AuditEvent>,
+            String,
+        ) {
+            let params = serde_json::json!({"name":name,"arguments":{"target":"rawholding/example#44","body":body}});
+            let request = mcp_operation_from_tool_call(
+                serde_json::from_value::<ToolsCallParams>(params.clone()).unwrap(),
+            )
+            .unwrap();
+            let principal = Principal {
+                issuer: TEST_ISSUER.to_string(),
+                subject: TEST_SUBJECT.to_string(),
+                oauth_client: None,
+                scopes: BTreeSet::from(["forgejo:repo:read".to_string()]),
+                preferred_username: Some("review-agent".to_string()),
+            };
+            let response = if rpc {
+                let body = serde_json::json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":params});
+                super::json_rpc_handler(self.state, self.headers, body).await
+            } else {
+                execute_mcp_operation_for_principal(Uuid::now_v7(), self.state, principal, request)
+                    .await
+            };
+            let status = response.status();
+            let bytes = to_bytes(response.into_body(), 1_048_576)
+                .await
+                .unwrap()
+                .to_vec();
+            self.server.join().unwrap();
+            let requests = Arc::try_unwrap(self.requests)
+                .unwrap()
+                .into_inner()
+                .unwrap();
+            let audit_text = std::fs::read_to_string(&self.audit_path).unwrap();
+            let events = audit_text
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            std::fs::remove_file(self.audit_path).unwrap();
+            (status, bytes, requests, events, audit_text)
+        }
+    }
+
+    fn action_run_response() -> (u16, &'static str, String) {
+        (200, "application/json", serde_json::json!({"id":44,"commit_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","repository":{"id":9,"full_name":"rawholding/example"}}).to_string())
+    }
+
+    fn action_jobs_response(attempt: u64) -> (u16, &'static str, String) {
+        (200, "application/json", serde_json::json!([{"id":91,"run_id":44,"repo_id":9,"attempt":attempt,"handle":format!("task-{attempt}"),"name":"typecheck","status":"failure"}]).to_string())
+    }
+
+    #[tokio::test]
+    async fn action_dispatcher_json_rpc_authenticates_and_returns_both_diagnostics() {
+        for name in ["list_action_run_jobs", "get_action_job_logs"] {
+            let mut responses = vec![action_run_response(), action_jobs_response(2)];
+            let mut body =
+                serde_json::json!({"expected_head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"});
+            if name == "get_action_job_logs" {
+                responses.extend([
+                    (
+                        200,
+                        "text/plain",
+                        "Authorization: Bearer private-rpc-marker\nbounded diagnostic".to_string(),
+                    ),
+                    action_run_response(),
+                    action_jobs_response(2),
+                ]);
+                body["job_id"] = serde_json::json!(91);
+                body["attempt"] = serde_json::json!(2);
+            }
+            let fixture = ActionDispatcherFixture::new(responses, 2048);
+            let (status, bytes, requests, events, audit) =
+                fixture.call_mode(name, body, true).await;
+            assert_eq!(status, StatusCode::OK);
+            let rpc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(rpc["id"], 7);
+            assert_eq!(rpc["result"]["isError"], false);
+            let result = &rpc["result"]["structuredContent"];
+            assert_eq!(result["operation"], name);
+            assert_eq!(result["forgejo_user_id"], 466);
+            assert_eq!(result["forgejo_login"], "review-agent");
+            assert!(serde_json::to_vec(result).unwrap().len() <= 2048);
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(
+                    rpc["result"]["content"][0]["text"].as_str().unwrap()
+                )
+                .unwrap(),
+                *result
+            );
+            assert!(requests.iter().all(|(_, authorized)| *authorized));
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].decision, audit::AuditDecision::Allow);
+            assert_eq!(events[0].subject, TEST_SUBJECT);
+            assert!(!String::from_utf8_lossy(&bytes).contains("private-rpc-marker"));
+            assert!(!audit.contains("private-rpc-marker"));
+            assert!(!audit.contains("bounded diagnostic"));
+        }
+    }
+
+    #[tokio::test]
+    async fn action_dispatcher_forgejo_acl_denial_discards_upstream_body() {
+        let fixture = ActionDispatcherFixture::new(
+            vec![(
+                403,
+                "application/json",
+                "Bearer private-acl-marker access_token=upstream-secret".to_string(),
+            )],
+            2048,
+        );
+        let (status, bytes, requests, events, audit) = fixture
+            .call(
+                "list_action_run_jobs",
+                serde_json::json!({"expected_head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].1);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].decision, audit::AuditDecision::DownstreamFailure);
+        assert_eq!(events[0].forgejo_status, Some(403));
+        for marker in [
+            "private-acl-marker",
+            "access_token",
+            "upstream-secret",
+            "Bearer",
+        ] {
+            assert!(!audit.contains(marker));
+            assert!(!String::from_utf8_lossy(&bytes).contains(marker));
+        }
+    }
+
+    #[tokio::test]
+    async fn action_dispatcher_jobs_preserve_mapped_identity_and_durable_audit() {
+        let fixture = ActionDispatcherFixture::new(
+            vec![action_run_response(), action_jobs_response(2)],
+            2048,
+        );
+        let (status, bytes, requests, events, audit) = fixture
+            .call(
+                "list_action_run_jobs",
+                serde_json::json!({"expected_head_sha":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(bytes.len() <= 2048);
+        let result: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(result["allowed"], true);
+        assert_eq!(result["forgejo_login"], "review-agent");
+        assert_eq!(result["forgejo_user_id"], 466);
+        assert_eq!(result["required_scope"], "forgejo:repo:read");
+        assert_eq!(result["result"]["jobs"][0]["attempt"], 2);
+        assert!(
+            result["result"]["jobs"][0]["handle"]
+                .as_str()
+                .unwrap()
+                .starts_with("sha256:")
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .map(|(line, _)| line.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "GET /api/v1/repos/rawholding/example/actions/runs/44 HTTP/1.1",
+                "GET /api/v1/repos/rawholding/example/actions/runs/44/jobs HTTP/1.1"
+            ]
+        );
+        assert!(requests.iter().all(|(_, authorized)| *authorized));
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].decision, audit::AuditDecision::Allow);
+        assert_eq!(events[0].forgejo_user_id, Some(466));
+        assert_eq!(events[0].forgejo_status, Some(200));
+        assert_eq!(
+            events[0].target.as_deref(),
+            Some(
+                "forgejo://action-run-jobs/rawholding/example/44?head=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            )
+        );
+        assert!(!audit.contains("task-2"));
+        assert!(!events[0].contains_sensitive_material());
+        let response = axum::response::Response::builder()
+            .status(status)
+            .body(axum::body::Body::from(bytes))
+            .unwrap();
+        let rpc = super::wrap_operation_response(Some(serde_json::json!(7)), response, false).await;
+        let rpc: serde_json::Value =
+            serde_json::from_slice(&to_bytes(rpc.into_body(), 1_048_576).await.unwrap()).unwrap();
+        assert_eq!(rpc["id"], 7);
+        assert_eq!(rpc["result"]["structuredContent"], result);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(
+                rpc["result"]["content"][0]["text"].as_str().unwrap()
+            )
+            .unwrap(),
+            result
+        );
+    }
+
+    #[tokio::test]
+    async fn action_dispatcher_logs_bound_the_full_identity_result_and_redact_before_audit() {
+        let log = format!(
+            "Authorization: Bearer private-fixture-marker\naccess_token=second-private-marker\n{}",
+            "diagnostic Å\\\"\n".repeat(400)
+        );
+        let fixture = ActionDispatcherFixture::new(
+            vec![
+                action_run_response(),
+                action_jobs_response(2),
+                (200, "text/plain", log),
+                action_run_response(),
+                action_jobs_response(2),
+            ],
+            2048,
+        );
+        let (status, bytes, requests, events, audit) = fixture.call("get_action_job_logs", serde_json::json!({"expected_head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","job_id":91,"attempt":2})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            bytes.len() <= 2048,
+            "complete mapped response exceeds configured output budget"
+        );
+        let result: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(result["forgejo_user_id"], 466);
+        assert_eq!(result["result"]["attempt"], 2);
+        assert_eq!(result["result"]["truncated"], true);
+        assert_eq!(result["result"]["redacted"], true);
+        let text = result["result"]["text"].as_str().unwrap();
+        assert_eq!(result["result"]["returned_bytes"], text.len());
+        assert!(
+            !String::from_utf8(bytes)
+                .unwrap()
+                .contains("private-fixture-marker")
+        );
+        assert!(!text.contains("second-private-marker"));
+        assert_eq!(requests.len(), 5);
+        assert_eq!(
+            requests[2].0,
+            "GET /api/v1/repos/rawholding/example/actions/jobs/91/logs?attempt=2 HTTP/1.1"
+        );
+        assert!(requests.iter().all(|(_, authorized)| *authorized));
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].decision, audit::AuditDecision::Allow);
+        assert_eq!(
+            events[0].target.as_deref(),
+            Some(
+                "forgejo://action-job-log/rawholding/example/44/91/2?head=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            )
+        );
+        for marker in [
+            "private-fixture-marker",
+            "second-private-marker",
+            "diagnostic",
+            "Authorization",
+            "access_token",
+        ] {
+            assert!(!audit.contains(marker));
+        }
+    }
+
+    #[tokio::test]
+    async fn action_dispatcher_rejects_same_head_rerun_without_returning_old_logs() {
+        let fixture = ActionDispatcherFixture::new(
+            vec![
+                action_run_response(),
+                action_jobs_response(2),
+                (
+                    200,
+                    "text/plain",
+                    "old attempt private diagnostic".to_string(),
+                ),
+                action_run_response(),
+                action_jobs_response(3),
+            ],
+            2048,
+        );
+        let (status, bytes, requests, events, audit) = fixture.call("get_action_job_logs", serde_json::json!({"expected_head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","job_id":91,"attempt":2})).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(requests.len(), 5);
+        assert!(!String::from_utf8(bytes).unwrap().contains("old attempt"));
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].decision, audit::AuditDecision::DownstreamFailure);
+        assert!(!audit.contains("old attempt"));
+    }
+
+    #[tokio::test]
+    async fn action_dispatcher_invalid_head_never_persists_raw_input() {
+        for name in ["list_action_run_jobs", "get_action_job_logs"] {
+            let fixture = ActionDispatcherFixture::new(vec![], 2048);
+            let mut body = serde_json::json!({"expected_head_sha":"Bearer private-fixture-marker access_token=second-private-marker"});
+            if name == "get_action_job_logs" {
+                body["job_id"] = serde_json::json!(91);
+                body["attempt"] = serde_json::json!(2);
+            }
+            let (status, bytes, requests, events, audit) = fixture.call(name, body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert!(requests.is_empty());
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].decision, audit::AuditDecision::Deny);
+            assert_eq!(events[0].target.as_deref(), Some("rawholding/example#44"));
+            assert!(!events[0].contains_sensitive_material());
+            for marker in [
+                "Bearer",
+                "access_token",
+                "private-fixture-marker",
+                "second-private-marker",
+            ] {
+                assert!(!audit.contains(marker));
+                assert!(!String::from_utf8_lossy(&bytes).contains(marker));
+            }
+        }
+    }
+
     #[test]
     fn artifact_download_limit_must_be_positive() {
         assert!(validate_artifact_config(1).is_ok());
         assert!(validate_artifact_config(0).is_err());
+    }
+
+    #[tokio::test]
+    async fn action_diagnostics_scope_and_invalid_fields_never_reach_forgejo() {
+        for (name, scope, body, expected) in [
+            (
+                "list_action_run_jobs",
+                "forgejo:pr:read",
+                r#"{"expected_head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#,
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "get_action_job_logs",
+                "forgejo:pr:read",
+                r#"{"expected_head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","job_id":3,"attempt":2}"#,
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "get_action_job_logs",
+                "forgejo:repo:read",
+                r#"{"expected_head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","job_id":3,"attempt":2,"url":"https://other.invalid"}"#,
+                StatusCode::BAD_REQUEST,
+            ),
+        ] {
+            let boundary = RecordingForgejoBoundary::bind();
+            let request = mcp_operation_from_tool_call(
+                serde_json::from_value::<ToolsCallParams>(serde_json::json!({
+                    "name": name, "arguments": {"target":"Rawholding/example#2", "body":body}
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let principal = Principal {
+                issuer: TEST_ISSUER.to_string(),
+                subject: TEST_SUBJECT.to_string(),
+                oauth_client: None,
+                scopes: BTreeSet::from([scope.to_string()]),
+                preferred_username: None,
+            };
+            let response = execute_mcp_operation_for_principal(
+                Uuid::now_v7(),
+                review_test_state(&boundary),
+                principal,
+                request,
+            )
+            .await;
+            assert_eq!(response.status(), expected);
+            assert_eq!(boundary.recorded_request_count(), 0);
+        }
+    }
+
+    #[test]
+    fn action_diagnostics_discovery_requires_repository_scope_and_exact_attempt() {
+        let registry = OperationRegistry::current();
+        let denied =
+            mcp_tool_descriptors(&registry, &BTreeSet::from(["forgejo:pr:read".to_string()]));
+        for name in ["list_action_run_jobs", "get_action_job_logs"] {
+            assert!(!denied.iter().any(|tool| tool["name"] == name));
+            let operation = registry.operation(name).unwrap();
+            assert_eq!(operation.scope, "forgejo:repo:read");
+            assert!(!operation.approval_required);
+        }
+        let allowed = mcp_tool_descriptors(
+            &registry,
+            &BTreeSet::from(["forgejo:repo:read".to_string()]),
+        );
+        assert!(
+            allowed
+                .iter()
+                .any(|tool| tool["name"] == "get_action_job_logs")
+        );
+        let schema = super::structured_body_schema("get_action_job_logs").unwrap();
+        assert_eq!(schema["additionalProperties"], false);
+        assert_eq!(
+            schema["required"],
+            serde_json::json!(["expected_head_sha", "job_id", "attempt"])
+        );
+        assert_eq!(schema["properties"]["attempt"]["minimum"], 1);
+    }
+
+    #[tokio::test]
+    async fn action_diagnostics_reject_an_oversize_identity_envelope_before_upstream() {
+        let boundary = RecordingForgejoBoundary::bind();
+        let mut state = review_test_state(&boundary);
+        state.action_log_limits.output_bytes = 64;
+        let request = mcp_operation_from_tool_call(serde_json::from_value::<ToolsCallParams>(serde_json::json!({
+            "name":"get_action_job_logs", "arguments":{"target":"example/project#44","body":{"expected_head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","job_id":91,"attempt":2}}
+        })).unwrap()).unwrap();
+        let principal = Principal {
+            issuer: TEST_ISSUER.to_string(),
+            subject: TEST_SUBJECT.to_string(),
+            oauth_client: None,
+            scopes: BTreeSet::from(["forgejo:repo:read".to_string()]),
+            preferred_username: None,
+        };
+        let response =
+            execute_mcp_operation_for_principal(Uuid::now_v7(), state, principal, request).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(boundary.recorded_request_count(), 0);
     }
 
     #[test]
@@ -5874,7 +6748,15 @@ mod tests {
             trusted_headers: TrustedHeaderConfig::new("X-WEBAUTH-USER", None, None),
             max_page_limit: 50,
             max_diff_bytes: 65_536,
+            max_pr_diagnostic_input_bytes: 1024 * 1024,
             max_artifact_bytes: 1024 * 1024,
+            action_log_limits: ActionLogLimits {
+                input_bytes: 1024 * 1024,
+                output_bytes: 65_536,
+                max_jobs: 50,
+                timeout: Duration::from_millis(100),
+            },
+            action_audit_recorder: Arc::new(super::record_audit),
             approval_store: None,
             content_staging_store: None,
             agent_rate_limiter: AgentRateLimiter::new(100, Duration::from_secs(60), 100),

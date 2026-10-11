@@ -7,8 +7,8 @@ Generated from the pinned Forgejo Swagger document.
 - SHA-256: `a41f976f1d616e273c0a1855a625928e59e758f324f0b02fc247a25a5469be84`
 - Refresh review: `docs/generated/forgejo-api-coverage-review-16.0.0.md`
 - Total operations: `506`
-- Semantic overlay operations: `35`
-- Disabled metadata-only operations: `471`
+- Semantic overlay operations: `38`
+- Disabled metadata-only operations: `468`
 - Approval-required operations: `282`
 - Destructive operations: `74`
 - Admin operations: `51`
@@ -58,8 +58,11 @@ scope, risk class, output limit, and approval policy.
 | `update_repository` | `PATCH` | `/repos/{owner}/{repo}` | `repoEdit` | `write_mutating` | `yes` |
 | `download_action_artifact` | `GET` | `/repos/{owner}/{repo}/actions/artifacts/{artifact_id}` | `GetActionArtifact` | `read_private` | `no` |
 | `download_action_artifact` | `GET` | `/repos/{owner}/{repo}/actions/artifacts/{artifact_id}/zip` | `DownloadActionArtifact` | `read_private` | `no` |
+| `get_action_job_logs` | `GET` | `/repos/{owner}/{repo}/actions/jobs/{job_id}/logs` | `repoGetActionJobLogs` | `read_private` | `no` |
 | `list_action_runs` | `GET` | `/repos/{owner}/{repo}/actions/runs` | `ListActionRuns` | `read_private` | `no` |
+| `list_action_run_jobs` | `GET` | `/repos/{owner}/{repo}/actions/runs/{run_id}` | `ActionRun` | `read_private` | `no` |
 | `list_action_run_artifacts` | `GET` | `/repos/{owner}/{repo}/actions/runs/{run_id}/artifacts` | `ListActionRunArtifacts` | `read_private` | `no` |
+| `list_action_run_jobs` | `GET` | `/repos/{owner}/{repo}/actions/runs/{run_id}/jobs` | `ListActionRunJobs` | `read_private` | `no` |
 | `update_branch_protection` | `PATCH` | `/repos/{owner}/{repo}/branch_protections/{name}` | `repoEditBranchProtection` | `write_mutating` | `yes` |
 | `list_repository_branches` | `GET` | `/repos/{owner}/{repo}/branches` | `repoListBranches` | `read_private` | `no` |
 | `create_branch` | `POST` | `/repos/{owner}/{repo}/branches` | `repoCreateBranch` | `write_mutating` | `yes` |

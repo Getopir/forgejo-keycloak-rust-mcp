@@ -397,6 +397,20 @@ impl OperationRegistry {
                 description: "Create or publish a repository release through mapped Forgejo identity.",
             },
             Operation {
+                name: "list_action_run_jobs",
+                scope: "forgejo:repo:read",
+                risk: RiskClass::ReadPrivate,
+                approval_required: false,
+                description: "List bounded API job identities and attempts bound to one exact candidate run.",
+            },
+            Operation {
+                name: "get_action_job_logs",
+                scope: "forgejo:repo:read",
+                risk: RiskClass::ReadPrivate,
+                approval_required: false,
+                description: "Read bounded redacted terminal job logs with exact repository, run, candidate and attempt verification.",
+            },
+            Operation {
                 name: "upload_release_asset",
                 scope: "forgejo:release:write",
                 risk: RiskClass::WriteAdditive,
@@ -781,6 +795,9 @@ fn semantic_operation(method: &str, path: &str) -> Option<&'static str> {
         ("GET", "/repos/{owner}/{repo}/pulls/{index}.{diffType}") => Some("get_pull_request_diff"),
         ("GET", "/repos/{owner}/{repo}/releases") => Some("list_releases"),
         ("GET", "/repos/{owner}/{repo}/actions/runs") => Some("list_action_runs"),
+        ("GET", "/repos/{owner}/{repo}/actions/runs/{run_id}") => Some("list_action_run_jobs"),
+        ("GET", "/repos/{owner}/{repo}/actions/runs/{run_id}/jobs") => Some("list_action_run_jobs"),
+        ("GET", "/repos/{owner}/{repo}/actions/jobs/{job_id}/logs") => Some("get_action_job_logs"),
         ("GET", "/repos/{owner}/{repo}/actions/runs/{run_id}/artifacts") => {
             Some("list_action_run_artifacts")
         }
@@ -950,7 +967,7 @@ mod tests {
     }
 
     #[test]
-    fn forgejo_16_refresh_endpoints_are_disabled_except_reviewed_artifact_reads() {
+    fn forgejo_16_refresh_endpoints_are_disabled_except_reviewed_artifact_and_diagnostic_reads() {
         let catalog = ForgejoApiCatalog::current().unwrap();
         let added = [
             ("GET", "/actions/run"),
@@ -1006,6 +1023,20 @@ mod tests {
                     endpoint.semantic_operation.as_deref(),
                     Some("download_action_artifact")
                 );
+            } else if path == "/repos/{owner}/{repo}/actions/jobs/{job_id}/logs" && method == "GET"
+            {
+                assert_eq!(endpoint.exposure, EndpointExposure::SemanticOverlay);
+                assert_eq!(
+                    endpoint.semantic_operation.as_deref(),
+                    Some("get_action_job_logs")
+                );
+            } else if path == "/repos/{owner}/{repo}/actions/runs/{run_id}/jobs" && method == "GET"
+            {
+                assert_eq!(endpoint.exposure, EndpointExposure::SemanticOverlay);
+                assert_eq!(
+                    endpoint.semantic_operation.as_deref(),
+                    Some("list_action_run_jobs")
+                );
             } else {
                 assert_eq!(endpoint.exposure, EndpointExposure::Disabled);
                 assert!(endpoint.semantic_operation.is_none());
@@ -1023,7 +1054,7 @@ mod tests {
             .iter()
             .filter(|endpoint| endpoint.exposure == EndpointExposure::SemanticOverlay)
             .count();
-        assert_eq!(semantic, 37);
+        assert_eq!(semantic, 40);
         assert!(
             catalog
                 .endpoints
@@ -1133,6 +1164,8 @@ mod tests {
             "list_notifications",
             "list_action_run_artifacts",
             "list_action_runs",
+            "list_action_run_jobs",
+            "get_action_job_logs",
             "list_pull_request_reviews",
             "list_pull_requests",
             "list_releases",
