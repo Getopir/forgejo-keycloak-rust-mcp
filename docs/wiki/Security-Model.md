@@ -13,6 +13,8 @@ The maintained [Threat Model](Threat-Model.md) documents protected assets, trust
 
 Pull requests and pushes are scanned with a checksum-verified, pinned Gitleaks binary before Rust CI checks run. Structured audit events can be exported to an append-only JSONL file on durable storage with `FORGEJO_MCPD_AUDIT_LOG`. Enabled mapped agents are protected by bounded per-identity token buckets; reverse-proxy limits remain required for aggregate and non-agent traffic.
 
+Internal CI and release-SBOM jobs copy the runner-provided system roots into job-owned CA bundles, append the fingerprint-verified Forgejo intermediate, and export those bundles for OpenSSL, curl, Git, Cargo, and Node. They do not modify the container system trust store and therefore support a read-only `/etc/ssl/certs` runner mount. The current runner supplies its populated ambient bundle at `/etc/ssl/certs/ca-certificates.crt`; an equivalent configuration may provide that file without a bind mount.
+
 Report suspected vulnerabilities to the monitored `info@getopir.com` project
 role address rather than a maintainer's personal address. Do not use a public
 issue. The complete [security policy](https://codeberg.org/GetOpir/forgejo-keycloak-rust-mcp/src/branch/main/SECURITY.md)
