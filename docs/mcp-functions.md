@@ -270,6 +270,8 @@ Resource summaries include `resource_uri` values. Current forms are:
 | `get_pr_checks` | `forgejo:pr:read` | Read private | No | Returns at most 50 bounded check summaries for the PR head SHA. |
 | `list_action_runs` | `forgejo:repo:read` | Read private | No | Lists at most 50 bounded action-run summaries with pagination and an optional status filter. |
 | `list_action_run_artifacts` | `forgejo:repo:read` | Read private | No | Lists bounded metadata for `owner/repository#run_id`; each item contains a gateway download URL, never an upstream URL or credential. |
+| `list_action_run_jobs` | `forgejo:repo:read` | Read private | No | Lists jobs for `owner/repository#run_id` after checking `body.expected_head_sha`; returns real attempt numbers and opaque handle digests. |
+| `get_action_job_logs` | `forgejo:repo:read` | Read private | No | Reads one exact terminal job attempt, checks the current candidate before and after transfer, and returns bounded redacted text with explicit completeness and SHA-256 metadata. |
 | `list_releases` | `forgejo:release:read` | Read private | No | Lists bounded release summaries for `owner/repository`. |
 | `list_notifications` | `forgejo:notification:read` | Read private | No | Lists bounded notification summaries for the mapped Forgejo principal. |
 | `list_wiki_pages` | `forgejo:wiki:read` | Read private | No | Lists bounded wiki page metadata for `owner/repository`. |
@@ -320,6 +322,21 @@ List tools accept:
 - `state`: optional Forgejo state or notification status filter where the endpoint supports it
 
 `list_action_run_artifacts` accepts `target`, `limit`, and `cursor`. Download the selected artifact from its returned `/artifacts/{owner}/{repo}/{run_id}/{artifact_id}` URL with the caller's Keycloak bearer token. Downloads are not MCP results: the gateway applies the separate `download_action_artifact` policy to the exact run and artifact identity, then streams bytes directly from Forgejo while enforcing repository ACLs and `FORGEJO_MCPD_MAX_ARTIFACT_BYTES` before and during transfer. The HTTP response is private and non-cacheable. Audit records report success only at upstream EOF and report an incomplete or failed stream once as `downstream_failure`.
+
+### Exact-attempt CI diagnostics
+
+`list_action_run_jobs` requires a JSON `body` containing `expected_head_sha` (40 or 64 hexadecimal characters). `get_action_job_logs` additionally requires positive `job_id` and `attempt`, with optional lower text ceiling `max_bytes` and `tail=true`. The configured output bound covers the serialized operation result and mapped-identity envelope, so escaped text and metadata can reduce returned text below `max_bytes`; metadata that cannot fit is rejected before log delivery. Both use the mapped Forgejo client and repository ACLs; neither accepts upstream URLs, tokens, filters, pagination, approvals, or dry-run parameters. The attempt comes from Forgejo's job listing, never a guessed constant. A mismatched repository, run, head, job, attempt, or changed task handle fails closed. Running jobs have no terminal receipt and are rejected.
+
+The input limit applies separately to each upstream response: run metadata and jobs before reading, the complete log, and run metadata and jobs during revalidation. Aggregate transfer time is bounded by one configured operation deadline, not separate per-response allowances.
+
+Log reads require complete HTTP 200 plaintext, valid UTF-8, and configured input/whole-operation bounds. The gateway rechecks run and job identity after transfer, redacts the whole document before head/tail selection, and returns source/redacted/returned byte counts, redacted/returned SHA-256, `truncated`, and `redacted`. SHA-256 identifies redacted diagnostic bytes, not a release artifact or its ZIP wrapper. Authorization, cookies, recognizable credential assignments, JWTs, common API-key formats, the mapped credential, and private-key blocks are removed; pattern redaction cannot identify every arbitrary secret, so CI must not print credentials. Redirects, partial responses, upstream error bodies, invalid content types, and incomplete streams never become log receipts. Audit targets bind repository/run/job/attempt/head without storing text.
+
+```json
+{"operation":"list_action_run_jobs","target":"example/project#733","body":"{\"expected_head_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}"}
+{"operation":"get_action_job_logs","target":"example/project#733","body":"{\"expected_head_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"job_id\":91,\"attempt\":2,\"max_bytes\":4096,\"tail\":true}"}
+```
+
+`list_pull_request_reviews` returns full `body`, login-string `user`, `id`, upstream `state`, exact `commit_id`, and `dismissed`, `stale`, and `official` observations. Missing fields remain null, not invented evidence. `COMMENT` is not a PASS verdict or protected-branch approval; consumers must validate explicit evidence and an independent reviewer for the current revision. Oversized input pages fail, and `next_cursor` means more reviews remain. Review and diff operations share one configured deadline across upstream requests and report safe request-ID phase diagnostics.
 
 Examples:
 

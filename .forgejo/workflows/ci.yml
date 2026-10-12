@@ -14,14 +14,30 @@ jobs:
     steps:
       - name: Install checkout runtime
         run: |
+          set -eu
           apt-get update
-          apt-get install -y --no-install-recommends ca-certificates curl git nodejs openssl
-          echo | openssl s_client -showcerts -connect forgejo.lan:443 -servername forgejo.lan 2>/dev/null > /tmp/forgejo-chain.pem
-          awk '/BEGIN CERTIFICATE/{n++} n==2{print} n==2 && /END CERTIFICATE/{exit}' /tmp/forgejo-chain.pem > /usr/local/share/ca-certificates/forgejo-intermediate-ca.crt
-          test "$(openssl x509 -in /usr/local/share/ca-certificates/forgejo-intermediate-ca.crt -noout -fingerprint -sha256)" = "sha256 Fingerprint=CB:A6:94:A4:AB:BA:22:8A:31:EA:F5:1E:B2:20:CF:DD:AC:69:30:BF:D5:40:43:B7:18:34:50:F0:21:5F:44:96"
-          update-ca-certificates
+          apt-get install -y --no-install-recommends curl git nodejs openssl
+          ca_dir="$(mktemp -d /tmp/forgejo-ci-ca.XXXXXX)"
+          chain="${ca_dir}/forgejo-chain.pem"
+          intermediate="${ca_dir}/forgejo-intermediate-ca.pem"
+          bundle="${ca_dir}/ca-certificates.crt"
+          echo | openssl s_client -showcerts -connect forgejo.lan:443 -servername forgejo.lan 2>/dev/null > "${chain}"
+          awk '/BEGIN CERTIFICATE/{n++} n==2{print} n==2 && /END CERTIFICATE/{exit}' "${chain}" > "${intermediate}"
+          test "$(openssl x509 -in "${intermediate}" -noout -fingerprint -sha256)" = "sha256 Fingerprint=CB:A6:94:A4:AB:BA:22:8A:31:EA:F5:1E:B2:20:CF:DD:AC:69:30:BF:D5:40:43:B7:18:34:50:F0:21:5F:44:96"
+          test -s /etc/ssl/certs/ca-certificates.crt
+          cp /etc/ssl/certs/ca-certificates.crt "${bundle}"
+          cat "${intermediate}" >> "${bundle}"
+          chmod 0755 "${ca_dir}"
+          chmod 0444 "${bundle}"
+          {
+            echo "SSL_CERT_FILE=${bundle}"
+            echo "CURL_CA_BUNDLE=${bundle}"
+            echo "GIT_SSL_CAINFO=${bundle}"
+            echo "CARGO_HTTP_CAINFO=${bundle}"
+            echo "NODE_EXTRA_CA_CERTS=${bundle}"
+          } >> "${GITHUB_ENV}"
           rustup component add rustfmt clippy llvm-tools-preview
-          rm -f /tmp/forgejo-chain.pem
+          rm -f "${chain}"
           rm -rf /var/lib/apt/lists/*
       - uses: actions/checkout@v4
         with:

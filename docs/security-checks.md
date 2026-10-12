@@ -49,6 +49,8 @@ Do not commit generated SBOM files. Attach them to hosted release artifacts.
 
 `.forgejo/workflows/ci.yml` runs on the attached self-hosted Forgejo Actions runner. Every push and pull request is scanned with the pinned Gitleaks release before the Rust checks run. CI verifies the downloaded scanner archive against its published SHA-256 digest and scans the complete checked-out Git history with redacted findings.
 
+The internal CI and release-SBOM jobs preserve the runner-provided system roots in job-owned CA bundles, append the fingerprint-verified Forgejo intermediate, and export those bundles for OpenSSL, curl, Git, Cargo, and Node. The workflows do not update the container system trust store, so they remain compatible with runners that mount `/etc/ssl/certs` read-only. The current runner provides its populated ambient bundle at `/etc/ssl/certs/ca-certificates.crt`; an equivalent runner configuration may supply that file without a bind mount.
+
 Run the same scan locally with Gitleaks `8.30.1`:
 
 ```sh

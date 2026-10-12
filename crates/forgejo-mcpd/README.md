@@ -12,6 +12,8 @@ Keycloak authenticates the caller. The Rust gateway authorizes the requested
 operation class. Forgejo remains the final authority for repository and
 organization access.
 
+CI diagnostics bind one candidate run and real terminal job attempt, redact complete bounded UTF-8 logs, and return explicit truncation and diagnostic-byte digests. Audit records contain validated repository/run/job/attempt/head identity, never raw invalid candidate input or log content. Dispatcher and authenticated JSON-RPC tests cover mapped identity, upstream ACL denial, redaction, response budgets and rerun rejection using isolated durable audit files. Review reads preserve exact upstream commit IDs and complete verdict bodies. Configured whole-operation deadlines and safe phase logs support timeout diagnosis without exposing credentials. See [MCP functions](../../docs/mcp-functions.md#exact-attempt-ci-diagnostics) and [configuration](../../docs/configuration.md).
+
 The package installs two binaries:
 
 ```text

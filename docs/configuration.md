@@ -19,6 +19,10 @@
 | `--trusted-full-name-header` | `FORGEJO_MCPD_TRUSTED_FULL_NAME_HEADER` | No | Optional trusted reverse-proxy full-name header generated from the mapping. |
 | `--max-page-limit` | `FORGEJO_MCPD_MAX_PAGE_LIMIT` | No | Maximum item count for list-style Phase 2 responses. Defaults to `50`. |
 | `--max-diff-bytes` | `FORGEJO_MCPD_MAX_DIFF_BYTES` | No | Maximum UTF-8 bytes returned by `get_pull_request_diff`. Defaults to `65536`. |
+| `--max-pr-diagnostic-input-bytes` | `FORGEJO_MCPD_MAX_PR_DIAGNOSTIC_INPUT_BYTES` | No | Maximum upstream bytes per review page or diff metadata/text response. Defaults to `262144`; zero is rejected. Oversized reviews fail rather than return incomplete evidence. |
+| `--max-action-log-input-bytes` | `FORGEJO_MCPD_MAX_ACTION_LOG_INPUT_BYTES` | No | Maximum upstream metadata or complete terminal log bytes. Defaults to `8388608`; must be positive. |
+| `--max-action-log-output-bytes` | `FORGEJO_MCPD_MAX_ACTION_LOG_OUTPUT_BYTES` | No | Maximum successful serialized diagnostic operation payload, including mapped-identity envelope and result metadata. Defaults to `65536`; must be positive and not exceed the per-response input bound. MCP transport wrapping adds its standard text projection and protocol metadata. |
+| `--action-log-timeout-seconds` | `FORGEJO_MCPD_ACTION_LOG_TIMEOUT_SECONDS` | No | Whole-operation deadline including identity reads, log transfer, and revalidation. Defaults to `30`; must be positive. |
 | `--max-artifact-bytes` | `FORGEJO_MCPD_MAX_ARTIFACT_BYTES` | No | Maximum declared and streamed bytes for one action artifact download. Defaults to `2147483648`; zero is rejected at startup. |
 | `--approval-store` | `FORGEJO_MCPD_APPROVAL_STORE` | No | Path to an append-only JSONL file for short-lived approval records. Required to validate approval IDs for high-risk gates. |
 | `--audit-log` | `FORGEJO_MCPD_AUDIT_LOG` | No | Path to an append-only JSONL file that receives structured audit events. |
@@ -28,6 +32,8 @@
 | `--agent-rate-limit-max-agents` | `FORGEJO_MCPD_AGENT_RATE_LIMIT_MAX_AGENTS` | No | Maximum agent identities tracked in memory. Defaults to `10000`; new identities fail closed when the bound is full. |
 
 ## Forgejo 16 Compatibility Check
+
+Review listing and pull-request diff reads use the configured Forgejo request timeout as one whole-operation deadline. Diff metadata and text cannot each consume a separate full timeout. `RUST_LOG=info` enables request-ID and phase-only diagnostic progress; it never logs review bodies, logs, tokens, or upstream error bodies. Configure `FORGEJO_MCPD_AUDIT_LOG` for durable authorization and downstream-failure records. Keep the caller timeout longer than the configured operation deadline and leave time for identity validation and response delivery.
 
 The `4.x` line supports stable Forgejo `16.0.x` releases at or above the
 reviewed `16.0.0` baseline. When `--forgejo-url` is set, the daemon requests

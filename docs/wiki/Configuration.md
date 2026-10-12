@@ -8,6 +8,9 @@ Configure the daemon with these values:
 - Public MCP resource URL.
 - Optional HTTPS guard: `--tls`, `--ssl`, or `FORGEJO_MCPD_TLS=true`.
 - Bounded PR review output: `FORGEJO_MCPD_MAX_DIFF_BYTES` caps `get_pull_request_diff` text at 65536 bytes by default.
+- Review/diff input: `FORGEJO_MCPD_MAX_PR_DIAGNOSTIC_INPUT_BYTES` defaults to 262144 positive bytes per upstream response. Oversized review pages fail without truncating verdict evidence. The configured Forgejo request timeout bounds the whole review/diff operation.
+- Actions diagnostics: positive `FORGEJO_MCPD_MAX_ACTION_LOG_INPUT_BYTES` (8388608), `FORGEJO_MCPD_MAX_ACTION_LOG_OUTPUT_BYTES` (65536, no greater than input), and `FORGEJO_MCPD_ACTION_LOG_TIMEOUT_SECONDS` (30) bound complete terminal-attempt reads and redacted output. `FORGEJO_MCPD_MAX_PAGE_LIMIT` bounds returned job count.
+- Diagnostic progress: `RUST_LOG=info` records request ID and operation phase without body content; `FORGEJO_MCPD_AUDIT_LOG` records authorization and failures. Caller timeouts must leave room beyond whole-operation deadlines for identity validation and response delivery.
 - Bounded artifact transfer: `FORGEJO_MCPD_MAX_ARTIFACT_BYTES` caps both declared and streamed action artifact bytes at 2147483648 by default and must be positive.
 - Artifact stream timeout: `FORGEJO_MCPD_FORGEJO_REQUEST_TIMEOUT_SECONDS` limits inactivity between response reads, not the total duration of an active artifact download.
 - Artifact stream audit: `download_action_artifact` records success only at upstream EOF and records one downstream failure when a read or byte cap fails, or when the client drops the response before EOF. Responses use `Cache-Control: private, no-store`.

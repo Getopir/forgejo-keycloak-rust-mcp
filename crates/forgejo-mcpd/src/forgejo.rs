@@ -6,6 +6,11 @@ use semver::Version;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
+#[path = "action_logs.rs"]
+mod action_logs;
+pub(crate) use action_logs::canonical_action_head;
+pub use action_logs::{ActionLogError, ActionLogLimits, ActionLogRequest, ActionRunJobsRequest};
+
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 pub const REQUIRED_FORGEJO_VERSION: &str = "16.0.0";
@@ -15,6 +20,7 @@ pub struct ForgejoClient {
     base_url: String,
     http: reqwest::Client,
     artifact_http: reqwest::Client,
+    request_timeout: Duration,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -872,6 +878,10 @@ pub struct ActionArtifactDownload {
 #[derive(Debug, Clone, Deserialize)]
 struct ForgejoPullRequestReview {
     id: i64,
+    commit_id: Option<String>,
+    dismissed: Option<bool>,
+    stale: Option<bool>,
+    official: Option<bool>,
     state: Option<String>,
     body: Option<String>,
     user: Option<ForgejoUser>,
@@ -882,6 +892,10 @@ struct ForgejoPullRequestReview {
 pub struct PullRequestReviewSummary {
     pub resource_uri: String,
     pub id: i64,
+    pub commit_id: Option<String>,
+    pub dismissed: Option<bool>,
+    pub stale: Option<bool>,
+    pub official: Option<bool>,
     pub state: Option<String>,
     pub body: Option<String>,
     pub user: Option<String>,
@@ -1309,6 +1323,7 @@ impl ForgejoClient {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             http,
             artifact_http,
+            request_timeout,
         })
     }
 
@@ -2639,25 +2654,35 @@ impl ForgejoClient {
         token: &str,
         target: &NumberedTarget,
         page: PageRequest,
+        max_input_bytes: usize,
     ) -> Result<(Page<PullRequestReviewSummary>, u16), ForgejoError> {
-        let url = format!(
-            "{}/api/v1/repos/{}/{}/pulls/{}/reviews",
-            self.base_url, target.repository.owner, target.repository.repo, target.number
-        );
-        let query = page.query();
-        let (items, status) = self
-            .get_json::<Vec<ForgejoPullRequestReview>>(token, url, &query)
-            .await?;
-        Ok((
-            Page::new(
-                items
-                    .into_iter()
-                    .map(|review| PullRequestReviewSummary::from_review(review, target))
-                    .collect(),
-                page,
-            ),
-            status,
-        ))
+        tokio::time::timeout(self.request_timeout, async {
+            let url = format!(
+                "{}/api/v1/repos/{}/{}/pulls/{}/reviews",
+                self.base_url, target.repository.owner, target.repository.repo, target.number
+            );
+            let query = page.query();
+            let (items, status) = self
+                .get_diagnostic_json::<Vec<ForgejoPullRequestReview>>(
+                    token,
+                    url,
+                    &query,
+                    max_input_bytes,
+                )
+                .await?;
+            Ok((
+                Page::new(
+                    items
+                        .into_iter()
+                        .map(|review| PullRequestReviewSummary::from_review(review, target))
+                        .collect(),
+                    page,
+                ),
+                status,
+            ))
+        })
+        .await
+        .map_err(|_| ForgejoError::Request("Forgejo review operation timed out".to_string()))?
     }
 
     pub async fn submit_pull_request_review(
@@ -2747,64 +2772,128 @@ impl ForgejoClient {
         target: &NumberedTarget,
         max_files: u32,
         max_diff_bytes: usize,
+        max_input_bytes: usize,
     ) -> Result<(PullRequestDiffSummary, u16), ForgejoError> {
-        let (pull_request, _) = self.get_pull_request(token, target).await?;
-        let files_url = format!(
-            "{}/api/v1/repos/{}/{}/pulls/{}/files",
-            self.base_url, target.repository.owner, target.repository.repo, target.number
-        );
-        let files_query = vec![("page", "1".to_string()), ("limit", max_files.to_string())];
-        let (raw_files, _) = self
-            .get_json::<Vec<ForgejoPullRequestChangedFile>>(token, files_url, &files_query)
-            .await?;
-        let files = raw_files
-            .into_iter()
-            .map(PullRequestChangedFileSummary::from_changed_file)
-            .collect::<Vec<_>>();
+        tokio::time::timeout(self.request_timeout, async {
+            let pull_url = format!(
+                "{}/api/v1/repos/{}/{}/pulls/{}",
+                self.base_url, target.repository.owner, target.repository.repo, target.number
+            );
+            let (raw_pull, _) = self
+                .get_diagnostic_json::<ForgejoPullRequest>(token, pull_url, &[], max_input_bytes)
+                .await?;
+            let pull_request = PullRequestSummary::from_pull_request(raw_pull, &target.repository)
+                .ok_or(ForgejoError::MissingPullRequestFields)?;
+            let files_url = format!(
+                "{}/api/v1/repos/{}/{}/pulls/{}/files",
+                self.base_url, target.repository.owner, target.repository.repo, target.number
+            );
+            let files_query = vec![("page", "1".to_string()), ("limit", max_files.to_string())];
+            let (raw_files, _) = self
+                .get_diagnostic_json::<Vec<ForgejoPullRequestChangedFile>>(
+                    token,
+                    files_url,
+                    &files_query,
+                    max_input_bytes,
+                )
+                .await?;
+            let files = raw_files
+                .into_iter()
+                .map(PullRequestChangedFileSummary::from_changed_file)
+                .collect::<Vec<_>>();
 
-        let diff_url = format!(
-            "{}/api/v1/repos/{}/{}/pulls/{}.diff",
-            self.base_url, target.repository.owner, target.repository.repo, target.number
-        );
+            let diff_url = format!(
+                "{}/api/v1/repos/{}/{}/pulls/{}.diff",
+                self.base_url, target.repository.owner, target.repository.repo, target.number
+            );
+            let response = self
+                .artifact_http
+                .get(diff_url)
+                .header(reqwest::header::AUTHORIZATION, format!("token {token}"))
+                .header(reqwest::header::ACCEPT, "text/plain")
+                .send()
+                .await
+                .map_err(|_| {
+                    ForgejoError::Request("Forgejo diff upstream request failed".to_string())
+                })?;
+            let status = response.status();
+            if !status.is_success() {
+                return Err(ForgejoError::Api {
+                    status,
+                    body: "Forgejo diff upstream request failed".to_string(),
+                });
+            }
+            let raw_diff = read_bounded_body(response, max_input_bytes).await?;
+            std::str::from_utf8(&raw_diff).map_err(|_| {
+                ForgejoError::Request("Forgejo diff response is not UTF-8".to_string())
+            })?;
+            let diff_total_bytes = raw_diff.len();
+            let diff = bounded_utf8(&raw_diff, max_diff_bytes.max(1));
+            let diff_bytes = diff.len();
+            let file_count = files.len();
+            Ok((
+                PullRequestDiffSummary {
+                    resource_uri: format!(
+                        "forgejo://pull/{}/{}/{}#diff",
+                        target.repository.owner, target.repository.repo, target.number
+                    ),
+                    pull_request,
+                    file_count,
+                    returned_file_count: file_count,
+                    files_truncated: file_count >= max_files as usize,
+                    files,
+                    diff,
+                    diff_bytes,
+                    diff_total_bytes,
+                    diff_truncated: diff_total_bytes > max_diff_bytes.max(1),
+                },
+                status.as_u16(),
+            ))
+        })
+        .await
+        .map_err(|_| ForgejoError::Request("Forgejo diff operation timed out".to_string()))?
+    }
+
+    /// Read review/diff metadata without exposing upstream errors or following redirects.
+    async fn get_diagnostic_json<T: for<'de> Deserialize<'de>>(
+        &self,
+        token: &str,
+        url: String,
+        query: &[(&'static str, String)],
+        max_bytes: usize,
+    ) -> Result<(T, u16), ForgejoError> {
+        if max_bytes == 0 {
+            return Err(ForgejoError::ResponseTooLarge { limit: 0 });
+        }
         let response = self
-            .http
-            .get(diff_url)
+            .artifact_http
+            .get(url)
             .header(reqwest::header::AUTHORIZATION, format!("token {token}"))
-            .header(reqwest::header::ACCEPT, "text/plain")
+            .query(query)
             .send()
             .await
-            .map_err(|err| ForgejoError::Request(err.to_string()))?;
+            .map_err(|error| {
+                ForgejoError::Request(
+                    if error.is_timeout() {
+                        "Forgejo diagnostic upstream request timed out"
+                    } else {
+                        "Forgejo diagnostic upstream request failed"
+                    }
+                    .to_string(),
+                )
+            })?;
         let status = response.status();
-        if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
-            return Err(ForgejoError::Api { status, body });
+        if status != StatusCode::OK {
+            return Err(ForgejoError::Api {
+                status,
+                body: "Forgejo diagnostic upstream request failed".to_string(),
+            });
         }
-        let raw_diff = response
-            .bytes()
-            .await
-            .map_err(|err| ForgejoError::Request(err.to_string()))?;
-        let diff_total_bytes = raw_diff.len();
-        let diff = bounded_utf8(&raw_diff, max_diff_bytes.max(1));
-        let diff_bytes = diff.len();
-        let file_count = files.len();
-        Ok((
-            PullRequestDiffSummary {
-                resource_uri: format!(
-                    "forgejo://pull/{}/{}/{}#diff",
-                    target.repository.owner, target.repository.repo, target.number
-                ),
-                pull_request,
-                file_count,
-                returned_file_count: file_count,
-                files_truncated: file_count >= max_files as usize,
-                files,
-                diff,
-                diff_bytes,
-                diff_total_bytes,
-                diff_truncated: diff_total_bytes > max_diff_bytes.max(1),
-            },
-            status.as_u16(),
-        ))
+        let bytes = read_bounded_body(response, max_bytes).await?;
+        let value = serde_json::from_slice(&bytes).map_err(|_| {
+            ForgejoError::Request("Forgejo diagnostic response is invalid".to_string())
+        })?;
+        Ok((value, status.as_u16()))
     }
 
     pub async fn list_releases(
@@ -5113,6 +5202,10 @@ impl PullRequestReviewSummary {
                 target.repository.owner, target.repository.repo, target.number, value.id
             ),
             id: value.id,
+            commit_id: value.commit_id,
+            dismissed: value.dismissed,
+            stale: value.stale,
+            official: value.official,
             state: value.state,
             body: value.body,
             user: value.user.and_then(|user| user.login),
@@ -5249,6 +5342,166 @@ mod tests {
             requests
         });
         (address, server)
+    }
+
+    #[tokio::test]
+    async fn review_diagnostics_preserve_exact_revision_verdict_and_full_body() {
+        let body = serde_json::json!([{"id":12,"commit_id":"abc123", "state":"COMMENT", "body":"PASS\ncomplete exact-head evidence", "user":{"login":"independent-reviewer"},"dismissed":false,"stale":false,"official":false}]).to_string();
+        let (address, server) = spawn_json_sequence(vec![("200 OK", body)]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let target = NumberedTarget::parse("rawholding/example#42").unwrap();
+        let (page, status) = client
+            .list_pull_request_reviews("token", &target, PageRequest { page: 2, limit: 2 }, 4096)
+            .await
+            .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(page.items[0].commit_id.as_deref(), Some("abc123"));
+        assert_eq!(page.items[0].user.as_deref(), Some("independent-reviewer"));
+        assert_eq!(page.items[0].state.as_deref(), Some("COMMENT"));
+        assert_eq!(
+            page.items[0].body.as_deref(),
+            Some("PASS\ncomplete exact-head evidence")
+        );
+        assert_eq!(page.items[0].dismissed, Some(false));
+        assert_eq!(page.items[0].stale, Some(false));
+        assert_eq!(page.next_cursor, None);
+        assert_eq!(
+            server.join().unwrap(),
+            vec![
+                "GET /api/v1/repos/rawholding/example/pulls/42/reviews?page=2&limit=2 HTTP/1.1\r\n"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn review_diagnostics_reject_oversize_and_never_return_upstream_error_bodies() {
+        for (status, body, maximum) in [
+            ("200 OK", " ".repeat(2048), 1024),
+            ("403 Forbidden", "upstream-private-secret".to_string(), 4096),
+        ] {
+            let (address, server) = spawn_json_sequence(vec![(status, body)]);
+            let client = ForgejoClient::with_timeouts(
+                format!("http://{address}"),
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+            )
+            .unwrap();
+            let target = NumberedTarget::parse("rawholding/example#42").unwrap();
+            let error = client
+                .list_pull_request_reviews(
+                    "token",
+                    &target,
+                    PageRequest { page: 1, limit: 1 },
+                    maximum,
+                )
+                .await
+                .unwrap_err();
+            if status == "200 OK" {
+                assert!(matches!(
+                    error,
+                    ForgejoError::ResponseTooLarge { limit: 1024 }
+                ));
+            } else {
+                assert!(!error.to_string().contains("upstream-private-secret"));
+            }
+            assert_eq!(server.join().unwrap().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn review_diagnostics_have_whole_operation_deadline() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (_stream, _) = listener.accept().unwrap();
+            std::thread::sleep(Duration::from_millis(150));
+        });
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_millis(40),
+        )
+        .unwrap();
+        let target = NumberedTarget::parse("rawholding/example#42").unwrap();
+        let error = client
+            .list_pull_request_reviews("token", &target, PageRequest { page: 1, limit: 1 }, 4096)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("timed out"));
+        server.join().unwrap();
+    }
+
+    fn diagnostic_pull() -> String {
+        serde_json::json!({"number":42,"title":"Change","state":"open","html_url":"https://forgejo.example/rawholding/example/pulls/42","head":{"sha":"abc123"}}).to_string()
+    }
+
+    #[tokio::test]
+    async fn diff_diagnostics_preserve_complete_size_and_explicit_output_truncation() {
+        let diff = "diff --git a/å b/å\n".to_string();
+        let (address, server) = spawn_json_sequence(vec![
+            ("200 OK", diagnostic_pull()),
+            ("200 OK", "[]".to_string()),
+            ("200 OK", diff.clone()),
+        ]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let target = NumberedTarget::parse("rawholding/example#42").unwrap();
+        let (result, status) = client
+            .get_pull_request_diff("token", &target, 2, 13, 4096)
+            .await
+            .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(result.diff_total_bytes, diff.len());
+        assert!(result.diff_truncated);
+        assert!(result.diff.is_char_boundary(result.diff.len()));
+        assert_eq!(
+            result.pull_request.head.unwrap().sha.as_deref(),
+            Some("abc123")
+        );
+        assert_eq!(server.join().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn diff_diagnostics_reject_oversize_and_hide_upstream_error_body() {
+        for (status, body) in [
+            ("200 OK", "x".repeat(2048)),
+            ("403 Forbidden", "upstream-private-secret".to_string()),
+        ] {
+            let (address, server) = spawn_json_sequence(vec![
+                ("200 OK", diagnostic_pull()),
+                ("200 OK", "[]".to_string()),
+                (status, body),
+            ]);
+            let client = ForgejoClient::with_timeouts(
+                format!("http://{address}"),
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+            )
+            .unwrap();
+            let target = NumberedTarget::parse("rawholding/example#42").unwrap();
+            let error = client
+                .get_pull_request_diff("token", &target, 2, 128, 1024)
+                .await
+                .unwrap_err();
+            if status == "200 OK" {
+                assert!(matches!(
+                    error,
+                    ForgejoError::ResponseTooLarge { limit: 1024 }
+                ));
+            } else {
+                assert!(!error.to_string().contains("upstream-private-secret"));
+            }
+            assert_eq!(server.join().unwrap().len(), 3);
+        }
     }
 
     #[test]

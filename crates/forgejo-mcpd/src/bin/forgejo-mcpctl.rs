@@ -54,6 +54,8 @@ enum Command {
     CreateRelease(CreateReleaseArgs),
     Notifications(NotificationArgs),
     ActionRuns(ListTargetArgs),
+    ActionRunJobs(ActionRunJobsArgs),
+    ActionJobLogs(ActionJobLogsArgs),
     CreateApproval(ApprovalArgs),
     MergePullRequest(MergePullRequestArgs),
 }
@@ -61,6 +63,30 @@ enum Command {
 #[derive(Debug, Parser)]
 struct TargetArgs {
     target: String,
+}
+
+#[derive(Debug, Parser)]
+struct ActionRunJobsArgs {
+    /// owner/repository#API-run-id, not the UI run index.
+    target: String,
+    #[arg(long)]
+    expected_head_sha: String,
+}
+
+#[derive(Debug, Parser)]
+struct ActionJobLogsArgs {
+    /// owner/repository#API-run-id.
+    target: String,
+    #[arg(long)]
+    expected_head_sha: String,
+    #[arg(long)]
+    job_id: u64,
+    #[arg(long)]
+    attempt: u64,
+    #[arg(long)]
+    max_bytes: Option<usize>,
+    #[arg(long)]
+    tail: bool,
 }
 
 #[derive(Debug, Parser)]
@@ -585,6 +611,23 @@ impl Command {
                 args.limit,
                 args.cursor,
             ),
+            Command::ActionRunJobs(args) => {
+                let mut request = target_request("list_action_run_jobs", args.target);
+                request.body = Some(
+                    serde_json::json!({"expected_head_sha": args.expected_head_sha}).to_string(),
+                );
+                request
+            }
+            Command::ActionJobLogs(args) => {
+                let mut request = target_request("get_action_job_logs", args.target);
+                let mut body = serde_json::json!({"expected_head_sha": args.expected_head_sha,
+                    "job_id": args.job_id, "attempt": args.attempt, "tail": args.tail});
+                if let Some(max_bytes) = args.max_bytes {
+                    body["max_bytes"] = max_bytes.into();
+                }
+                request.body = Some(body.to_string());
+                request
+            }
             Command::CreateApproval(args) => McpRequest {
                 operation: "create_approval",
                 requested_operation: Some(args.requested_operation),
@@ -791,4 +834,60 @@ fn release_body(
 
 fn is_false(value: &bool) -> bool {
     !*value
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn action_log_cli_encodes_exact_candidate_job_attempt_and_lower_bound() {
+        let cli = Cli::try_parse_from([
+            "forgejo-mcpctl",
+            "action-job-logs",
+            "example/project#733",
+            "--expected-head-sha",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "--job-id",
+            "91",
+            "--attempt",
+            "2",
+            "--max-bytes",
+            "4096",
+            "--tail",
+        ])
+        .unwrap();
+        let request = cli.command.into_request();
+        assert_eq!(request.operation, "get_action_job_logs");
+        assert_eq!(request.target.as_deref(), Some("example/project#733"));
+        let body: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+        assert_eq!(body["attempt"], 2);
+        assert_eq!(body["job_id"], 91);
+        assert_eq!(body["max_bytes"], 4096);
+        assert_eq!(body["tail"], true);
+        assert_eq!(
+            body["expected_head_sha"],
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        );
+        assert!(request.approval_id.is_none());
+        assert!(!request.dry_run);
+    }
+
+    #[test]
+    fn action_log_cli_never_defaults_a_missing_attempt_or_head() {
+        assert!(
+            Cli::try_parse_from([
+                "forgejo-mcpctl",
+                "action-job-logs",
+                "example/project#733",
+                "--job-id",
+                "91"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["forgejo-mcpctl", "action-run-jobs", "example/project#733"])
+                .is_err()
+        );
+    }
 }
