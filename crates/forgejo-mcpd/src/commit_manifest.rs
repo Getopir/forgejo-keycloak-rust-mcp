@@ -87,10 +87,28 @@ impl RepositoryCommitManifest {
         store: &ContentStagingStore,
         repository: &RepositoryTarget,
     ) -> Result<(), ContentStagingError> {
+        let mut staged = Vec::new();
         for entry in &self.files {
-            entry.consume_staged(store, repository)?;
+            if !entry.is_staged() {
+                continue;
+            }
+            let staging_id = entry
+                .staging_id
+                .as_deref()
+                .ok_or(ContentStagingError::MissingStagingId)?;
+            let content_sha256 = entry
+                .content_sha256
+                .as_deref()
+                .ok_or(ContentStagingError::HashMismatch)?;
+            staged.push((staging_id, entry.staging_target(repository), content_sha256));
         }
-        Ok(())
+        let requests = staged
+            .iter()
+            .map(|(staging_id, target, content_sha256)| {
+                (*staging_id, target.as_str(), *content_sha256)
+            })
+            .collect::<Vec<_>>();
+        store.consume_batch(&requests)
     }
 
     pub fn purge_staged_blobs(
@@ -251,26 +269,6 @@ impl CommitFileEntry {
             }
         };
         Ok(ResolvedCommitFile { operation })
-    }
-
-    fn consume_staged(
-        &self,
-        store: &ContentStagingStore,
-        repository: &RepositoryTarget,
-    ) -> Result<(), ContentStagingError> {
-        if !self.is_staged() {
-            return Ok(());
-        }
-        let staging_id = self
-            .staging_id
-            .as_deref()
-            .ok_or(ContentStagingError::MissingStagingId)?;
-        let content_sha256 = self
-            .content_sha256
-            .as_deref()
-            .ok_or(ContentStagingError::HashMismatch)?;
-        store.consume(staging_id, &self.staging_target(repository), content_sha256)?;
-        Ok(())
     }
 }
 

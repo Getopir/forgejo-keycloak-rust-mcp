@@ -375,7 +375,10 @@ require `operation`, `path`, `staging_id`, and `content_sha256`; `update`
 entries additionally require the existing blob `sha`; `delete` entries require
 `operation`, `path`, and the existing blob `sha` without staged content.
 The gateway rehashes staged bytes before calling Forgejo, commits atomically,
-consumes each staging record once, and purges staged blobs after success.
+consumes each staging record once, and purges staged blobs after success. The
+gateway validates the complete manifest before recording all consumption rows
+through one locked ledger pass, so post-commit bookkeeping remains bounded as
+the file count grows.
 
 `stage_repository_file_content` accepts `content_encoding: "gzip"` when the base64 `content` contains gzip bytes. Hash binding and `byte_length` describe the decompressed file. Identity and gzip requests both reject decoded content above 8 MiB, so large text files can cross bounded MCP client request limits without weakening the staging ceiling.
 

@@ -5,6 +5,7 @@ use flate2::read::GzDecoder;
 use identity::Principal;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -88,6 +89,8 @@ pub enum ContentStagingError {
     MissingStagingId,
     #[error("staging_id is not a valid UUID")]
     InvalidStagingId,
+    #[error("staging_id is duplicated in one consumption batch")]
+    DuplicateStagingId,
     #[error("staged content record was not found")]
     NotFound,
     #[error("staged content record has already been consumed")]
@@ -250,36 +253,56 @@ impl ContentStagingStore {
         target: &str,
         content_sha256: &str,
     ) -> Result<(), ContentStagingError> {
+        self.consume_batch(&[(staging_id, target, content_sha256)])
+    }
+
+    pub fn consume_batch(&self, entries: &[(&str, &str, &str)]) -> Result<(), ContentStagingError> {
+        if entries.is_empty() {
+            return Ok(());
+        }
         let _process_guard = self
             .consume_lock
             .lock()
             .map_err(|_| ContentStagingError::Io("staging consume lock is poisoned".to_string()))?;
         let _file_guard = self.lock_consumption()?;
-        let staging_id = staging_id
-            .trim()
-            .parse::<Uuid>()
-            .map_err(|_| ContentStagingError::InvalidStagingId)?;
-        let mut record = self
-            .find_latest(staging_id)?
-            .ok_or(ContentStagingError::NotFound)?;
-        if record.status == StagedContentStatus::Consumed {
-            return Err(ContentStagingError::AlreadyConsumed);
+        let mut ids = Vec::with_capacity(entries.len());
+        let mut unique = HashSet::with_capacity(entries.len());
+        for (staging_id, _, _) in entries {
+            let staging_id = staging_id
+                .trim()
+                .parse::<Uuid>()
+                .map_err(|_| ContentStagingError::InvalidStagingId)?;
+            if !unique.insert(staging_id) {
+                return Err(ContentStagingError::DuplicateStagingId);
+            }
+            ids.push(staging_id);
         }
-        if record.target != target {
-            return Err(ContentStagingError::TargetMismatch);
+        let mut latest = self.find_latest_many(&unique)?;
+        let consumed_at = now_epoch();
+        let mut consumed = Vec::with_capacity(entries.len());
+        for ((_, target, content_sha256), staging_id) in entries.iter().zip(ids) {
+            let mut record = latest
+                .remove(&staging_id)
+                .ok_or(ContentStagingError::NotFound)?;
+            if record.status == StagedContentStatus::Consumed {
+                return Err(ContentStagingError::AlreadyConsumed);
+            }
+            if record.target != *target {
+                return Err(ContentStagingError::TargetMismatch);
+            }
+            if record.content_sha256 != content_sha256.trim().to_ascii_lowercase() {
+                return Err(ContentStagingError::HashMismatch);
+            }
+            let bytes = std::fs::read(self.blob_path(staging_id))
+                .map_err(|err| ContentStagingError::Io(err.to_string()))?;
+            if sha256_hex(&bytes) != record.content_sha256 {
+                return Err(ContentStagingError::ContentHashMismatch);
+            }
+            record.status = StagedContentStatus::Consumed;
+            record.consumed_at_epoch = Some(consumed_at);
+            consumed.push(record);
         }
-        if record.content_sha256 != content_sha256.trim().to_ascii_lowercase() {
-            return Err(ContentStagingError::HashMismatch);
-        }
-        let bytes = std::fs::read(self.blob_path(staging_id))
-            .map_err(|err| ContentStagingError::Io(err.to_string()))?;
-        if sha256_hex(&bytes) != record.content_sha256 {
-            return Err(ContentStagingError::ContentHashMismatch);
-        }
-        record.status = StagedContentStatus::Consumed;
-        record.consumed_at_epoch = Some(now_epoch());
-        self.append_metadata(&record)?;
-        Ok(())
+        self.append_metadata_batch(&consumed)
     }
 
     pub fn purge_blob(
@@ -363,6 +386,13 @@ impl ContentStagingStore {
     }
 
     fn append_metadata(&self, record: &StagedContentRecord) -> Result<(), ContentStagingError> {
+        self.append_metadata_batch(std::slice::from_ref(record))
+    }
+
+    fn append_metadata_batch(
+        &self,
+        records: &[StagedContentRecord],
+    ) -> Result<(), ContentStagingError> {
         if let Some(parent) = self.metadata_path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|err| ContentStagingError::Io(err.to_string()))?;
@@ -372,22 +402,35 @@ impl ContentStagingStore {
             .append(true)
             .open(&self.metadata_path)
             .map_err(|err| ContentStagingError::Io(err.to_string()))?;
-        let line = serde_json::to_string(record)
-            .map_err(|err| ContentStagingError::Json(err.to_string()))?;
-        writeln!(file, "{line}").map_err(|err| ContentStagingError::Io(err.to_string()))
+        let mut lines = Vec::new();
+        for record in records {
+            serde_json::to_writer(&mut lines, record)
+                .map_err(|err| ContentStagingError::Json(err.to_string()))?;
+            lines.push(b'\n');
+        }
+        file.write_all(&lines)
+            .map_err(|err| ContentStagingError::Io(err.to_string()))
     }
 
     fn find_latest(
         &self,
         staging_id: Uuid,
     ) -> Result<Option<StagedContentRecord>, ContentStagingError> {
+        let records = self.find_latest_many(&HashSet::from([staging_id]))?;
+        Ok(records.get(&staging_id).cloned())
+    }
+
+    fn find_latest_many(
+        &self,
+        staging_ids: &HashSet<Uuid>,
+    ) -> Result<HashMap<Uuid, StagedContentRecord>, ContentStagingError> {
         if !Path::new(&self.metadata_path).exists() {
-            return Ok(None);
+            return Ok(HashMap::new());
         }
         let file = File::open(&self.metadata_path)
             .map_err(|err| ContentStagingError::Io(err.to_string()))?;
         let reader = BufReader::new(file);
-        let mut latest = None;
+        let mut latest = HashMap::with_capacity(staging_ids.len());
         for line in reader.lines() {
             let line = line.map_err(|err| ContentStagingError::Io(err.to_string()))?;
             if line.trim().is_empty() {
@@ -395,8 +438,8 @@ impl ContentStagingStore {
             }
             let record: StagedContentRecord = serde_json::from_str(&line)
                 .map_err(|err| ContentStagingError::Json(err.to_string()))?;
-            if record.staging_id == staging_id {
-                latest = Some(record);
+            if staging_ids.contains(&record.staging_id) {
+                latest.insert(record.staging_id, record);
             }
         }
         Ok(latest)
@@ -727,6 +770,97 @@ mod tests {
                 &grant.content_sha256,
             ),
             Err(ContentStagingError::AlreadyConsumed)
+        ));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn batch_consumption_validates_every_entry_before_one_ledger_append() {
+        let dir = std::env::temp_dir().join(format!("staging-batch-{}", Uuid::now_v7()));
+        let store = ContentStagingStore::new(dir.clone());
+        let first = store
+            .stage(
+                "rawholding/example:first.txt",
+                &base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b"first"),
+                None,
+                &principal("executor"),
+                &mapping("executor-user"),
+            )
+            .unwrap();
+        let second = store
+            .stage(
+                "rawholding/example:second.txt",
+                &base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b"second"),
+                None,
+                &principal("executor"),
+                &mapping("executor-user"),
+            )
+            .unwrap();
+        let first_id = first.staging_id.to_string();
+        let second_id = second.staging_id.to_string();
+        assert!(matches!(
+            store.consume_batch(&[
+                (
+                    &first_id,
+                    "rawholding/example:first.txt",
+                    &first.content_sha256
+                ),
+                (
+                    &second_id,
+                    "rawholding/example:second.txt",
+                    &first.content_sha256
+                ),
+            ]),
+            Err(ContentStagingError::HashMismatch)
+        ));
+        store
+            .inspect(
+                &first_id,
+                "rawholding/example:first.txt",
+                &first.content_sha256,
+            )
+            .unwrap();
+        store
+            .consume_batch(&[
+                (
+                    &first_id,
+                    "rawholding/example:first.txt",
+                    &first.content_sha256,
+                ),
+                (
+                    &second_id,
+                    "rawholding/example:second.txt",
+                    &second.content_sha256,
+                ),
+            ])
+            .unwrap();
+        let lines = std::fs::read_to_string(dir.join("staging.jsonl"))
+            .unwrap()
+            .lines()
+            .count();
+        assert_eq!(lines, 4);
+        assert!(matches!(
+            store.inspect(
+                &first_id,
+                "rawholding/example:first.txt",
+                &first.content_sha256,
+            ),
+            Err(ContentStagingError::AlreadyConsumed)
+        ));
+        assert!(matches!(
+            store.consume_batch(&[
+                (
+                    &second_id,
+                    "rawholding/example:second.txt",
+                    &second.content_sha256
+                ),
+                (
+                    &second_id,
+                    "rawholding/example:second.txt",
+                    &second.content_sha256
+                ),
+            ]),
+            Err(ContentStagingError::DuplicateStagingId)
         ));
         let _ = std::fs::remove_dir_all(dir);
     }
