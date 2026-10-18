@@ -9,6 +9,8 @@ Security layers:
 
 The gateway rejects missing tokens, invalid tokens, wrong-audience tokens, unknown operations, and valid tokens that lack required scopes.
 
+The reviewed dependency lockfile selects at least `rustls 0.23.46` and `quinn-proto 0.11.18`. CI checks the complete lockfile against RustSec without advisory exceptions, then enforces dependency licenses and registry-source restrictions.
+
 The maintained [Threat Model](Threat-Model.md) documents protected assets, trust boundaries, attacker profiles, controls, residual risks, operator assumptions, and review triggers.
 
 Pull requests and pushes are scanned with a checksum-verified, pinned Gitleaks binary before Rust CI checks run. Structured audit events can be exported to an append-only JSONL file on durable storage with `FORGEJO_MCPD_AUDIT_LOG`. Enabled mapped agents are protected by bounded per-identity token buckets; reverse-proxy limits remain required for aggregate and non-agent traffic.

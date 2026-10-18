@@ -1277,6 +1277,8 @@ pub enum ForgejoError {
     MissingToken,
     #[error("Forgejo returned {status}: {body}")]
     Api { status: StatusCode, body: String },
+    #[error("Forgejo rejected the PR mutation with {status}: {body}")]
+    PullRequestRejected { status: StatusCode, body: String },
     #[error("Forgejo request failed: {0}")]
     Request(String),
     #[error("Forgejo returned an invalid server version {reported:?}: {reason}")]
@@ -2219,6 +2221,92 @@ impl ForgejoClient {
         ))
     }
 
+    /// Count every open PR, including drafts, without dropping sparse records.
+    /// A bounded whole scan rejects duplicate pages or changing declared totals.
+    pub async fn count_open_pull_requests(
+        &self,
+        token: &str,
+        target: &RepositoryTarget,
+    ) -> Result<usize, ForgejoError> {
+        #[derive(Deserialize)]
+        struct OpenPull {
+            number: u64,
+            state: String,
+        }
+        tokio::time::timeout(self.request_timeout, async {
+            let mut numbers = std::collections::BTreeSet::new();
+            let mut declared_total = None;
+            for page in 1..=10_000 {
+                let url = format!(
+                    "{}/api/v1/repos/{}/{}/pulls",
+                    self.base_url, target.owner, target.repo
+                );
+                let response = self
+                    .http
+                    .get(url)
+                    .header(reqwest::header::AUTHORIZATION, format!("token {token}"))
+                    .query(&[
+                        ("state", "open".to_string()),
+                        ("sort", "oldest".into()),
+                        ("limit", "50".into()),
+                        ("page", page.to_string()),
+                    ])
+                    .send()
+                    .await
+                    .map_err(|err| ForgejoError::Request(err.to_string()))?;
+                let status = response.status();
+                let total = response
+                    .headers()
+                    .get("x-total-count")
+                    .map(|value| {
+                        value
+                            .to_str()
+                            .ok()
+                            .and_then(|value| value.parse::<usize>().ok())
+                            .ok_or_else(|| ForgejoError::Request("invalid PR queue total".into()))
+                    })
+                    .transpose()?;
+                let body = read_bounded_body(response, Self::MAX_STATUS_RESPONSE_BYTES).await?;
+                if !status.is_success() {
+                    return Err(ForgejoError::Api {
+                        status,
+                        body: bounded_utf8(&body, 4096),
+                    });
+                }
+                if page == 1 {
+                    declared_total = total;
+                }
+                if total != declared_total {
+                    return Err(ForgejoError::Request(
+                        "PR queue changed during enumeration".into(),
+                    ));
+                }
+                let pulls: Vec<OpenPull> = serde_json::from_slice(&body)
+                    .map_err(|err| ForgejoError::Request(err.to_string()))?;
+                if pulls.is_empty() {
+                    if declared_total.is_some_and(|total| total != numbers.len()) {
+                        return Err(ForgejoError::Request(
+                            "incomplete PR queue enumeration".into(),
+                        ));
+                    }
+                    return Ok(numbers.len());
+                }
+                for pull in pulls {
+                    if pull.number == 0 || pull.state != "open" || !numbers.insert(pull.number) {
+                        return Err(ForgejoError::Request(
+                            "invalid or repeated PR queue page".into(),
+                        ));
+                    }
+                }
+            }
+            Err(ForgejoError::Request(
+                "PR queue scan exceeds page limit".into(),
+            ))
+        })
+        .await
+        .map_err(|_| ForgejoError::Request("PR queue scan timed out".into()))?
+    }
+
     pub async fn get_pull_request(
         &self,
         token: &str,
@@ -2330,7 +2418,7 @@ impl ForgejoClient {
         let status = response.status();
         let response_body = read_bounded_body(response, Self::MAX_STATUS_RESPONSE_BYTES).await?;
         if !status.is_success() {
-            return Err(ForgejoError::Api {
+            return Err(ForgejoError::PullRequestRejected {
                 status,
                 body: bounded_utf8(&response_body, 4096),
             });
@@ -2406,7 +2494,7 @@ impl ForgejoClient {
         let status = response.status();
         if !status.is_success() {
             let body = response.text().await.unwrap_or_default();
-            return Err(ForgejoError::Api { status, body });
+            return Err(ForgejoError::PullRequestRejected { status, body });
         }
         let raw_body = response.text().await.unwrap_or_default();
         let pull = match serde_json::from_str::<ForgejoPullRequest>(&raw_body)

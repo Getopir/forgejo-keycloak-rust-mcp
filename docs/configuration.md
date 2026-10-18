@@ -33,6 +33,8 @@
 
 ## Forgejo 16 Compatibility Check
 
+Repository queue limits use `FORGEJO_MCPD_PR_QUEUE_LIMITS=example/project=5` and a persistent `FORGEJO_MCPD_PR_QUEUE_DIR`. Create and reopen share atomic admission across gateway processes using that store. Dry runs never reserve capacity. See [queue configuration, receipts and uncertain-attempt recovery](pr-queue-admission.md) before enabling multiple writers.
+
 Review listing and pull-request diff reads use the configured Forgejo request timeout as one whole-operation deadline. Diff metadata and text cannot each consume a separate full timeout. `RUST_LOG=info` enables request-ID and phase-only diagnostic progress; it never logs review bodies, logs, tokens, or upstream error bodies. Configure `FORGEJO_MCPD_AUDIT_LOG` for durable authorization and downstream-failure records. Keep the caller timeout longer than the configured operation deadline and leave time for identity validation and response delivery.
 
 The `4.x` line supports stable Forgejo `16.0.x` releases at or above the

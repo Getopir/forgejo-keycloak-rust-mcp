@@ -21,6 +21,8 @@ cargo audit
 
 `cargo-audit` checks `Cargo.lock` against the RustSec advisory database.
 
+The lockfile selects at least `rustls 0.23.46` and `quinn-proto 0.11.18` to exclude their known vulnerable predecessors. Validate dependency updates with the complete audit and workspace checks; do not suppress advisories to make an update pass.
+
 ## Dependency Policy
 
 Install and run `cargo-deny`:
