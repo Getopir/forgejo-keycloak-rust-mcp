@@ -63,6 +63,8 @@ This project does not copy or translate GPL implementation code from other Forge
 
 ## Current Scope
 
+`4.3.1` adds deployment-configured atomic PR queue admission for create and reopen across gateway processes sharing one persistent store. Dry runs do not reserve capacity, and uncertain mutations retain their slots across restart. See [configuration and recovery](docs/pr-queue-admission.md), including the requirement that automated writers use the shared gateway.
+
 Exact-candidate CI diagnostics expose real job attempts and bounded, redacted terminal logs under repository-read authorization. Review summaries retain exact commit IDs and complete evidence bodies; review/diff reads have whole-operation deadlines. See [diagnostic inputs and results](docs/mcp-functions.md#exact-attempt-ci-diagnostics) and [deployment limits](docs/configuration.md).
 
 `4.3.0` adds bounded action-run artifact discovery and credential-safe streaming downloads. `4.2.0` adds bounded staged release-asset upload and removes second-principal approval from ordinary feature-branch, pull-request, wiki, and release work while retaining Forgejo ACLs and protected-branch review. `4.1.0` adds bounded repository branch listing. `4.0.0` adds the stateless MCP `2026-07-28` protocol boundary to the governed

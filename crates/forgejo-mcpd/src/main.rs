@@ -22,6 +22,7 @@ use forgejo::{
 };
 use identity::JwtValidator;
 use policy::OperationRegistry;
+use pr_queue::{AdmissionAttempt, AdmissionReceipt, PrQueueStore, QueueError, QueueLease};
 use principal::{DelegatedHeader, PrincipalMapper, PrincipalMapping, TrustedHeaderConfig};
 use serde::de::Deserializer;
 use serde::{Deserialize, Serialize};
@@ -45,6 +46,9 @@ mod approval;
 mod commit_manifest;
 mod content_staging;
 mod forgejo;
+mod pr_queue;
+#[cfg(test)]
+mod pr_queue_tests;
 mod principal;
 mod rate_limit;
 
@@ -136,6 +140,10 @@ struct Args {
     approval_ttl_seconds: u64,
     #[arg(long, env = "FORGEJO_MCPD_CONTENT_STAGING_DIR")]
     content_staging_dir: Option<PathBuf>,
+    #[arg(long, env = "FORGEJO_MCPD_PR_QUEUE_DIR")]
+    pr_queue_dir: Option<PathBuf>,
+    #[arg(long, env = "FORGEJO_MCPD_PR_QUEUE_LIMITS", value_delimiter = ',')]
+    pr_queue_limit: Vec<String>,
     #[arg(
         long,
         env = "FORGEJO_MCPD_AGENT_RATE_LIMIT_REQUESTS",
@@ -174,6 +182,7 @@ struct AppState {
     max_pr_diagnostic_input_bytes: usize,
     approval_store: Option<ApprovalStore>,
     content_staging_store: Option<ContentStagingStore>,
+    pr_queue: PrQueueStore,
     agent_rate_limiter: AgentRateLimiter,
 }
 
@@ -327,6 +336,8 @@ async fn main() -> anyhow::Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
     let args = Args::parse();
+    let pr_queue = PrQueueStore::new(args.pr_queue_dir.clone(), &args.pr_queue_limit)
+        .context("failed to configure PR queue admission")?;
     if let Some(path) = args.audit_log.as_ref() {
         let sink = JsonlAuditSink::open(path)
             .with_context(|| format!("failed to open audit log {}", path.display()))?;
@@ -423,6 +434,7 @@ async fn main() -> anyhow::Result<()> {
             .as_ref()
             .map(|path| ApprovalStore::new(path.clone(), args.approval_ttl_seconds)),
         content_staging_store,
+        pr_queue,
         agent_rate_limiter: AgentRateLimiter::new(
             args.agent_rate_limit_requests,
             Duration::from_secs(args.agent_rate_limit_window_seconds),
@@ -2153,6 +2165,72 @@ async fn execute_mcp_operation_for_principal(
         .into_response()
 }
 
+async fn begin_pr_admission(
+    state: &AppState,
+    access: &ForgejoAccess,
+    repository: &RepositoryTarget,
+    existing: Option<&NumberedTarget>,
+    request_id: Uuid,
+    principal: &identity::Principal,
+    body: &McpProbeRequest,
+) -> Result<(Option<QueueLease>, Option<AdmissionReceipt>), QueueError> {
+    let Some(mut lease) = state.pr_queue.acquire(repository)? else {
+        return Ok((None, None));
+    };
+    if let Some(existing) = existing {
+        let (pull, _) = access
+            .forgejo
+            .get_pull_request(&access.token, existing)
+            .await?;
+        match pull.state.as_deref() {
+            Some("open") => return Ok((Some(lease), None)),
+            Some("closed") => {}
+            _ => {
+                return Err(QueueError::Forgejo(ForgejoError::Request(
+                    "unknown PR state; cannot admit reopen".into(),
+                )));
+            }
+        }
+    }
+    let receipt = lease
+        .admit(
+            &access.forgejo,
+            &access.token,
+            repository,
+            AdmissionAttempt {
+                request_id,
+                issuer: &principal.issuer,
+                subject: &principal.subject,
+                operation: &body.operation,
+                target: body.target.as_deref().unwrap_or_default(),
+                payload: body.body.as_deref().expect("validated PR mutation payload"),
+            },
+        )
+        .await?;
+    Ok((Some(lease), Some(receipt)))
+}
+
+fn queue_error_response(request_id: Uuid, err: QueueError) -> Response {
+    let status = match &err {
+        QueueError::Busy | QueueError::Full { .. } => StatusCode::CONFLICT,
+        QueueError::Forgejo(_) => StatusCode::BAD_GATEWAY,
+        _ => StatusCode::SERVICE_UNAVAILABLE,
+    };
+    error_response(status, request_id, &err.to_string())
+}
+
+fn settle_pr_admission(lease: &mut Option<QueueLease>) -> Result<(), QueueError> {
+    if let Some(lease) = lease {
+        lease.settle()?;
+    }
+    Ok(())
+}
+
+fn pr_mutation_definitively_rejected(err: &ForgejoError) -> bool {
+    matches!(err, ForgejoError::PullRequestRejected { status, .. }
+        if status.is_client_error() && *status != StatusCode::REQUEST_TIMEOUT)
+}
+
 async fn create_pull_request_response(
     request_id: Uuid,
     state: AppState,
@@ -2208,6 +2286,25 @@ async fn create_pull_request_response(
             return response;
         }
     };
+    let (mut queue_lease, queue_admission) = match begin_pr_admission(
+        &state, &access, &target, None, request_id, &principal, &body,
+    )
+    .await
+    {
+        Ok(admission) => admission,
+        Err(err) => {
+            audit_decision(
+                request_id,
+                &principal,
+                Some(&access.mapping),
+                &body,
+                &decision,
+                AuditDecision::Deny,
+                None,
+            );
+            return queue_error_response(request_id, err);
+        }
+    };
     let (pull_request_result, forgejo_status) = match access
         .forgejo
         .create_pull_request(&access.token, &target, &options)
@@ -2215,6 +2312,20 @@ async fn create_pull_request_response(
     {
         Ok(result) => result,
         Err(err) => {
+            if pr_mutation_definitively_rejected(&err)
+                && let Err(error) = settle_pr_admission(&mut queue_lease)
+            {
+                audit_decision(
+                    request_id,
+                    &principal,
+                    Some(&access.mapping),
+                    &body,
+                    &decision,
+                    AuditDecision::DownstreamFailure,
+                    None,
+                );
+                return queue_error_response(request_id, error);
+            }
             audit_decision(
                 request_id,
                 &principal,
@@ -2227,6 +2338,18 @@ async fn create_pull_request_response(
             return forgejo_error_response(request_id, "Forgejo pull-request creation failed", err);
         }
     };
+    if let Err(error) = settle_pr_admission(&mut queue_lease) {
+        audit_decision(
+            request_id,
+            &principal,
+            Some(&access.mapping),
+            &body,
+            &decision,
+            AuditDecision::DownstreamFailure,
+            None,
+        );
+        return queue_error_response(request_id, error);
+    }
     audit_success(
         request_id,
         &principal,
@@ -2237,6 +2360,7 @@ async fn create_pull_request_response(
     );
     let result = serde_json::json!({
         "approval": approval,
+        "queue_admission": queue_admission,
         "pull_request": pull_request_result.pull_request,
         "readback": pull_request_result.readback,
         "resource_uri": pull_request_result.resource_uri,
@@ -2931,6 +3055,37 @@ async fn pull_request_mutation_response(
         }
     };
     let operation = body.operation.clone();
+    let (mut queue_lease, queue_admission) = if matches!(&mutation,
+        PullRequestMutation::Update(options) if options.state.as_deref() == Some("open"))
+    {
+        match begin_pr_admission(
+            &state,
+            &access,
+            &target.repository,
+            Some(&target),
+            request_id,
+            &principal,
+            &body,
+        )
+        .await
+        {
+            Ok(admission) => admission,
+            Err(err) => {
+                audit_decision(
+                    request_id,
+                    &principal,
+                    Some(&access.mapping),
+                    &body,
+                    &decision,
+                    AuditDecision::Deny,
+                    None,
+                );
+                return queue_error_response(request_id, err);
+            }
+        }
+    } else {
+        (None, None)
+    };
     let mutation_result = match mutation {
         PullRequestMutation::Update(options) => access
             .forgejo
@@ -2958,6 +3113,20 @@ async fn pull_request_mutation_response(
     let (result, forgejo_status, reason) = match mutation_result {
         Ok(result) => result,
         Err(err) => {
+            if pr_mutation_definitively_rejected(&err)
+                && let Err(error) = settle_pr_admission(&mut queue_lease)
+            {
+                audit_decision(
+                    request_id,
+                    &principal,
+                    Some(&access.mapping),
+                    &body,
+                    &decision,
+                    AuditDecision::DownstreamFailure,
+                    None,
+                );
+                return queue_error_response(request_id, error);
+            }
             audit_decision(
                 request_id,
                 &principal,
@@ -2970,6 +3139,18 @@ async fn pull_request_mutation_response(
             return forgejo_error_response(request_id, "Forgejo pull-request mutation failed", err);
         }
     };
+    if let Err(error) = settle_pr_admission(&mut queue_lease) {
+        audit_decision(
+            request_id,
+            &principal,
+            Some(&access.mapping),
+            &body,
+            &decision,
+            AuditDecision::DownstreamFailure,
+            None,
+        );
+        return queue_error_response(request_id, error);
+    }
     audit_success(
         request_id,
         &principal,
@@ -2998,6 +3179,7 @@ async fn pull_request_mutation_response(
             result: Some(serde_json::json!({
                 "approval": approval,
                 "result": result,
+                "queue_admission": queue_admission,
             })),
             limit: None,
             next_cursor: None,
@@ -3174,6 +3356,11 @@ fn create_pull_request_preview_response(
                 "dry_run": true,
                 "would_execute": false,
                 "operation": "create_pull_request",
+                "queue_admission": {
+                    "configured_limit": state.pr_queue.limit(&target),
+                    "reserved": false,
+                    "capacity_checked": false,
+                },
                 "resource_uri": target.resource_uri(),
                 "pull_request_options": options,
                 "approval_required": decision.approval_required,
@@ -4742,7 +4929,9 @@ async fn pull_request_checks_response(
 
 fn forgejo_status_from_error(error: &ForgejoError) -> Option<u16> {
     match error {
-        ForgejoError::Api { status, .. } => Some(status.as_u16()),
+        ForgejoError::Api { status, .. } | ForgejoError::PullRequestRejected { status, .. } => {
+            Some(status.as_u16())
+        }
         _ => None,
     }
 }
@@ -5931,7 +6120,7 @@ fn forgejo_error_response(
     err: ForgejoError,
 ) -> axum::response::Response {
     match err {
-        ForgejoError::Api { status, body } => {
+        ForgejoError::Api { status, body } | ForgejoError::PullRequestRejected { status, body } => {
             let status = StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
             error_response(status, request_id, &format!("{prefix}: {body}"))
         }
@@ -6065,8 +6254,8 @@ mod tests {
     use std::time::Duration;
     use uuid::Uuid;
 
-    const TEST_ISSUER: &str = "https://issuer.example/realms/agents";
-    const TEST_SUBJECT: &str = "review-agent";
+    pub(super) const TEST_ISSUER: &str = "https://issuer.example/realms/agents";
+    pub(super) const TEST_SUBJECT: &str = "review-agent";
 
     struct ActionDispatcherFixture {
         state: AppState,
@@ -6663,12 +6852,12 @@ mod tests {
         assert_eq!(boundary.recorded_request_count(), 0);
     }
 
-    struct RecordingForgejoBoundary {
+    pub(super) struct RecordingForgejoBoundary {
         listener: TcpListener,
     }
 
     impl RecordingForgejoBoundary {
-        fn bind() -> Self {
+        pub(super) fn bind() -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             listener.set_nonblocking(true).unwrap();
             Self { listener }
@@ -6695,7 +6884,7 @@ mod tests {
         }
     }
 
-    fn review_test_state(boundary: &RecordingForgejoBoundary) -> AppState {
+    pub(super) fn review_test_state(boundary: &RecordingForgejoBoundary) -> AppState {
         let jwks = serde_json::from_value(serde_json::json!({
             "keys": [{
                 "kty": "EC",
@@ -6759,6 +6948,7 @@ mod tests {
             action_audit_recorder: Arc::new(super::record_audit),
             approval_store: None,
             content_staging_store: None,
+            pr_queue: crate::pr_queue::PrQueueStore::default(),
             agent_rate_limiter: AgentRateLimiter::new(100, Duration::from_secs(60), 100),
         }
     }

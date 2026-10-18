@@ -261,7 +261,7 @@ Resource summaries include `resource_uri` values. Current forms are:
 | `create_issue` | `forgejo:issue:write` | Write additive | No | Creates a bounded Forgejo issue for `owner/repository`. |
 | `create_issue_comment` | `forgejo:issue:write` | Write additive | No | Creates an issue or pull-request conversation comment for `owner/repository#number`. |
 | `list_pull_requests` | `forgejo:pr:read` | Read private | No | Lists bounded pull-request summaries for `owner/repository`. |
-| `create_pull_request` | `forgejo:pr:write` | Write mutating | No | Creates a pull request for `owner/repository`. Optional reviewer requests run after PR creation and are reported separately. |
+| `create_pull_request` | `forgejo:pr:write` | Write mutating | No | Creates a pull request for `owner/repository`. Configured repository queues require atomic admission and return a receipt. Optional reviewer requests run after PR creation and are reported separately. |
 | `update_pull_request` | `forgejo:pr:write` | Write mutating | No | Updates supported PR fields through mapped identity and Forgejo ACLs. |
 | `request_reviewers` | `forgejo:pr:write` | Write mutating | No | Requests at most 50 user/team reviewers. |
 | `list_pull_request_reviews` | `forgejo:pr:read` | Read private | No | Lists bounded review summaries for `owner/repository#number`. |

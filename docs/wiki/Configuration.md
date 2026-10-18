@@ -1,5 +1,7 @@
 # Configuration
 
+Repository PR queue admission is configured with `FORGEJO_MCPD_PR_QUEUE_LIMITS=example/project=5` and `FORGEJO_MCPD_PR_QUEUE_DIR` (or `--pr-queue-limit` and `--pr-queue-dir`). All automated create/reopen writers must use the same guarded version, persistent store and repository limits. Open drafts and unresolved attempts count toward capacity. Busy/full queues return `409`, storage failures fail closed, and dry runs do not reserve a slot. Direct Forgejo API/UI writers are not protected by this gateway lock. The [queue guide](https://codeberg.org/GetOpir/forgejo-keycloak-rust-mcp/src/branch/main/docs/pr-queue-admission.md) defines receipts, failure behavior and independently reviewed operator recovery; unresolved attempts never expire automatically.
+
 Configure the daemon with these values:
 
 - Keycloak issuer.
