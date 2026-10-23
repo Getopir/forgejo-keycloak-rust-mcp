@@ -75,11 +75,66 @@ impl RepositoryCommitManifest {
         store: &ContentStagingStore,
         repository: &RepositoryTarget,
     ) -> Result<Vec<ResolvedCommitFile>, ContentStagingError> {
-        let mut resolved = Vec::with_capacity(self.files.len());
+        // Resolve every staged entry with a single ledger pass. `find_latest_many`
+        // scans the whole append-only metadata file, so resolving per file made a
+        // large manifest take thousands of full scans.
+        let mut requests = Vec::new();
         for entry in &self.files {
-            resolved.push(entry.inspect_staged(store, repository)?);
+            if !entry.is_staged() {
+                continue;
+            }
+            let staging_id = entry
+                .staging_id
+                .as_deref()
+                .ok_or(ContentStagingError::MissingStagingId)?;
+            let content_sha256 = entry
+                .content_sha256
+                .as_deref()
+                .ok_or(ContentStagingError::HashMismatch)?;
+            requests.push((
+                staging_id.to_string(),
+                entry.staging_target(repository),
+                content_sha256.to_string(),
+            ));
         }
-        Ok(resolved)
+        let refs = requests
+            .iter()
+            .map(|(staging_id, target, content_sha256)| {
+                (staging_id.as_str(), target.as_str(), content_sha256.as_str())
+            })
+            .collect::<Vec<_>>();
+        let mut resolved = store.inspect_batch(&refs)?.into_iter();
+        let mut operations = Vec::with_capacity(self.files.len());
+        for entry in &self.files {
+            let operation = match entry.operation.as_str() {
+                "delete" => ChangeFileOperation {
+                    operation: "delete".to_string(),
+                    path: entry.path.clone(),
+                    sha: entry.sha.clone(),
+                    content: None,
+                    from_path: None,
+                },
+                "create" | "update" => {
+                    let inspected = resolved
+                        .next()
+                        .ok_or(ContentStagingError::NotFound)?;
+                    ChangeFileOperation {
+                        operation: entry.operation.clone(),
+                        path: entry.path.clone(),
+                        sha: entry.sha.clone(),
+                        content: Some(inspected.content_base64),
+                        from_path: None,
+                    }
+                }
+                _ => {
+                    return Err(ContentStagingError::Io(
+                        "invalid file operation".to_string(),
+                    ));
+                }
+            };
+            operations.push(ResolvedCommitFile { operation });
+        }
+        Ok(operations)
     }
 
     pub fn consume_staged_files(
@@ -115,14 +170,19 @@ impl RepositoryCommitManifest {
         &self,
         store: &ContentStagingStore,
     ) -> Result<(), ContentStagingError> {
+        let mut requests = Vec::new();
         for entry in &self.files {
             if let (Some(staging_id), Some(content_sha256)) =
                 (entry.staging_id.as_deref(), entry.content_sha256.as_deref())
             {
-                store.purge_blob(staging_id, content_sha256)?;
+                requests.push((staging_id.to_string(), content_sha256.to_string()));
             }
         }
-        Ok(())
+        let refs = requests
+            .iter()
+            .map(|(staging_id, content_sha256)| (staging_id.as_str(), content_sha256.as_str()))
+            .collect::<Vec<_>>();
+        store.purge_batch(&refs)
     }
 
     pub fn to_change_files_options(&self, resolved: &[ResolvedCommitFile]) -> ChangeFilesOptions {
