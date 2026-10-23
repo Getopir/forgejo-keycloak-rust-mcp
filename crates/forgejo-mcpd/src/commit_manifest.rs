@@ -100,7 +100,11 @@ impl RepositoryCommitManifest {
         let refs = requests
             .iter()
             .map(|(staging_id, target, content_sha256)| {
-                (staging_id.as_str(), target.as_str(), content_sha256.as_str())
+                (
+                    staging_id.as_str(),
+                    target.as_str(),
+                    content_sha256.as_str(),
+                )
             })
             .collect::<Vec<_>>();
         let mut resolved = store.inspect_batch(&refs)?.into_iter();
@@ -115,9 +119,7 @@ impl RepositoryCommitManifest {
                     from_path: None,
                 },
                 "create" | "update" => {
-                    let inspected = resolved
-                        .next()
-                        .ok_or(ContentStagingError::NotFound)?;
+                    let inspected = resolved.next().ok_or(ContentStagingError::NotFound)?;
                     ChangeFileOperation {
                         operation: entry.operation.clone(),
                         path: entry.path.clone(),
@@ -182,6 +184,9 @@ impl RepositoryCommitManifest {
             .iter()
             .map(|(staging_id, content_sha256)| (staging_id.as_str(), content_sha256.as_str()))
             .collect::<Vec<_>>();
+        if let [(staging_id, content_sha256)] = refs.as_slice() {
+            return store.purge_blob(staging_id, content_sha256);
+        }
         store.purge_batch(&refs)
     }
 
@@ -288,47 +293,6 @@ impl CommitFileEntry {
 
     fn staging_target(&self, repository: &RepositoryTarget) -> String {
         format!("{}/{}:{}", repository.owner, repository.repo, self.path)
-    }
-
-    fn inspect_staged(
-        &self,
-        store: &ContentStagingStore,
-        repository: &RepositoryTarget,
-    ) -> Result<ResolvedCommitFile, ContentStagingError> {
-        let operation = match self.operation.as_str() {
-            "delete" => ChangeFileOperation {
-                operation: "delete".to_string(),
-                path: self.path.clone(),
-                sha: self.sha.clone(),
-                content: None,
-                from_path: None,
-            },
-            "create" | "update" => {
-                let staging_id = self
-                    .staging_id
-                    .as_deref()
-                    .ok_or(ContentStagingError::MissingStagingId)?;
-                let content_sha256 = self
-                    .content_sha256
-                    .as_deref()
-                    .ok_or(ContentStagingError::HashMismatch)?;
-                let inspected =
-                    store.inspect(staging_id, &self.staging_target(repository), content_sha256)?;
-                ChangeFileOperation {
-                    operation: self.operation.clone(),
-                    path: self.path.clone(),
-                    sha: self.sha.clone(),
-                    content: Some(inspected.content_base64),
-                    from_path: None,
-                }
-            }
-            _ => {
-                return Err(ContentStagingError::Io(
-                    "invalid file operation".to_string(),
-                ));
-            }
-        };
-        Ok(ResolvedCommitFile { operation })
     }
 }
 
