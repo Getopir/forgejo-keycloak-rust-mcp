@@ -328,7 +328,6 @@ impl ContentStagingStore {
         Ok(())
     }
 
-
     /// Resolve many staged records with ONE ledger pass.
     ///
     /// `find_latest_many` reads staging.jsonl from the beginning, so resolving per
