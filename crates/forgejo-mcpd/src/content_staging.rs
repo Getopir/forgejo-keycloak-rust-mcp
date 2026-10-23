@@ -328,6 +328,95 @@ impl ContentStagingStore {
         Ok(())
     }
 
+    /// Resolve many staged records with ONE ledger pass.
+    ///
+    /// `find_latest_many` reads staging.jsonl from the beginning, so resolving per
+    /// file turns a multi-thousand-file commit into thousands of full scans. This
+    /// performs the same validation as `inspect`, in the same order, for a batch.
+    pub fn inspect_batch(
+        &self,
+        entries: &[(&str, &str, &str)],
+    ) -> Result<Vec<ResolvedStagedContent>, ContentStagingError> {
+        if entries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut ids = HashSet::with_capacity(entries.len());
+        let mut parsed = Vec::with_capacity(entries.len());
+        for (staging_id, _, _) in entries {
+            let staging_id = staging_id
+                .trim()
+                .parse::<Uuid>()
+                .map_err(|_| ContentStagingError::InvalidStagingId)?;
+            ids.insert(staging_id);
+            parsed.push(staging_id);
+        }
+        let latest = self.find_latest_many(&ids)?;
+        let mut resolved = Vec::with_capacity(entries.len());
+        for ((_, target, content_sha256), staging_id) in entries.iter().zip(parsed) {
+            let record = latest
+                .get(&staging_id)
+                .cloned()
+                .ok_or(ContentStagingError::NotFound)?;
+            if record.status == StagedContentStatus::Consumed {
+                return Err(ContentStagingError::AlreadyConsumed);
+            }
+            if record.target != *target {
+                return Err(ContentStagingError::TargetMismatch);
+            }
+            if record.content_sha256 != content_sha256.trim().to_ascii_lowercase() {
+                return Err(ContentStagingError::HashMismatch);
+            }
+            let bytes = std::fs::read(self.blob_path(staging_id))
+                .map_err(|err| ContentStagingError::Io(err.to_string()))?;
+            if sha256_hex(&bytes) != record.content_sha256 {
+                return Err(ContentStagingError::ContentHashMismatch);
+            }
+            let content_base64 = base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                bytes.as_slice(),
+            );
+            resolved.push(ResolvedStagedContent {
+                staging_id: record.staging_id,
+                content_sha256: record.content_sha256,
+                byte_length: record.byte_length,
+                content_base64,
+            });
+        }
+        Ok(resolved)
+    }
+
+    /// Remove staged blobs for a batch with ONE ledger pass.
+    pub fn purge_batch(&self, entries: &[(&str, &str)]) -> Result<(), ContentStagingError> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut ids = HashSet::with_capacity(entries.len());
+        let mut parsed = Vec::with_capacity(entries.len());
+        for (staging_id, _) in entries {
+            let staging_id = staging_id
+                .trim()
+                .parse::<Uuid>()
+                .map_err(|_| ContentStagingError::InvalidStagingId)?;
+            ids.insert(staging_id);
+            parsed.push(staging_id);
+        }
+        let latest = self.find_latest_many(&ids)?;
+        for ((_, content_sha256), staging_id) in entries.iter().zip(parsed) {
+            let record = latest
+                .get(&staging_id)
+                .ok_or(ContentStagingError::NotFound)?;
+            if record.content_sha256 != content_sha256.trim().to_ascii_lowercase() {
+                return Err(ContentStagingError::HashMismatch);
+            }
+            let blob_path = self.blob_path(staging_id);
+            if blob_path.exists() {
+                std::fs::remove_file(blob_path)
+                    .map_err(|err| ContentStagingError::Io(err.to_string()))?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn resolve(
         &self,
         staging_id: &str,
