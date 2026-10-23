@@ -4,7 +4,7 @@ use anyhow::{Context, ensure};
 use approval::{ApprovalError, ApprovalStore, ApprovalValidation};
 use audit::{AuditDecision, AuditEvent, JsonlAuditSink, PrincipalType};
 use axum::body::{Body, to_bytes};
-use axum::extract::{Path, State};
+use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
@@ -122,6 +122,12 @@ struct Args {
         default_value_t = 65_536
     )]
     max_action_log_output_bytes: usize,
+    #[arg(
+        long,
+        env = "FORGEJO_MCPD_MAX_REQUEST_BYTES",
+        default_value_t = 2_097_152
+    )]
+    max_request_bytes: usize,
     #[arg(
         long,
         env = "FORGEJO_MCPD_ACTION_LOG_TIMEOUT_SECONDS",
@@ -457,6 +463,7 @@ async fn main() -> anyhow::Result<()> {
             get(download_action_artifact),
         )
         .route("/mcp", post(mcp_handler))
+        .layer(DefaultBodyLimit::max(args.max_request_bytes))
         .with_state(state);
 
     let listener = TcpListener::bind(args.bind).await?;
