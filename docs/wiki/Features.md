@@ -90,8 +90,8 @@ Admin and destructive execution remains disabled.
 ## Generated API Coverage
 
 The gateway pins the Forgejo `16.0.0` Swagger document and classifies all 506
-operations. The current semantic overlay covers 31 reviewed endpoints. The
-other 475 endpoints are metadata-only and disabled.
+operations. The generated coverage report lists the reviewed semantic endpoints;
+other endpoints are metadata-only and disabled.
 
 `get_branch_status` accepts `owner/repository@branch` or
 `forgejo://branch/owner/repository/branch`, requires `forgejo:repo:read`, and
@@ -102,9 +102,7 @@ fixed 64 KiB and 256 KiB downstream document limits.
 through the mapped Forgejo identity without returning its token. Dry-run
 requests validate and preview the operation without calling Forgejo.
 
-`update_branch_protection` changes only the required approval count for one
-existing protected branch. It requires `forgejo:org:admin`, an independent
-exact-payload approval, and an authoritative returned-value check.
+`update_branch_protection` sets required reviews and optional paired CI settings and administrator enforcement, preserving other existing settings. Explicit `create_if_missing` creates only an exact `main` rule with at least one required review, enabled nonempty CI contexts and administrator enforcement. It requires `forgejo:org:admin`, an independent exact-payload approval, and readback matching all requested settings. It never deletes or recreates an existing rule or bypasses merge checks.
 
 Agents can inspect this safely:
 

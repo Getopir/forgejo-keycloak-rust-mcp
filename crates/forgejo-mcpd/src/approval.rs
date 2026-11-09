@@ -361,6 +361,80 @@ mod tests {
         }
     }
 
+    #[test]
+    fn protection_upsert_approval_binds_every_field_and_requires_an_independent_executor() {
+        let directory =
+            std::env::temp_dir().join(format!("protection-approval-{}", Uuid::now_v7()));
+        std::fs::create_dir(&directory).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(directory.clone());
+        let store = ApprovalStore::new(directory.join("approvals.jsonl"), 60);
+        let approver = principal("reviewer-subject");
+        let approver_mapping = mapping("reviewer-agent");
+        let executor = principal("executor-subject");
+        let executor_mapping = mapping("executor-agent");
+        let body = serde_json::json!({"required_approvals":1,"enable_status_check":true,
+            "status_check_contexts":["ci / gates (push)"],"apply_to_admins":true,"create_if_missing":true});
+        let mut operation = request("update_branch_protection");
+        operation.target = Some("example/repo@main".to_string());
+        operation.body = Some(body.to_string());
+        let grant = store
+            .create(
+                "update_branch_protection",
+                &operation,
+                &approver,
+                &approver_mapping,
+            )
+            .unwrap();
+        operation.approval_id = Some(grant.approval_id.to_string());
+        for (field, value) in [
+            ("required_approvals", serde_json::json!(2)),
+            ("enable_status_check", serde_json::json!(false)),
+            (
+                "status_check_contexts",
+                serde_json::json!(["another check"]),
+            ),
+            ("apply_to_admins", serde_json::json!(false)),
+            ("create_if_missing", serde_json::json!(false)),
+        ] {
+            let mut changed = body.clone();
+            changed[field] = value;
+            operation.body = Some(changed.to_string());
+            assert!(
+                matches!(
+                    store.consume(&operation, &executor, &executor_mapping),
+                    Err(ApprovalError::BodyMismatch)
+                ),
+                "{field}"
+            );
+        }
+        operation.body = Some(body.to_string());
+        for (caller, mapped) in [
+            (&approver, &approver_mapping),
+            (&approver, &executor_mapping),
+            (&executor, &approver_mapping),
+        ] {
+            assert!(matches!(
+                store.consume(&operation, caller, mapped),
+                Err(ApprovalError::ApproverExecutorSame)
+            ));
+        }
+        assert!(
+            store
+                .consume(&operation, &executor, &executor_mapping)
+                .is_ok()
+        );
+        assert!(matches!(
+            store.consume(&operation, &executor, &executor_mapping),
+            Err(ApprovalError::AlreadyConsumed)
+        ));
+    }
+
     fn mapping(login: &str) -> PrincipalMapping {
         PrincipalMapping {
             issuer: "https://sso.example/realms/main".to_string(),

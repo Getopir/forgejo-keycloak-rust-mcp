@@ -233,7 +233,7 @@ impl OperationRegistry {
                 scope: "forgejo:org:admin",
                 risk: RiskClass::WriteMutating,
                 approval_required: true,
-                description: "Set the required approval count for one protected branch after exact-payload approval.",
+                description: "Set branch approval and CI requirements, optionally creating an absent main rule, after independent exact-payload approval.",
             },
             Operation {
                 name: "list_repository_issues",
@@ -774,6 +774,7 @@ fn semantic_operation(method: &str, path: &str) -> Option<&'static str> {
         ("PATCH", "/repos/{owner}/{repo}/branch_protections/{name}") => {
             Some("update_branch_protection")
         }
+        ("POST", "/repos/{owner}/{repo}/branch_protections") => Some("update_branch_protection"),
         ("DELETE", "/repos/{owner}/{repo}") => Some("delete_repository"),
         ("GET", "/repos/{owner}/{repo}/commits/{ref}/status") => Some("get_branch_status"),
         ("GET", "/repos/{owner}/{repo}/issues") => Some("list_repository_issues"),
@@ -1054,7 +1055,7 @@ mod tests {
             .iter()
             .filter(|endpoint| endpoint.exposure == EndpointExposure::SemanticOverlay)
             .count();
-        assert_eq!(semantic, 40);
+        assert_eq!(semantic, 41);
         assert!(
             catalog
                 .endpoints

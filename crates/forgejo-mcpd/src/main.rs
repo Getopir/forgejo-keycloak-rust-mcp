@@ -1168,7 +1168,15 @@ fn structured_body_schema(operation: &str) -> Option<serde_json::Value> {
             &["branch", "sha", "message", "files"],
         )),
         "update_branch_protection" => Some(body_object_schema(
-            serde_json::json!({"required_approvals": {"type": "integer", "minimum": 0}}),
+            serde_json::json!({
+                "required_approvals": {"type": "integer", "minimum": 0, "maximum": 100},
+                "enable_status_check": {"type": "boolean", "const": true, "description": "Enable required checks; supply status_check_contexts together."},
+                "status_check_contexts": {"type": "array", "minItems": 1, "maxItems": 50, "uniqueItems": true,
+                    "description": "Exact check names, each at most 255 UTF-8 bytes without surrounding whitespace or control characters; supply enable_status_check=true together.",
+                    "items": {"type": "string", "minLength": 1, "maxLength": 255}},
+                "apply_to_admins": {"type": "boolean", "const": true},
+                "create_if_missing": {"type": "boolean", "description": "Create an absent exact main rule only with at least one approval, enabled nonempty status contexts and apply_to_admins=true."}
+            }),
             &["required_approvals"],
         )),
         "update_repository" => Some(body_object_schema(
@@ -2669,7 +2677,16 @@ async fn repository_mutation_response(
                 }
             };
             match UpdateBranchProtectionOptions::from_body(body.body.as_deref()) {
-                Ok(options) => RepositoryMutation::UpdateBranchProtection(target, options),
+                Ok(options) => {
+                    if let Err(err) = options.validate_target(&target) {
+                        return error_response(
+                            StatusCode::BAD_REQUEST,
+                            request_id,
+                            &err.to_string(),
+                        );
+                    }
+                    RepositoryMutation::UpdateBranchProtection(target, options)
+                }
                 Err(err) => {
                     return error_response(StatusCode::BAD_REQUEST, request_id, &err.to_string());
                 }
@@ -7040,7 +7057,8 @@ mod tests {
                 "name": "update_branch_protection",
                 "arguments": {
                     "target": "Rawholding/Punch@main",
-                    "body": "{\"required_approvals\":1}",
+                    "body": {"required_approvals":1,"enable_status_check":true,
+                        "status_check_contexts":["ci / gates (push)"],"apply_to_admins":true,"create_if_missing":true},
                     "dry_run": true
                 }
             }))
@@ -7688,6 +7706,20 @@ mod tests {
         let list = schema("list_pull_requests");
         assert_eq!(list["required"], serde_json::json!(["target"]));
         assert!(list["properties"].get("body").is_none());
+
+        let protection = super::structured_body_schema("update_branch_protection").unwrap();
+        let fields = &protection["properties"];
+        assert_eq!(
+            protection["required"],
+            serde_json::json!(["required_approvals"])
+        );
+        assert_eq!(fields["required_approvals"]["maximum"], 100);
+        assert_eq!(fields["enable_status_check"]["const"], true);
+        assert_eq!(fields["status_check_contexts"]["minItems"], 1);
+        assert_eq!(fields["status_check_contexts"]["maxItems"], 50);
+        assert_eq!(fields["status_check_contexts"]["uniqueItems"], true);
+        assert_eq!(fields["apply_to_admins"]["const"], true);
+        assert_eq!(fields["create_if_missing"]["type"], "boolean");
 
         let artifacts = schema("list_action_run_artifacts");
         assert_eq!(artifacts["required"], serde_json::json!(["target"]));

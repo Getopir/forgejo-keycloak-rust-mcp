@@ -255,7 +255,7 @@ Resource summaries include `resource_uri` values. Current forms are:
 | `update_repository_file` | `forgejo:repo:write` | Write mutating | No | Updates one file using its current blob SHA and creates a server-side commit from inline base64 content or a hash-bound staged manifest. |
 | `commit_repository_files` | `forgejo:repo:write` | Write mutating | No | Atomically commits multiple hash-bound staged files through one manifest and Forgejo `POST /repos/{owner}/{repo}/contents`. |
 | `delete_branch` | `forgejo:pr:write` | Destructive | No | Deletes one non-default feature branch through mapped identity and Forgejo ACLs. |
-| `update_branch_protection` | `forgejo:org:admin` | Write mutating | Yes | Sets the required approval count from 0 through 100 for one existing protected branch and verifies the returned value. |
+| `update_branch_protection` | `forgejo:org:admin` | Write mutating | Yes | Sets required reviews and optional enabled CI/admin protection; explicit safe `main` creation is supported. Every requested setting is verified. |
 | `update_repository` | `forgejo:org:admin` | Write mutating | Yes | Updates only the documented bounded repository fields. |
 | `list_repository_issues` | `forgejo:issue:read` | Read private | No | Lists bounded issue summaries for `owner/repository`. |
 | `create_issue` | `forgejo:issue:write` | Write additive | No | Creates a bounded Forgejo issue for `owner/repository`. |
@@ -510,6 +510,20 @@ Examples:
 ```
 
 Generated coverage is metadata-only by default. Only endpoints with `semantic_overlay` exposure are reachable through named MCP tools. Disabled endpoints are not generic API forwarding targets.
+
+## Branch Protection
+
+`update_branch_protection` accepts a typed `owner/repository@branch` target. `required_approvals` remains required and accepts 0 through 100 for existing rules. Omitted settings remain unchanged. Optional `enable_status_check: true` and `status_check_contexts` must appear together, with 1 through 50 unique context names of at most 255 UTF-8 bytes each, without surrounding whitespace or control characters. Optional `apply_to_admins: true` enforces the rule for administrators. This operation does not expose disabling either new protection or any force-merge field.
+
+`create_if_missing` defaults to false. When explicitly true, the target must name exactly `main`, the review count must be at least one, CI must be enabled with nonempty contexts, and `apply_to_admins` must be true. The gateway first PATCHes the exact rule and POSTs its creation only after an authoritative 404. Permission failures, other server failures and ambiguous transport failures never trigger creation. A concurrent creation or uncertain response is a visible failure; the approval is already consumed and must not be replayed.
+
+Example operation body for an independently reviewed administrative request:
+
+```json
+{"required_approvals":1,"enable_status_check":true,"status_check_contexts":["ci / gates (push)"],"apply_to_admins":true,"create_if_missing":true}
+```
+
+Read the repository's actual check names before choosing contexts. An independent mapped principal grants approval for the exact operation, target and complete body, including the creation flag and every CI/admin field. The approver cannot consume its own grant under the same Keycloak principal or Forgejo login. The gateway checks Forgejo's returned exact rule identity, approval count and every requested setting; an ignored field is failure, not successful configuration. Existing rules are never deleted or recreated, and omitted signature, review, whitelist and file-pattern settings are not reset.
 
 ## Approval Store
 

@@ -63,6 +63,8 @@ This project does not copy or translate GPL implementation code from other Forge
 
 ## Current Scope
 
+`4.4.0` extends independently approved branch protection with required CI checks, administrator enforcement and safe creation of an absent exact `main` rule. Existing unrelated protection settings remain unchanged. See [release details](docs/release-notes/4.4.0.md).
+
 `4.3.1` adds deployment-configured atomic PR queue admission for create and reopen across gateway processes sharing one persistent store. Dry runs do not reserve capacity, and uncertain mutations retain their slots across restart. See [configuration and recovery](docs/pr-queue-admission.md), including the requirement that automated writers use the shared gateway.
 
 Exact-candidate CI diagnostics expose real job attempts and bounded, redacted terminal logs under repository-read authorization. Review summaries retain exact commit IDs and complete evidence bodies; review/diff reads have whole-operation deadlines. See [diagnostic inputs and results](docs/mcp-functions.md#exact-attempt-ci-diagnostics) and [deployment limits](docs/configuration.md).
@@ -117,7 +119,7 @@ includes:
 - Requires approver and executor to be different mapped principals.
 - Executes `merge_pull_request` only after a valid approval and Forgejo ACL check.
 - Executes ordinary `create_release` and `create_pull_request` operations through mapped identity and Forgejo ACL checks.
-- Sets one protected branch's required approval count only after an independent exact-payload approval and verifies Forgejo's returned value.
+- Sets branch review and CI requirements, optionally creating an absent exact `main` rule, only after independent exact-payload approval and verified readback. Existing unrelated settings remain unchanged.
 - Exposes `GET /capabilities` for operation names, scopes, risk classes, approval requirements, and planned-but-disabled PR workflow operations.
 - Provides dry-run merge previews that do not mutate Forgejo.
 - Provides dry-run release previews that do not mutate Forgejo.
@@ -258,6 +260,7 @@ curl -sS \
 - [Promotion Checklist](docs/promotion/README.md)
 - [Release Notes 4.0.0](docs/release-notes/4.0.0.md)
 - [Release Notes 4.2.0](docs/release-notes/4.2.0.md)
+- [Release Notes 4.4.0](docs/release-notes/4.4.0.md)
 - [Release Notes 4.3.0](docs/release-notes/4.3.0.md)
 - [Release Notes 4.1.0](docs/release-notes/4.1.0.md)
 - [Release Notes 3.0.0](docs/release-notes/3.0.0.md)

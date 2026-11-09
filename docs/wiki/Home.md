@@ -34,9 +34,11 @@ The canonical wiki source lives in `docs/wiki` in the repository. Hosted Forgejo
 
 ## Release
 
-Current source release: `4.0.0`. Publication and deployment are verified as
+Current source release: `4.4.0`. Publication and deployment are verified as
 separate release operations.
 
 The `1.x` line is the pre-Forgejo-16 compatibility line. Release `4.0.0`
 supports stable Forgejo `16.0.x`, final stateless MCP `2026-07-28`, and a
 bounded `2025-03-26` client-migration profile.
+
+Release `4.4.0` extends the independently approved branch-protection operation with required CI checks, administrator enforcement and safe creation of an absent exact `main` rule. Existing unrelated settings remain unchanged. See [MCP Functions](MCP-Functions.md).

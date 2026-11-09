@@ -302,6 +302,14 @@ pub struct UpdateRepositoryOptions {
 #[serde(deny_unknown_fields)]
 pub struct UpdateBranchProtectionOptions {
     pub required_approvals: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_status_check: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_check_contexts: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apply_to_admins: Option<bool>,
+    #[serde(default, skip_serializing)]
+    pub create_if_missing: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -314,6 +322,8 @@ struct ForgejoBranchProtection {
     enable_status_check: bool,
     #[serde(default)]
     status_check_contexts: Vec<String>,
+    #[serde(default)]
+    apply_to_admins: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -325,6 +335,7 @@ pub struct BranchProtectionSummary {
     pub required_approvals: i64,
     pub enable_status_check: bool,
     pub required_contexts: Vec<String>,
+    pub apply_to_admins: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1228,10 +1239,14 @@ pub enum ForgejoError {
     InvalidCommitManifest,
     #[error("repository update body must contain at least one supported bounded field")]
     InvalidRepositoryUpdate,
-    #[error("branch protection update must contain required_approvals from 0 through 100")]
+    #[error(
+        "branch protection requires approvals from 0 through 100, paired status-check settings with at most 50 unique bounded contexts, and safe explicit main creation settings"
+    )]
     InvalidBranchProtectionUpdate,
     #[error("branch protection readback mismatch: expected {expected}, got {actual}")]
     BranchProtectionReadbackMismatch { expected: i64, actual: i64 },
+    #[error("branch protection readback does not match the approved {0}")]
+    BranchProtectionSettingsMismatch(&'static str),
     #[error("the repository default branch cannot be deleted")]
     CannotDeleteDefaultBranch,
     #[error("pull request head, base, and title are required")]
@@ -1825,6 +1840,7 @@ impl ForgejoClient {
         options: &UpdateBranchProtectionOptions,
     ) -> Result<(BranchProtectionSummary, u16), ForgejoError> {
         options.validate()?;
+        options.validate_target(target)?;
         let url = format!(
             "{}/api/v1/repos/{}/{}/branch_protections/{}",
             self.base_url,
@@ -1840,8 +1856,26 @@ impl ForgejoClient {
             .send()
             .await
             .map_err(|err| ForgejoError::Request(err.to_string()))?;
-        let status = response.status();
-        let body = read_bounded_body(response, Self::MAX_BRANCH_RESPONSE_BYTES).await?;
+        let mut status = response.status();
+        let mut body = read_bounded_body(response, Self::MAX_BRANCH_RESPONSE_BYTES).await?;
+        if status == StatusCode::NOT_FOUND && options.create_if_missing {
+            let mut creation = serde_json::to_value(options)
+                .map_err(|err| ForgejoError::Request(err.to_string()))?;
+            creation["rule_name"] = serde_json::Value::String(target.branch.clone());
+            let response = self
+                .http
+                .post(format!(
+                    "{}/api/v1/repos/{}/{}/branch_protections",
+                    self.base_url, target.repository.owner, target.repository.repo
+                ))
+                .header(reqwest::header::AUTHORIZATION, format!("token {token}"))
+                .json(&creation)
+                .send()
+                .await
+                .map_err(|err| ForgejoError::Request(err.to_string()))?;
+            status = response.status();
+            body = read_bounded_body(response, Self::MAX_BRANCH_RESPONSE_BYTES).await?;
+        }
         if !status.is_success() {
             return Err(ForgejoError::Api {
                 status,
@@ -1850,11 +1884,44 @@ impl ForgejoClient {
         }
         let protection = serde_json::from_slice::<ForgejoBranchProtection>(&body)
             .map_err(|err| ForgejoError::Request(err.to_string()))?;
+        if protection
+            .rule_name
+            .as_deref()
+            .unwrap_or(&protection.branch_name)
+            != target.branch
+        {
+            return Err(ForgejoError::BranchProtectionSettingsMismatch("rule name"));
+        }
         if protection.required_approvals != options.required_approvals {
             return Err(ForgejoError::BranchProtectionReadbackMismatch {
                 expected: options.required_approvals,
                 actual: protection.required_approvals,
             });
+        }
+        if options
+            .enable_status_check
+            .is_some_and(|expected| expected != protection.enable_status_check)
+        {
+            return Err(ForgejoError::BranchProtectionSettingsMismatch(
+                "status-check enablement",
+            ));
+        }
+        if options
+            .status_check_contexts
+            .as_ref()
+            .is_some_and(|expected| expected != &protection.status_check_contexts)
+        {
+            return Err(ForgejoError::BranchProtectionSettingsMismatch(
+                "status contexts",
+            ));
+        }
+        if options
+            .apply_to_admins
+            .is_some_and(|expected| expected != protection.apply_to_admins)
+        {
+            return Err(ForgejoError::BranchProtectionSettingsMismatch(
+                "administrator protection",
+            ));
         }
         Ok((
             BranchProtectionSummary {
@@ -1868,6 +1935,7 @@ impl ForgejoClient {
                 required_approvals: protection.required_approvals,
                 enable_status_check: protection.enable_status_check,
                 required_contexts: protection.status_check_contexts,
+                apply_to_admins: protection.apply_to_admins,
             },
             status.as_u16(),
         ))
@@ -4417,6 +4485,43 @@ impl UpdateBranchProtectionOptions {
         if !(0..=100).contains(&self.required_approvals) {
             return Err(ForgejoError::InvalidBranchProtectionUpdate);
         }
+        if self.enable_status_check == Some(false) || self.apply_to_admins == Some(false) {
+            return Err(ForgejoError::InvalidBranchProtectionUpdate);
+        }
+        match (&self.enable_status_check, &self.status_check_contexts) {
+            (None, None) => {}
+            (Some(enabled), Some(contexts)) => {
+                let mut seen = std::collections::BTreeSet::new();
+                if contexts.len() > 50
+                    || (*enabled && contexts.is_empty())
+                    || (!*enabled && !contexts.is_empty())
+                    || contexts.iter().any(|context| {
+                        context.is_empty()
+                            || context.len() > 255
+                            || context.trim() != context
+                            || context.chars().any(char::is_control)
+                            || !seen.insert(context)
+                    })
+                {
+                    return Err(ForgejoError::InvalidBranchProtectionUpdate);
+                }
+            }
+            _ => return Err(ForgejoError::InvalidBranchProtectionUpdate),
+        }
+        if self.create_if_missing
+            && (self.required_approvals == 0
+                || self.enable_status_check != Some(true)
+                || self.apply_to_admins != Some(true))
+        {
+            return Err(ForgejoError::InvalidBranchProtectionUpdate);
+        }
+        Ok(())
+    }
+
+    pub fn validate_target(&self, target: &BranchTarget) -> Result<(), ForgejoError> {
+        if self.create_if_missing && target.branch != "main" {
+            return Err(ForgejoError::InvalidBranchProtectionUpdate);
+        }
         Ok(())
     }
 }
@@ -6107,6 +6212,276 @@ mod tests {
                 "DELETE /api/v1/repos/rawholding/example HTTP/1.1\r\n",
             ]
         );
+    }
+
+    fn protected_main_options() -> UpdateBranchProtectionOptions {
+        UpdateBranchProtectionOptions::from_body(Some(r#"{"required_approvals":1,"enable_status_check":true,"status_check_contexts":["ci / gates (push)"],"apply_to_admins":true,"create_if_missing":true}"#)).unwrap()
+    }
+
+    #[test]
+    fn protection_creation_requires_an_exact_main_review_and_ci_policy() {
+        let options = protected_main_options();
+        assert!(
+            options
+                .validate_target(&BranchTarget::parse("example/repo@main").unwrap())
+                .is_ok()
+        );
+        assert!(
+            options
+                .validate_target(&BranchTarget::parse("example/repo@feature").unwrap())
+                .is_err()
+        );
+        let original = serde_json::json!({"required_approvals":1,"enable_status_check":true,
+            "status_check_contexts":["ci / gates (push)"],"apply_to_admins":true,"create_if_missing":true});
+        for (field, replacement) in [
+            ("required_approvals", serde_json::json!(0)),
+            ("enable_status_check", serde_json::json!(false)),
+            ("status_check_contexts", serde_json::json!([])),
+            ("apply_to_admins", serde_json::json!(false)),
+            ("status_check_contexts", serde_json::json!(["ci", "ci"])),
+            ("status_check_contexts", serde_json::json!(["ci\nforged"])),
+            ("status_check_contexts", serde_json::json!([" "])),
+            (
+                "status_check_contexts",
+                serde_json::json!(["x".repeat(256)]),
+            ),
+            (
+                "status_check_contexts",
+                serde_json::json!((0..51).map(|n| format!("check-{n}")).collect::<Vec<_>>()),
+            ),
+        ] {
+            let mut body = original.clone();
+            body[field] = replacement;
+            assert!(
+                UpdateBranchProtectionOptions::from_body(Some(&body.to_string())).is_err(),
+                "{field}"
+            );
+        }
+        for field in [
+            "enable_status_check",
+            "status_check_contexts",
+            "apply_to_admins",
+        ] {
+            let mut body = original.clone();
+            body.as_object_mut().unwrap().remove(field);
+            assert!(
+                UpdateBranchProtectionOptions::from_body(Some(&body.to_string())).is_err(),
+                "{field}"
+            );
+        }
+    }
+
+    struct ProtectionFixture {
+        address: std::net::SocketAddr,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        task: Option<std::thread::JoinHandle<Vec<(String, serde_json::Value)>>>,
+    }
+
+    impl ProtectionFixture {
+        fn start(responses: Vec<(&str, serde_json::Value)>) -> Self {
+            use std::io::Read;
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stopped = stop.clone();
+            let responses = responses
+                .into_iter()
+                .map(|(status, body)| (status.to_owned(), body.to_string()))
+                .collect::<Vec<_>>();
+            let task = std::thread::spawn(move || {
+                let mut requests = Vec::new();
+                for (status, body) in responses {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    if stopped.load(std::sync::atomic::Ordering::SeqCst) {
+                        break;
+                    }
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut method = String::new();
+                    reader.read_line(&mut method).unwrap();
+                    let mut length = 0;
+                    loop {
+                        let mut line = String::new();
+                        reader.read_line(&mut line).unwrap();
+                        if line == "\r\n" || line.is_empty() {
+                            break;
+                        }
+                        if let Some(value) =
+                            line.to_ascii_lowercase().strip_prefix("content-length:")
+                        {
+                            length = value.trim().parse().unwrap();
+                        }
+                    }
+                    let mut bytes = vec![0; length];
+                    reader.read_exact(&mut bytes).unwrap();
+                    requests.push((method, serde_json::from_slice(&bytes).unwrap()));
+                    write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                }
+                requests
+            });
+            Self {
+                address,
+                stop,
+                task: Some(task),
+            }
+        }
+
+        fn finish(mut self) -> Vec<(String, serde_json::Value)> {
+            self.task.take().unwrap().join().unwrap()
+        }
+    }
+
+    impl Drop for ProtectionFixture {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(task) = self.task.take() {
+                let _ = std::net::TcpStream::connect(self.address);
+                let joined = task.join();
+                if !std::thread::panicking() {
+                    joined.expect("protection fixture must settle");
+                }
+            }
+        }
+    }
+
+    fn main_protection() -> serde_json::Value {
+        serde_json::json!({"branch_name":"main","rule_name":"main","required_approvals":1,
+            "enable_status_check":true,"status_check_contexts":["ci / gates (push)"],
+            "apply_to_admins":true,"require_signed_commits":true,"block_on_rejected_reviews":true})
+    }
+
+    #[tokio::test]
+    async fn protection_upsert_creates_only_after_not_found_and_preserves_existing_other_settings()
+    {
+        for create in [false, true] {
+            let fixture = ProtectionFixture::start(if create {
+                vec![
+                    ("404 Not Found", serde_json::json!({"message":"missing"})),
+                    ("201 Created", main_protection()),
+                ]
+            } else {
+                vec![("200 OK", main_protection())]
+            });
+            let client = ForgejoClient::with_timeouts(
+                format!("http://{}", fixture.address),
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+            )
+            .unwrap();
+            let (result, status) = client
+                .update_branch_protection(
+                    "fixture-token",
+                    &BranchTarget::parse("example/repo@main").unwrap(),
+                    &protected_main_options(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(status, if create { 201 } else { 200 });
+            assert_eq!(result.required_approvals, 1);
+            assert!(result.enable_status_check && result.apply_to_admins);
+            assert_eq!(result.required_contexts, vec!["ci / gates (push)"]);
+            let requests = fixture.finish();
+            let expected = serde_json::json!({"required_approvals":1,"enable_status_check":true,
+                "status_check_contexts":["ci / gates (push)"],"apply_to_admins":true});
+            assert_eq!(
+                requests[0].0,
+                "PATCH /api/v1/repos/example/repo/branch_protections/main HTTP/1.1\r\n"
+            );
+            assert_eq!(requests[0].1, expected);
+            if create {
+                assert_eq!(
+                    requests[1].0,
+                    "POST /api/v1/repos/example/repo/branch_protections HTTP/1.1\r\n"
+                );
+                let mut creation = expected;
+                creation["rule_name"] = serde_json::json!("main");
+                assert_eq!(requests[1].1, creation);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn protection_upsert_never_creates_after_denial_or_ignored_policy_fields() {
+        for status in ["403 Forbidden", "500 Internal Server Error"] {
+            let fixture =
+                ProtectionFixture::start(vec![(status, serde_json::json!({"message":"denied"}))]);
+            let client = ForgejoClient::with_timeouts(
+                format!("http://{}", fixture.address),
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+            )
+            .unwrap();
+            assert!(
+                client
+                    .update_branch_protection(
+                        "fixture-token",
+                        &BranchTarget::parse("example/repo@main").unwrap(),
+                        &protected_main_options()
+                    )
+                    .await
+                    .is_err()
+            );
+            assert_eq!(fixture.finish().len(), 1);
+        }
+        let fixture = ProtectionFixture::start(vec![(
+            "404 Not Found",
+            serde_json::json!({"message":"missing"}),
+        )]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{}", fixture.address),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let mut options = protected_main_options();
+        options.create_if_missing = false;
+        assert!(
+            client
+                .update_branch_protection(
+                    "fixture-token",
+                    &BranchTarget::parse("example/repo@main").unwrap(),
+                    &options,
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(fixture.finish().len(), 1);
+        for field in [
+            "rule_name",
+            "required_approvals",
+            "enable_status_check",
+            "status_check_contexts",
+            "apply_to_admins",
+        ] {
+            let mut response = main_protection();
+            response[field] = match field {
+                "rule_name" => serde_json::json!("*"),
+                "required_approvals" => serde_json::json!(0),
+                "status_check_contexts" => serde_json::json!([]),
+                _ => serde_json::json!(false),
+            };
+            let fixture = ProtectionFixture::start(vec![("200 OK", response)]);
+            let client = ForgejoClient::with_timeouts(
+                format!("http://{}", fixture.address),
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+            )
+            .unwrap();
+            assert!(
+                client
+                    .update_branch_protection(
+                        "fixture-token",
+                        &BranchTarget::parse("example/repo@main").unwrap(),
+                        &protected_main_options()
+                    )
+                    .await
+                    .is_err(),
+                "{field}"
+            );
+            assert_eq!(fixture.finish().len(), 1);
+        }
     }
 
     #[tokio::test]
