@@ -63,6 +63,8 @@ This project does not copy or translate GPL implementation code from other Forge
 
 ## Current Scope
 
+The `4.6.0` workflow-dispatch candidate adds one exact-revision `dispatch_workflow` operation under the existing repository-write role. It verifies source freshness, returns bounded enqueue receipts and preserves uncertain outcomes without replaying a possibly submitted request. See the [dispatch reference](docs/mcp-functions.md#exact-revision-workflow-dispatch).
+
 `4.5.0` adds `update_issue_state`, the one reviewed semantic operation that closes or reopens an issue (optionally retitling or relabelling it) through the generated `issueEditIssue` endpoint. It requires `forgejo:issue:write`, a `write_mutating` risk class, and single-use exact-payload approval from a different mapped principal, and it verifies the returned issue state before reporting success. No other generated endpoint changes exposure. See [release details](docs/release-notes/4.5.0.md).
 
 `4.4.0` extends independently approved branch protection with required CI checks, administrator enforcement and safe creation of an absent exact `main` rule. Existing unrelated protection settings remain unchanged. See [release details](docs/release-notes/4.4.0.md).

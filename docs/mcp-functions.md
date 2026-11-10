@@ -713,3 +713,21 @@ forgejo-mcpctl create-release GetOpir/forgejo-keycloak-rust-mcp --tag-name v0.10
 forgejo-mcpctl merge-pull-request GetOpir/forgejo-keycloak-rust-mcp#12 --method squash --dry-run
 forgejo-mcpctl create-approval merge_pull_request GetOpir/forgejo-keycloak-rust-mcp#12 --body '{"method":"squash"}'
 ```
+
+## Exact-revision workflow dispatch
+
+`dispatch_workflow` starts one workflow through the mapped Forgejo principal under `forgejo:repo:write`. It does not require a second approval or broaden the principal's Forgejo repository permissions. Protected-branch merge approvals remain unchanged.
+
+The target is `owner/repository` or `forgejo://repository/owner/repository`. The required JSON body fields are `workflow` (one `.yml` or `.yaml` filename), `ref` (a source Git reference), and `expected_head_sha` (the full 40- or 64-hex commit ID). Optional `inputs` contains at most ten string values. Names use ASCII letters, digits, underscores or hyphens and are at most 100 bytes; each value is at most 4096 bytes, without NUL. The complete JSON body is limited to 16 KiB. Inputs are sent only to Forgejo and are omitted from receipts, errors and audit records; do not place credentials in workflow inputs.
+
+```json
+{"target":"example/project","body":{"workflow":"ci.yml","ref":"main","expected_head_sha":"0123456789abcdef0123456789abcdef01234567","inputs":{"environment":"test"}}}
+```
+
+The gateway resolves `ref` immediately before dispatch and refuses a different commit with HTTP 409 before issuing the POST. Dispatch derives `<expected_head_sha>^{commit}` rather than submitting the mutable source name or a shadowable raw SHA. Git ref names cannot contain that suffix. Successful run-info responses are followed by an exact run-ID, repository and commit readback. The configured Forgejo request timeout covers the entire preflight, dispatch and readback; each upstream response is limited to 64 KiB and redirects are refused.
+
+`result.outcome=accepted` acknowledges enqueueing, not successful CI. When Forgejo returns run information, `run_id`, `run_number` and `run_identity_verified=true` identify the verified run. A legacy HTTP 204 acceptance has no invented run ID and leaves `run_identity_verified=false`. Inspect exact-revision run metadata before treating it as a completed dependency.
+
+A connection failure, timeout, server error, invalid reply or failed run readback after POST issuance produces `result.outcome=unknown`, `retry_safe=false` and an error MCP result. The original request ID and exact workflow/head audit identity remain available. Reconcile current run metadata before another dispatch; the gateway never automatically replays the POST. A definite upstream 401, 403 or 404 remains a technical access or availability result and does not imply a human approval requirement. `dry_run=true` checks local fields and mapped identity but sends no Forgejo requests and cannot establish downstream ACL or source freshness.
+
+The caller must own the repair and distinguish infrastructure cancellation from an explicit user Stop. An old cancelled run does not authorize overriding a Stop or make a newer green revision stale.

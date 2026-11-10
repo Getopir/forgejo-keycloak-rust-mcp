@@ -210,3 +210,7 @@ forgejo-mcpctl wiki-pages GetOpir/forgejo-keycloak-rust-mcp --limit 25
 forgejo-mcpctl create-wiki-page GetOpir/forgejo-keycloak-rust-mcp --title Agent-Runbook --content-base64 IyBBZ2VudCBSdW5ib29rCg== --dry-run
 forgejo-mcpctl credential-reference-status
 ```
+
+## Workflow dispatch
+
+`dispatch_workflow` starts one named workflow on a full expected commit under the existing `forgejo:repo:write` role and Forgejo ACLs. No extra approval is required. Its bounded body carries `workflow`, `ref`, `expected_head_sha` and optional string `inputs`; the result identifies the returned run when available. Source movement is refused before dispatch. Unknown POST outcomes require exact-run reconciliation before another dispatch, and input values never appear in gateway receipts or audit records. See the [dispatch reference](../mcp-functions.md#exact-revision-workflow-dispatch) for limits, timeout behavior and acceptance semantics.

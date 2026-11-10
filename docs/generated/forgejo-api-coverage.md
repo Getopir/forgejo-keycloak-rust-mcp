@@ -7,9 +7,9 @@ Generated from the pinned Forgejo Swagger document.
 - SHA-256: `a41f976f1d616e273c0a1855a625928e59e758f324f0b02fc247a25a5469be84`
 - Refresh review: `docs/generated/forgejo-api-coverage-review-16.0.0.md`
 - Total operations: `506`
-- Semantic overlay operations: `42`
-- Disabled metadata-only operations: `464`
-- Approval-required operations: `282`
+- Semantic overlay operations: `43`
+- Disabled metadata-only operations: `463`
+- Approval-required operations: `281`
 - Destructive operations: `74`
 - Admin operations: `51`
 
@@ -63,6 +63,7 @@ scope, risk class, output limit, and approval policy.
 | `list_action_run_jobs` | `GET` | `/repos/{owner}/{repo}/actions/runs/{run_id}` | `ActionRun` | `read_private` | `no` |
 | `list_action_run_artifacts` | `GET` | `/repos/{owner}/{repo}/actions/runs/{run_id}/artifacts` | `ListActionRunArtifacts` | `read_private` | `no` |
 | `list_action_run_jobs` | `GET` | `/repos/{owner}/{repo}/actions/runs/{run_id}/jobs` | `ListActionRunJobs` | `read_private` | `no` |
+| `dispatch_workflow` | `POST` | `/repos/{owner}/{repo}/actions/workflows/{workflowfilename}/dispatches` | `DispatchWorkflow` | `write_mutating` | `no` |
 | `update_branch_protection` | `POST` | `/repos/{owner}/{repo}/branch_protections` | `repoCreateBranchProtection` | `write_mutating` | `yes` |
 | `update_branch_protection` | `PATCH` | `/repos/{owner}/{repo}/branch_protections/{name}` | `repoEditBranchProtection` | `write_mutating` | `yes` |
 | `list_repository_branches` | `GET` | `/repos/{owner}/{repo}/branches` | `repoListBranches` | `read_private` | `no` |

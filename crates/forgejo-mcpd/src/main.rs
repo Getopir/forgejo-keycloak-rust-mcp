@@ -52,6 +52,7 @@ mod pr_queue;
 mod pr_queue_tests;
 mod principal;
 mod rate_limit;
+mod workflow_dispatch_route;
 
 use rate_limit::{AgentRateLimiter, RateLimitDecision};
 
@@ -1060,6 +1061,16 @@ fn structured_body_schema(operation: &str) -> Option<serde_json::Value> {
             }),
             &["content"],
         )),
+        "dispatch_workflow" => Some(body_object_schema(
+            serde_json::json!({
+                "workflow": {"type":"string","description":"Workflow filename without a directory, ending in .yml or .yaml.","maxLength":255,"pattern":"^[A-Za-z0-9_-][A-Za-z0-9_.-]*[.]ya?ml$"},
+                "ref": {"type":"string","description":"Source branch, tag or commit that must currently resolve to expected_head_sha.","minLength":1,"maxLength":255},
+                "expected_head_sha": {"type":"string","description":"Full commit ID to execute, preserved even if the source ref moves.","pattern":"^[0-9a-fA-F]{40}([0-9a-fA-F]{24})?$"},
+                "inputs": {"type":"object","maxProperties":10,"propertyNames":{"pattern":"^[A-Za-z0-9_-]{1,100}$"},
+                    "additionalProperties":{"type":"string","maxLength":4096}}
+            }),
+            &["workflow", "ref", "expected_head_sha"],
+        )),
         "create_branch" => Some(body_object_schema(
             serde_json::json!({"new_branch_name": string(), "old_branch_name": string()}),
             &["new_branch_name"],
@@ -1218,6 +1229,7 @@ fn mcp_operation_input_schema(operation: &str) -> serde_json::Value {
         properties.insert(name.to_string(), value);
     };
     let target_operations = [
+        "dispatch_workflow",
         "list_repository_metadata",
         "list_repository_branches",
         "get_branch_status",
@@ -1398,6 +1410,7 @@ fn mcp_operation_input_schema(operation: &str) -> serde_json::Value {
         );
     }
     let dry_run_operations = [
+        "dispatch_workflow",
         "create_branch",
         "submit_pull_request_review",
         "create_release",
@@ -2084,6 +2097,12 @@ async fn execute_mcp_operation_for_principal(
             "list_action_run_jobs" | "get_action_job_logs" => {
                 return action_diagnostic_response(request_id, state, principal, body, decision)
                     .await;
+            }
+            "dispatch_workflow" => {
+                return workflow_dispatch_route::dispatch_response(
+                    request_id, state, principal, body, decision,
+                )
+                .await;
             }
             "create_branch" => {
                 return create_branch_response(request_id, state, principal, body, decision).await;
@@ -6485,10 +6504,19 @@ mod tests {
         server: std::thread::JoinHandle<()>,
         audit_path: std::path::PathBuf,
         headers: HeaderMap,
+        scope: String,
     }
 
     impl ActionDispatcherFixture {
         fn new(responses: Vec<(u16, &'static str, String)>, output_bytes: usize) -> Self {
+            Self::with_scope(responses, output_bytes, "forgejo:repo:read")
+        }
+
+        fn with_scope(
+            responses: Vec<(u16, &'static str, String)>,
+            output_bytes: usize,
+            scope: &str,
+        ) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             listener.set_nonblocking(true).unwrap();
             let url = format!("http://{}", listener.local_addr().unwrap());
@@ -6572,7 +6600,7 @@ mod tests {
                 &header,
                 &serde_json::json!({
                     "iss":TEST_ISSUER,"sub":TEST_SUBJECT,"aud":"forgejo-mcp","exp":now+300,
-                    "iat":now,"scope":"forgejo:repo:read","preferred_username":"review-agent"
+                    "iat":now,"scope":scope,"preferred_username":"review-agent"
                 }),
                 &jsonwebtoken::EncodingKey::from_ec_der(document.as_ref()),
             )
@@ -6598,6 +6626,7 @@ mod tests {
                 server,
                 audit_path,
                 headers,
+                scope: scope.to_string(),
             }
         }
 
@@ -6627,7 +6656,27 @@ mod tests {
             Vec<audit::AuditEvent>,
             String,
         ) {
-            let params = serde_json::json!({"name":name,"arguments":{"target":"rawholding/example#44","body":body}});
+            self.call_arguments(
+                name,
+                serde_json::json!({"target":"rawholding/example#44","body":body}),
+                rpc,
+            )
+            .await
+        }
+
+        async fn call_arguments(
+            self,
+            name: &str,
+            arguments: serde_json::Value,
+            rpc: bool,
+        ) -> (
+            StatusCode,
+            Vec<u8>,
+            Vec<(String, bool)>,
+            Vec<audit::AuditEvent>,
+            String,
+        ) {
+            let params = serde_json::json!({"name":name,"arguments":arguments});
             let request = mcp_operation_from_tool_call(
                 serde_json::from_value::<ToolsCallParams>(params.clone()).unwrap(),
             )
@@ -6636,7 +6685,7 @@ mod tests {
                 issuer: TEST_ISSUER.to_string(),
                 subject: TEST_SUBJECT.to_string(),
                 oauth_client: None,
-                scopes: BTreeSet::from(["forgejo:repo:read".to_string()]),
+                scopes: BTreeSet::from([self.scope.clone()]),
                 preferred_username: Some("review-agent".to_string()),
             };
             let response = if rpc {
@@ -6665,6 +6714,8 @@ mod tests {
             (status, bytes, requests, events, audit_text)
         }
     }
+
+    include!("workflow_dispatch_route_tests.rs");
 
     fn action_run_response() -> (u16, &'static str, String) {
         (200, "application/json", serde_json::json!({"id":44,"commit_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","repository":{"id":9,"full_name":"rawholding/example"}}).to_string())
@@ -6826,7 +6877,7 @@ mod tests {
     async fn action_dispatcher_logs_bound_the_full_identity_result_and_redact_before_audit() {
         let log = format!(
             "Authorization: Bearer private-fixture-marker\naccess_token=second-private-marker\n{}",
-            "diagnostic Å\\\"\n".repeat(400)
+            "diagnostic ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦\\\"\n".repeat(400)
         );
         let fixture = ActionDispatcherFixture::new(
             vec![

@@ -327,6 +327,13 @@ impl OperationRegistry {
                 description: "List bounded notification summaries for the mapped Forgejo principal.",
             },
             Operation {
+                name: "dispatch_workflow",
+                scope: "forgejo:repo:write",
+                risk: RiskClass::WriteMutating,
+                approval_required: false,
+                description: "Start one named workflow on an exact revision and return its verified run identity or an explicit uncertain outcome.",
+            },
+            Operation {
                 name: "list_action_runs",
                 scope: "forgejo:repo:read",
                 risk: RiskClass::ReadPrivate,
@@ -679,15 +686,16 @@ fn classify_endpoint(
     let target_type = classify_target_type(path, &tags);
     let semantic_operation = semantic_operation(&method, path).map(ToString::to_string);
     let risk = classify_risk(&method, path, operation_id.as_deref(), target_type);
-    let approval_required = matches!(
-        risk,
-        RiskClass::WriteMutating
-            | RiskClass::Destructive
-            | RiskClass::NetworkEgress
-            | RiskClass::Secret
-            | RiskClass::SiteAdmin
-            | RiskClass::LongRunning
-    );
+    let approval_required = semantic_operation.as_deref() != Some("dispatch_workflow")
+        && matches!(
+            risk,
+            RiskClass::WriteMutating
+                | RiskClass::Destructive
+                | RiskClass::NetworkEgress
+                | RiskClass::Secret
+                | RiskClass::SiteAdmin
+                | RiskClass::LongRunning
+        );
     ForgejoApiEndpoint {
         method,
         path: path.to_string(),
@@ -803,6 +811,9 @@ fn semantic_operation(method: &str, path: &str) -> Option<&'static str> {
         }
         ("GET", "/repos/{owner}/{repo}/pulls/{index}.{diffType}") => Some("get_pull_request_diff"),
         ("GET", "/repos/{owner}/{repo}/releases") => Some("list_releases"),
+        ("POST", "/repos/{owner}/{repo}/actions/workflows/{workflowfilename}/dispatches") => {
+            Some("dispatch_workflow")
+        }
         ("GET", "/repos/{owner}/{repo}/actions/runs") => Some("list_action_runs"),
         ("GET", "/repos/{owner}/{repo}/actions/runs/{run_id}") => Some("list_action_run_jobs"),
         ("GET", "/repos/{owner}/{repo}/actions/runs/{run_id}/jobs") => Some("list_action_run_jobs"),
@@ -1126,7 +1137,7 @@ mod tests {
             .iter()
             .filter(|endpoint| endpoint.exposure == EndpointExposure::SemanticOverlay)
             .count();
-        assert_eq!(semantic, 42);
+        assert_eq!(semantic, 43);
         assert!(
             catalog
                 .endpoints
@@ -1230,6 +1241,7 @@ mod tests {
             "delete_branch",
             "delete_repository",
             "download_action_artifact",
+            "dispatch_workflow",
             "get_pull_request_diff",
             "get_repository_file",
             "get_branch_status",

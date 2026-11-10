@@ -46,6 +46,7 @@ SEMANTIC_OVERLAY = {
     ("POST", "/repos/{owner}/{repo}/pulls/{index}/reviews/{id}"): "submit_pull_request_review",
     ("GET", "/repos/{owner}/{repo}/pulls/{index}.{diffType}"): "get_pull_request_diff",
     ("GET", "/repos/{owner}/{repo}/releases"): "list_releases",
+    ("POST", "/repos/{owner}/{repo}/actions/workflows/{workflowfilename}/dispatches"): "dispatch_workflow",
     ("GET", "/repos/{owner}/{repo}/actions/runs"): "list_action_runs",
     ("GET", "/repos/{owner}/{repo}/actions/runs/{run_id}"): "list_action_run_jobs",
     ("GET", "/repos/{owner}/{repo}/actions/runs/{run_id}/jobs"): "list_action_run_jobs",
@@ -136,7 +137,7 @@ def endpoints(spec: dict) -> list[dict]:
                     "operation_id": op_id,
                     "target_type": kind,
                     "risk": risk_name,
-                    "approval_required": approval_required(risk_name),
+                    "approval_required": semantic != "dispatch_workflow" and approval_required(risk_name),
                     "exposure": "semantic_overlay" if semantic else "disabled",
                     "semantic_operation": semantic or "",
                 }
