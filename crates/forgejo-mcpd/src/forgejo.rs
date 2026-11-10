@@ -17,6 +17,10 @@ pub use workflow_dispatch::{
     WorkflowDispatchError, WorkflowDispatchOutcome, WorkflowDispatchRequest,
 };
 
+#[path = "action_rerun.rs"]
+mod action_rerun;
+pub use action_rerun::{ActionRerunError, ActionRerunOutcome, ActionRerunRequest};
+
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 pub const REQUIRED_FORGEJO_VERSION: &str = "16.0.0";
@@ -1333,7 +1337,7 @@ pub enum ForgejoError {
     #[error("Forgejo returned an invalid server version {reported:?}: {reason}")]
     InvalidServerVersion { reported: String, reason: String },
     #[error(
-        "unsupported Forgejo server version {reported}; the gateway requires Forgejo {required} or a compatible stable patch"
+        "unsupported Forgejo server version {reported}; the gateway supports stable 16.0.x from {required} or stable 17.0.x from 17.0.1"
     )]
     UnsupportedServerVersion {
         required: &'static str,
@@ -4330,17 +4334,23 @@ fn validate_server_version(reported: &str) -> Result<(), ForgejoError> {
         reason: err.to_string(),
     })?;
     let required = Version::parse(REQUIRED_FORGEJO_VERSION).expect("required version is valid");
-    if parsed.major != required.major
-        || parsed.minor != required.minor
-        || parsed.patch < required.patch
-        || !parsed.pre.is_empty()
-    {
+    let supported_16 = parsed.major == required.major
+        && parsed.minor == required.minor
+        && parsed.patch >= required.patch;
+    if (!supported_16 && !supports_action_rerun(reported)) || !parsed.pre.is_empty() {
         return Err(ForgejoError::UnsupportedServerVersion {
             required: REQUIRED_FORGEJO_VERSION,
             reported: reported.to_string(),
         });
     }
     Ok(())
+}
+
+/// The rerun endpoint is present in the reviewed stable Forgejo 17.0.1 contract.
+pub(crate) fn supports_action_rerun(reported: &str) -> bool {
+    Version::parse(reported).is_ok_and(|version| {
+        version.major == 17 && version.minor == 0 && version.patch >= 1 && version.pre.is_empty()
+    })
 }
 
 impl RepositoryTarget {
@@ -5837,11 +5847,25 @@ mod tests {
         assert!(validate_server_version("16.0.0+gitea-1.22.0").is_ok());
         assert!(validate_server_version("16.0.1").is_ok());
         assert!(validate_server_version("16.0.2+gitea-1.22.0").is_ok());
-        for unsupported in ["15.0.3", "16.1.0", "17.0.0", "16.0.0-rc.1"] {
+        for supported in ["17.0.1", "17.0.1+gitea-1.22.0", "17.0.2"] {
+            assert!(validate_server_version(supported).is_ok());
+            assert!(supports_action_rerun(supported));
+        }
+        assert!(!supports_action_rerun("16.0.2"));
+        for unsupported in [
+            "15.0.3",
+            "16.1.0",
+            "17.0.0",
+            "16.0.0-rc.1",
+            "17.0.2-rc.1",
+            "17.1.0",
+            "18.0.1",
+        ] {
             assert!(matches!(
                 validate_server_version(unsupported),
                 Err(ForgejoError::UnsupportedServerVersion { .. })
             ));
+            assert!(!supports_action_rerun(unsupported));
         }
         assert!(matches!(
             validate_server_version("Forgejo 16.0.0"),

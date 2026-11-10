@@ -1,0 +1,33 @@
+# Forgejo 17.0.1 API Coverage Review
+
+Source: public Forgejo tag `v17.0.1`, commit
+`363f3dc30beef902b187af5a5244ff7af44901e6`, using only the MIT-licensed
+`templates/swagger/v1_json.tmpl` metadata. The UTF-8 template is rendered with
+version `17.0.1` and an empty application sub-URL. Root and policy-crate pins
+have SHA-256 `dc84d216e852f0eed59b29db80e0bcebd91e7b127d62ba31ebd0ed9432a60bc3`.
+The previous 16.0.0 pin is preserved.
+
+The catalog has 512 operations, six more than 16.0.0, with none removed. Every
+previous semantic method/path and operation ID is unchanged. Existing semantic
+request parameters retain type, format, required flag and schema. The job-log
+endpoint adds four optional filters (`step`, `q`, `qi`, `format`); the gateway
+does not expose them and retains the existing plaintext attempt request.
+The 119 reachable DTO/response references lose no fields or existing field
+types. Existing operation authorization remains covered by the policy and
+authenticated dispatcher tests.
+
+| Added method | Path | Operation ID | Exposure |
+| --- | --- | --- | --- |
+| GET | `/repos/{owner}/{repo}/actions/jobs/{job_id}` | `repoGetActionJob` | disabled |
+| POST | `/repos/{owner}/{repo}/actions/jobs/{job_id}/rerun` | `repoRerunActionJob` | disabled |
+| POST | `/repos/{owner}/{repo}/actions/runs/{run_id}/rerun` | `RerunActionRun` | `rerun_action_run` |
+| DELETE | `/repos/{owner}/{repo}/issues/{index}/lock` | `unlockIssue` | disabled |
+| PUT | `/repos/{owner}/{repo}/issues/{index}/lock` | `lockIssue` | disabled |
+| GET | `/user/actions/secrets` | `userListActionsSecrets` | disabled |
+
+Only the same-run rerun overlay is added, as repository-write with no additional
+approval. The declared API accepts finished runs and acknowledges with HTTP 204.
+Version-aware discovery and fresh version preflight restrict this operation to
+the reviewed stable 17.0.1 line and later 17.0.x patches. The API has no
+conditional-rerun parameter; the gateway does not claim atomic compare-and-set
+or cross-invocation idempotency. All other additions remain metadata-only.

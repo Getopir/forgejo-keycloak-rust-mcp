@@ -5,17 +5,17 @@ any generated endpoint can become an MCP tool.
 
 ## Pinned Source
 
-- Forgejo version: `16.0.0`
-- Pinned file: `vendor/forgejo-api/forgejo-16.0.0-swagger.v1.json`
-- SHA-256: `a41f976f1d616e273c0a1855a625928e59e758f324f0b02fc247a25a5469be84`
+- Forgejo version: `17.0.1`
+- Pinned file: `vendor/forgejo-api/forgejo-17.0.1-swagger.v1.json`
+- SHA-256: `dc84d216e852f0eed59b29db80e0bcebd91e7b127d62ba31ebd0ed9432a60bc3`
 - Coverage report: `docs/generated/forgejo-api-coverage.md`
-- Refresh review: `docs/generated/forgejo-api-coverage-review-16.0.0.md`
+- Refresh review: `docs/generated/forgejo-api-coverage-review-17.0.1.md`
 
 ## Current Coverage
 
-- Total operations: 506
-- Semantic-overlay operations: 35
-- Disabled metadata-only operations: 471
+- Total operations: 512
+- Semantic-overlay operations: 44
+- Disabled metadata-only operations: 468
 
 The semantic overlay connects reviewed Forgejo endpoints to named MCP
 operations such as `list_repository_metadata`, `get_branch_status`, `list_repository_issues`,

@@ -21,7 +21,8 @@ Clean-room Rust MCP gateway for Forgejo with Keycloak identity and Forgejo ACL e
 | `1.x` through `1.3.1` | Forgejo versions before `16.0.0` |
 | `2.x` starting with `2.0.0` | Forgejo `16.0.0` only |
 | `3.x` starting with `3.0.1` | Stable Forgejo `16.0.x` patch releases |
-| `4.x` starting with `4.0.0` | Stable Forgejo `16.0.x`; MCP `2026-07-28` with bounded `2025-03-26` compatibility |
+| `4.0.0` through `4.6.x` | Stable Forgejo `16.0.x`; MCP `2026-07-28` with bounded `2025-03-26` compatibility |
+| `4.7.0` | Stable Forgejo `16.0.x` and `17.0.x` from `17.0.1`; same-event rerun requires the reviewed `17.0.1` API |
 
 Version `4.3.0` adds bounded action-run artifact metadata and an authenticated gateway download stream that never exposes the mapped Forgejo credential or artifact bytes through MCP. Version `4.0.0` makes final MCP `2026-07-28` the primary stateless protocol,
 adds `server/discover` and Streamable HTTP metadata validation, and retains the
@@ -30,9 +31,9 @@ Version `3.0.1` accepts stable Forgejo `16.0.x` security and bug-fix patches.
 Version `3.0.0` adds bounded source/check/action reads and approval-backed
 source, pull-request, branch, and repository lifecycle writes. Version `2.1.0`
 verifies the configured Forgejo server through
-`/api/v1/version` before listening. The `4.x` line requires the reviewed
-`16.0.0` semantic baseline or a later stable `16.0.x` patch and accepts Forgejo
-build metadata such as `16.0.2+gitea-1.22.0`.
+`/api/v1/version` before listening. Release `4.7.0` retains the reviewed `16.0.x` compatibility line and adds
+stable `17.0.x` from `17.0.1`. Build metadata such as
+`17.0.1+gitea-1.22.0` is accepted; other release lines and prereleases are refused.
 
 Each new semantic operation receives one `2.x.0` minor release. Compatible
 repairs increment the patch component, such as `2.2.1`. See the
@@ -53,7 +54,7 @@ This project does not copy or translate GPL implementation code from other Forge
 - Shipped: ordinary pull-request and release creation plus single-use approval-backed protected-main merges.
 - Shipped: bounded per-agent token-bucket rate limiting with `429` retry guidance and denied audit records.
 - Shipped: unauthenticated capability discovery for agents and operators.
-- Shipped: generated Forgejo API classification coverage pinned to the Forgejo `16.0.0` Swagger document.
+- Implemented: generated Forgejo API classification coverage pinned to the public Forgejo `17.0.1` Swagger document, with the `16.0.0` pin retained.
 - Shipped: bounded `get_branch_status` readback for one typed branch target and at most 50 commit-status summaries.
 - Shipped: bounded paginated `list_repository_branches` readback for repository branch cleanup and inventory.
 - Shipped: bounded `create_branch` execution from one named existing branch without exposing Forgejo credentials.
@@ -62,6 +63,8 @@ This project does not copy or translate GPL implementation code from other Forge
   upload remain intentionally disabled pending separate policy review.
 
 ## Current Scope
+
+The `4.7.0` candidate adds `rerun_action_run` for one same-event CI rerun under existing repository-write authority. It verifies the exact run, terminal state and real job attempts before one POST, and reports acceptance or an explicit non-replayable uncertain outcome. Forgejo 16 keeps its previous operations; rerun is available only on the reviewed Forgejo 17 line. See the [rerun reference](docs/mcp-functions.md#same-event-action-run-rerun) and [release notes](docs/release-notes/4.7.0.md).
 
 `4.6.1` clarifies CI diagnostic identifiers and returns actionable lookup guidance for missing or mismatched runs. See the [patch details](docs/release-notes/4.6.1.md).
 
@@ -130,7 +133,7 @@ includes:
 - Provides dry-run merge previews that do not mutate Forgejo.
 - Provides dry-run release previews that do not mutate Forgejo.
 - Pins the Forgejo `16.0.0` Swagger document under `vendor/forgejo-api` and records the reviewed endpoint delta.
-- Classifies all 506 pinned Forgejo API operations by target type, risk, approval requirement, and exposure.
+- Classifies all 512 pinned Forgejo API operations by target type, risk, approval requirement, and exposure.
 - Exposes `forgejo_api_coverage` as a bounded metadata-only MCP operation.
 - Adds `forgejo-mcpctl api-coverage` for operator and agent readback.
 - Keeps every non-reviewed generated endpoint disabled until a semantic overlay is reviewed.

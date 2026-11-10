@@ -43,6 +43,7 @@ const LEGACY_MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 const MCP_DISCOVERY_TTL_MS: u64 = 300_000;
 const MAX_TRACE_METADATA_BYTES: usize = 8_192;
 
+mod action_rerun_route;
 mod approval;
 mod commit_manifest;
 mod content_staging;
@@ -568,7 +569,17 @@ async fn protected_resource(State(state): State<AppState>) -> Json<ProtectedReso
 
 async fn capabilities(State(state): State<AppState>) -> Json<Capabilities> {
     Json(Capabilities {
-        operations: state.registry.operations().cloned().collect(),
+        operations: state
+            .registry
+            .operations()
+            .filter(|operation| {
+                operation_available_on_server(
+                    operation.name,
+                    state.forgejo_server_version.as_deref(),
+                )
+            })
+            .cloned()
+            .collect(),
         disabled_but_planned: Vec::new(),
     })
 }
@@ -679,7 +690,7 @@ async fn json_rpc_handler_for_principal(
         "tools/list" if modern => modern_json_rpc_result(
             id,
             serde_json::json!({
-                "tools": mcp_tool_descriptors(&state.registry, &principal.scopes),
+                "tools": available_mcp_tools(&state, &principal.scopes),
                 "ttlMs": MCP_DISCOVERY_TTL_MS,
                 "cacheScope": "private"
             }),
@@ -687,7 +698,7 @@ async fn json_rpc_handler_for_principal(
         "tools/list" => json_rpc_result(
             id,
             serde_json::json!({
-                "tools": mcp_tool_descriptors(&state.registry, &principal.scopes)
+                "tools": available_mcp_tools(&state, &principal.scopes)
             }),
         ),
         "tools/call" => {
@@ -991,6 +1002,21 @@ fn authenticate_mcp_request(
         })
 }
 
+fn operation_available_on_server(operation: &str, version: Option<&str>) -> bool {
+    operation != "rerun_action_run" || version.is_some_and(forgejo::supports_action_rerun)
+}
+
+fn available_mcp_tools(state: &AppState, scopes: &BTreeSet<String>) -> Vec<serde_json::Value> {
+    mcp_tool_descriptors(&state.registry, scopes)
+        .into_iter()
+        .filter(|tool| {
+            tool["name"].as_str().is_some_and(|name| {
+                operation_available_on_server(name, state.forgejo_server_version.as_deref())
+            })
+        })
+        .collect()
+}
+
 fn mcp_tool_descriptors(
     registry: &OperationRegistry,
     scopes: &BTreeSet<String>,
@@ -1021,6 +1047,9 @@ fn mcp_tool_descriptors(
                     "APPROVED": policy::APPROVAL_GRANT_SCOPE
                 });
             }
+            if operation.name == "rerun_action_run" {
+                descriptor["_meta"]["forgejo/minimumVersion"] = serde_json::json!("17.0.1");
+            }
             descriptor
         })
         .collect()
@@ -1041,6 +1070,14 @@ fn structured_body_schema(operation: &str) -> Option<serde_json::Value> {
     let strings = || serde_json::json!({"type": "array", "items": {"type": "string"}});
     let integers = || serde_json::json!({"type": "array", "items": {"type": "integer"}});
     match operation {
+        "rerun_action_run" => Some(body_object_schema(
+            serde_json::json!({
+                "expected_head_sha": {"type":"string","description":"Full commit ID from the exact observed run.","pattern":"^[0-9a-fA-F]{40}([0-9a-fA-F]{24})?$"},
+                "expected_attempt": {"type":"integer","minimum":1,"description":"Maximum actual job attempt from list_action_run_jobs for this run; RunDTO has no attempt."},
+                "expected_status": {"type":"string","enum":["success","failure","cancelled","skipped"],"description":"Observed terminal status of the same run, not a job status or UI label."}
+            }),
+            &["expected_head_sha", "expected_attempt", "expected_status"],
+        )),
         "list_action_run_jobs" => Some(body_object_schema(
             serde_json::json!({"expected_head_sha": {"type": "string", "pattern": "^[0-9a-fA-F]{40}([0-9a-fA-F]{24})?$"}}),
             &["expected_head_sha"],
@@ -1230,6 +1267,7 @@ fn mcp_operation_input_schema(operation: &str) -> serde_json::Value {
     };
     let target_operations = [
         "dispatch_workflow",
+        "rerun_action_run",
         "list_repository_metadata",
         "list_repository_branches",
         "get_branch_status",
@@ -1271,7 +1309,10 @@ fn mcp_operation_input_schema(operation: &str) -> serde_json::Value {
     ];
     if target_operations.contains(&operation) {
         let description = match operation {
-            "list_action_run_jobs" | "get_action_job_logs" | "list_action_run_artifacts" => {
+            "list_action_run_jobs"
+            | "get_action_job_logs"
+            | "list_action_run_artifacts"
+            | "rerun_action_run" => {
                 "owner/repository#<API run id> using list_action_runs id, not the PR number or index_in_repo shown in UI URLs."
             }
             _ => "Typed Forgejo target for this operation.",
@@ -1417,6 +1458,7 @@ fn mcp_operation_input_schema(operation: &str) -> serde_json::Value {
     }
     let dry_run_operations = [
         "dispatch_workflow",
+        "rerun_action_run",
         "create_branch",
         "submit_pull_request_review",
         "create_release",
@@ -2106,6 +2148,12 @@ async fn execute_mcp_operation_for_principal(
             }
             "dispatch_workflow" => {
                 return workflow_dispatch_route::dispatch_response(
+                    request_id, state, principal, body, decision,
+                )
+                .await;
+            }
+            "rerun_action_run" => {
+                return action_rerun_route::rerun_response(
                     request_id, state, principal, body, decision,
                 )
                 .await;
@@ -6730,6 +6778,7 @@ mod tests {
     }
 
     include!("workflow_dispatch_route_tests.rs");
+    include!("action_rerun_route_tests.rs");
     include!("action_identifier_tests.rs");
 
     fn action_run_response() -> (u16, &'static str, String) {

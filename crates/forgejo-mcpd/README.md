@@ -3,6 +3,12 @@
 Clean-room Rust MCP gateway for Forgejo with Keycloak identity and Forgejo ACL
 enforcement.
 
+The 4.7 candidate adds same-event `rerun_action_run` under existing repository
+write authority, with exact-run/job proof, bounded receipts and explicit unknown
+outcomes. Forgejo 16 remains supported for older operations; rerun is available
+only on reviewed stable Forgejo 17.0.x from 17.0.1. See the
+[operation reference](../../docs/mcp-functions.md#same-event-action-run-rerun).
+
 Release `4.4.0` extends `update_branch_protection` with independently approved required CI checks, administrator enforcement and safe creation of an absent exact `main` rule. See [operation settings and approval requirements](../../docs/mcp-functions.md#branch-protection).
 
 Release `4.3.0` adds bounded action artifact metadata and Keycloak-authenticated HTTP streaming without exposing Forgejo credentials or binary payloads through MCP. The stream uses an artifact-specific policy and audit target, sends a private non-cacheable response, and emits one terminal audit record at EOF, stream failure, byte-cap termination, or client drop. Release `4.0.0` implements final stateless MCP `2026-07-28`, including

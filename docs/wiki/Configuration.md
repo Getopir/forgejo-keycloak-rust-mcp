@@ -28,14 +28,14 @@ Configure the daemon with these values:
 
 Use environment variables or a deployment secret file outside the repository. Never commit tokens, client secrets, or private keys.
 
-## Forgejo 16 Compatibility
+## Forgejo Compatibility
 
-Release `4.x` supports stable Forgejo `16.0.x` releases at or above the
-reviewed `16.0.0` baseline. When the Forgejo base URL is configured, startup
-requests `/api/v1/version` without a user token. Build metadata such as
-`16.0.2+gitea-1.22.0` is accepted. Older versions, different major or minor
-release lines, prereleases, malformed versions, unreachable endpoints, or
-unsuccessful responses fail before the daemon listens.
+Release `4.7.0` supports stable Forgejo `16.0.x` and `17.0.x` from `17.0.1`,
+including build metadata. Startup checks `/api/v1/version` without a user token.
+Other release lines, prereleases, malformed versions and failed probes prevent
+listening. `rerun_action_run` is hidden on Forgejo 16 and independently checks
+the reviewed Forgejo 17 version before submitting any POST. Existing operations
+retain their previous authorization policies.
 
 `GET /health` reports the required and verified version. A null verified
 version means no Forgejo URL was configured and Forgejo-backed tools are not
@@ -78,3 +78,8 @@ The bucket is local to one daemon and resets on restart. Continue to enforce una
 Set `FORGEJO_MCPD_AUDIT_LOG=/var/log/forgejo-mcpd/audit.jsonl` to export structured audit events to persistent storage. The daemon refuses to start if the file cannot be opened. Each event is appended as one JSON line, flushed, and synchronized to the filesystem. Restrict access to the service account and audit readers, and configure host-level rotation and retention. Runtime write failures are reported through tracing.
 
 The OIDC discovery document and JWKS are loaded once at startup. There is no TTL or automatic refresh. Follow [JWKS Cache Limits And Key Rotation](JWKS-Cache-Limits-And-Key-Rotation.md) when rotating signing keys.
+
+Same-event reruns reuse the configured Actions input/output byte limits, maximum
+job count and whole-operation timeout. These bounds cover request proof, both
+fresh run/job observations and the result envelope. No new limit or approval
+setting is introduced. See the [rerun reference](../mcp-functions.md#same-event-action-run-rerun).

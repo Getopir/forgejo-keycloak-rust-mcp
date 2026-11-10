@@ -1,7 +1,7 @@
 # Features
 
 The completed `1.x` line is the compatibility line for Forgejo versions before
-`16.0.0`. Release `4.0.0` supports stable Forgejo `16.0.x` and final MCP
+`16.0.0`. Release `4.7.0` supports stable Forgejo `16.0.x` and `17.0.x` from `17.0.1`, with final MCP
 `2026-07-28`; the historical `2.x` line introduced one reviewed semantic
 operation per minor release. See the
 [Forgejo 16 Release Plan](forgejo-16-release-plan.md).
@@ -91,7 +91,7 @@ Protected-branch merge and destructive repository administration retain approval
 
 ## Generated API Coverage
 
-The gateway pins the Forgejo `16.0.0` Swagger document and classifies all 506 operations by target type, risk, approval requirement, and exposure. The 15 operations added since the `15.0.3` pin remain disabled metadata until separately reviewed for MCP exposure.
+The gateway pins the public Forgejo `17.0.1` Swagger document and classifies all 512 operations. The `16.0.0` pin is retained. Six endpoints are added, none removed; only the reviewed `rerun_action_run` overlay becomes executable, and the other five additions remain disabled.
 
 `get_branch_status` accepts `owner/repository@branch` or a stable
 `forgejo://branch/owner/repository/branch` URI. It returns one branch, at most

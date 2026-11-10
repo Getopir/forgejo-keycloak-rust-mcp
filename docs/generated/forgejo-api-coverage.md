@@ -2,15 +2,15 @@
 
 Generated from the pinned Forgejo Swagger document.
 
-- Source version: `16.0.0`
-- Pinned spec: `vendor/forgejo-api/forgejo-16.0.0-swagger.v1.json`
-- SHA-256: `a41f976f1d616e273c0a1855a625928e59e758f324f0b02fc247a25a5469be84`
-- Refresh review: `docs/generated/forgejo-api-coverage-review-16.0.0.md`
-- Total operations: `506`
-- Semantic overlay operations: `43`
-- Disabled metadata-only operations: `463`
-- Approval-required operations: `281`
-- Destructive operations: `74`
+- Source version: `17.0.1`
+- Pinned spec: `vendor/forgejo-api/forgejo-17.0.1-swagger.v1.json`
+- SHA-256: `dc84d216e852f0eed59b29db80e0bcebd91e7b127d62ba31ebd0ed9432a60bc3`
+- Refresh review: `docs/generated/forgejo-api-coverage-review-17.0.1.md`
+- Total operations: `512`
+- Semantic overlay operations: `44`
+- Disabled metadata-only operations: `468`
+- Approval-required operations: `285`
+- Destructive operations: `75`
 - Admin operations: `51`
 
 ## Policy
@@ -24,13 +24,13 @@ scope, risk class, output limit, and approval policy.
 
 | Risk | Count |
 | --- | ---: |
-| `destructive` | 74 |
+| `destructive` | 75 |
 | `network_egress` | 5 |
-| `read_private` | 217 |
-| `secret` | 38 |
+| `read_private` | 218 |
+| `secret` | 39 |
 | `site_admin` | 51 |
 | `write_additive` | 7 |
-| `write_mutating` | 114 |
+| `write_mutating` | 117 |
 
 ## Target Counts
 
@@ -38,15 +38,15 @@ scope, risk class, output limit, and approval policy.
 | --- | ---: |
 | `activity_pub` | 11 |
 | `admin` | 51 |
-| `issue` | 58 |
+| `issue` | 60 |
 | `notification` | 7 |
 | `organization` | 56 |
 | `pull_request` | 26 |
 | `release` | 13 |
-| `repository` | 176 |
+| `repository` | 179 |
 | `settings` | 5 |
 | `unknown` | 28 |
-| `user` | 75 |
+| `user` | 76 |
 
 ## Semantic Overlay
 
@@ -63,6 +63,7 @@ scope, risk class, output limit, and approval policy.
 | `list_action_run_jobs` | `GET` | `/repos/{owner}/{repo}/actions/runs/{run_id}` | `ActionRun` | `read_private` | `no` |
 | `list_action_run_artifacts` | `GET` | `/repos/{owner}/{repo}/actions/runs/{run_id}/artifacts` | `ListActionRunArtifacts` | `read_private` | `no` |
 | `list_action_run_jobs` | `GET` | `/repos/{owner}/{repo}/actions/runs/{run_id}/jobs` | `ListActionRunJobs` | `read_private` | `no` |
+| `rerun_action_run` | `POST` | `/repos/{owner}/{repo}/actions/runs/{run_id}/rerun` | `RerunActionRun` | `write_mutating` | `no` |
 | `dispatch_workflow` | `POST` | `/repos/{owner}/{repo}/actions/workflows/{workflowfilename}/dispatches` | `DispatchWorkflow` | `write_mutating` | `no` |
 | `update_branch_protection` | `POST` | `/repos/{owner}/{repo}/branch_protections` | `repoCreateBranchProtection` | `write_mutating` | `yes` |
 | `update_branch_protection` | `PATCH` | `/repos/{owner}/{repo}/branch_protections/{name}` | `repoEditBranchProtection` | `write_mutating` | `yes` |

@@ -31,16 +31,18 @@
 | `--agent-rate-limit-window-seconds` | `FORGEJO_MCPD_AGENT_RATE_LIMIT_WINDOW_SECONDS` | No | Time in seconds for a full per-agent bucket refill. Defaults to `60`. |
 | `--agent-rate-limit-max-agents` | `FORGEJO_MCPD_AGENT_RATE_LIMIT_MAX_AGENTS` | No | Maximum agent identities tracked in memory. Defaults to `10000`; new identities fail closed when the bound is full. |
 
-## Forgejo 16 Compatibility Check
+## Forgejo Compatibility Check
 
 Repository queue limits use `FORGEJO_MCPD_PR_QUEUE_LIMITS=example/project=5` and a persistent `FORGEJO_MCPD_PR_QUEUE_DIR`. Create and reopen share atomic admission across gateway processes using that store. Dry runs never reserve capacity. See [queue configuration, receipts and uncertain-attempt recovery](pr-queue-admission.md) before enabling multiple writers.
 
 Review listing and pull-request diff reads use the configured Forgejo request timeout as one whole-operation deadline. Diff metadata and text cannot each consume a separate full timeout. `RUST_LOG=info` enables request-ID and phase-only diagnostic progress; it never logs review bodies, logs, tokens, or upstream error bodies. Configure `FORGEJO_MCPD_AUDIT_LOG` for durable authorization and downstream-failure records. Keep the caller timeout longer than the configured operation deadline and leave time for identity validation and response delivery.
 
-The `4.x` line supports stable Forgejo `16.0.x` releases at or above the
-reviewed `16.0.0` baseline. When `--forgejo-url` is set, the daemon requests
-`<forgejo-url>/api/v1/version` before opening its listener. Build metadata such
-as `16.0.2+gitea-1.22.0` is accepted.
+Release `4.7.0` supports stable Forgejo `16.0.x` and stable `17.0.x` from
+`17.0.1`, with build metadata accepted. When `--forgejo-url` is set, the daemon
+requests `<forgejo-url>/api/v1/version` before opening its listener. The new
+`rerun_action_run` operation is omitted from discovery on Forgejo 16 and
+rechecks the supported Forgejo 17 version before any POST. Older operations
+retain their existing scopes, approvals and Forgejo ACL checks.
 
 An older version, a different major or minor release line, a prerelease,
 malformed version, unreachable endpoint, or non-successful response fails
@@ -227,3 +229,8 @@ credentials.
 ## JWKS Lifecycle
 
 The validator loads the discovery document and JWKS once during startup. It does not implement a TTL, background refresh, stale-key fallback, or refresh-on-unknown-`kid`. See [JWKS Cache Limits And Key Rotation](jwks-cache-and-key-rotation.md) for the deployment procedure and current limits.
+
+Same-event reruns reuse the configured Actions input/output byte limits, maximum
+job count and whole-operation timeout. These bounds cover request proof, both
+fresh run/job observations and the result envelope. No new limit or approval
+setting is introduced. See the [rerun reference](mcp-functions.md#same-event-action-run-rerun).

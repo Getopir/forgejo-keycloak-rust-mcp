@@ -4,9 +4,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 const FORGEJO_API_SPEC_JSON: &str =
-    include_str!("../vendor/forgejo-api/forgejo-16.0.0-swagger.v1.json");
+    include_str!("../vendor/forgejo-api/forgejo-17.0.1-swagger.v1.json");
 const FORGEJO_API_SPEC_SHA256: &str =
-    "a41f976f1d616e273c0a1855a625928e59e758f324f0b02fc247a25a5469be84";
+    "dc84d216e852f0eed59b29db80e0bcebd91e7b127d62ba31ebd0ed9432a60bc3";
 
 // Ordinary reviews use the already provisioned PR-write capability until the
 // governed Keycloak integration can assign a dedicated review client scope.
@@ -332,6 +332,13 @@ impl OperationRegistry {
                 risk: RiskClass::WriteMutating,
                 approval_required: false,
                 description: "Start one named workflow on an exact revision and return its verified run identity or an explicit uncertain outcome.",
+            },
+            Operation {
+                name: "rerun_action_run",
+                scope: "forgejo:repo:write",
+                risk: RiskClass::WriteMutating,
+                approval_required: false,
+                description: "Rerun the same terminal Forgejo run after exact revision and real job-attempt verification. Acceptance is not green CI; uncertain submissions require reconciliation before retry. Requires Forgejo 17.0.1 or a later stable 17.0.x patch.",
             },
             Operation {
                 name: "list_action_runs",
@@ -686,16 +693,18 @@ fn classify_endpoint(
     let target_type = classify_target_type(path, &tags);
     let semantic_operation = semantic_operation(&method, path).map(ToString::to_string);
     let risk = classify_risk(&method, path, operation_id.as_deref(), target_type);
-    let approval_required = semantic_operation.as_deref() != Some("dispatch_workflow")
-        && matches!(
-            risk,
-            RiskClass::WriteMutating
-                | RiskClass::Destructive
-                | RiskClass::NetworkEgress
-                | RiskClass::Secret
-                | RiskClass::SiteAdmin
-                | RiskClass::LongRunning
-        );
+    let approval_required = !matches!(
+        semantic_operation.as_deref(),
+        Some("dispatch_workflow" | "rerun_action_run")
+    ) && matches!(
+        risk,
+        RiskClass::WriteMutating
+            | RiskClass::Destructive
+            | RiskClass::NetworkEgress
+            | RiskClass::Secret
+            | RiskClass::SiteAdmin
+            | RiskClass::LongRunning
+    );
     ForgejoApiEndpoint {
         method,
         path: path.to_string(),
@@ -815,6 +824,7 @@ fn semantic_operation(method: &str, path: &str) -> Option<&'static str> {
             Some("dispatch_workflow")
         }
         ("GET", "/repos/{owner}/{repo}/actions/runs") => Some("list_action_runs"),
+        ("POST", "/repos/{owner}/{repo}/actions/runs/{run_id}/rerun") => Some("rerun_action_run"),
         ("GET", "/repos/{owner}/{repo}/actions/runs/{run_id}") => Some("list_action_run_jobs"),
         ("GET", "/repos/{owner}/{repo}/actions/runs/{run_id}/jobs") => Some("list_action_run_jobs"),
         ("GET", "/repos/{owner}/{repo}/actions/jobs/{job_id}/logs") => Some("get_action_job_logs"),
@@ -1038,8 +1048,8 @@ mod tests {
     #[test]
     fn pinned_forgejo_api_catalog_classifies_every_operation() {
         let catalog = ForgejoApiCatalog::current().unwrap();
-        assert_eq!(catalog.source_version, "16.0.0");
-        assert_eq!(catalog.endpoint_count, 506);
+        assert_eq!(catalog.source_version, "17.0.1");
+        assert_eq!(catalog.endpoint_count, 512);
         assert_eq!(catalog.endpoints.len(), catalog.endpoint_count);
         assert!(
             catalog
@@ -1137,7 +1147,7 @@ mod tests {
             .iter()
             .filter(|endpoint| endpoint.exposure == EndpointExposure::SemanticOverlay)
             .count();
-        assert_eq!(semantic, 43);
+        assert_eq!(semantic, 44);
         assert!(
             catalog
                 .endpoints
@@ -1222,7 +1232,7 @@ mod tests {
     }
 
     #[test]
-    fn forgejo_16_contract_covers_every_existing_semantic_operation() {
+    fn forgejo_17_contract_covers_every_existing_semantic_operation() {
         let catalog = ForgejoApiCatalog::current().unwrap();
         let actual = catalog
             .endpoints
@@ -1242,6 +1252,7 @@ mod tests {
             "delete_repository",
             "download_action_artifact",
             "dispatch_workflow",
+            "rerun_action_run",
             "get_pull_request_diff",
             "get_repository_file",
             "get_branch_status",
@@ -1271,5 +1282,99 @@ mod tests {
         ]);
 
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn forgejo_17_preserves_16_semantic_routes_and_keeps_other_additions_disabled() {
+        fn collect_refs(value: &serde_json::Value, refs: &mut BTreeSet<String>) {
+            match value {
+                serde_json::Value::Object(fields) => {
+                    for (name, value) in fields {
+                        if name == "$ref" {
+                            refs.insert(value.as_str().unwrap().to_string());
+                        } else {
+                            collect_refs(value, refs);
+                        }
+                    }
+                }
+                serde_json::Value::Array(items) => {
+                    for item in items {
+                        collect_refs(item, refs);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let old: serde_json::Value = serde_json::from_str(include_str!(
+            "../vendor/forgejo-api/forgejo-16.0.0-swagger.v1.json"
+        ))
+        .unwrap();
+        let new: serde_json::Value = serde_json::from_str(FORGEJO_API_SPEC_JSON).unwrap();
+        let old_paths = old["paths"].as_object().unwrap();
+        let mut refs = BTreeSet::new();
+        for (path, item) in old_paths {
+            for (method, operation) in item.as_object().unwrap() {
+                if !is_http_method(method)
+                    || semantic_operation(&method.to_uppercase(), path).is_none()
+                {
+                    continue;
+                }
+                let successor = &new["paths"][path][method];
+                collect_refs(operation, &mut refs);
+                assert_eq!(
+                    successor["operationId"], operation["operationId"],
+                    "{method} {path}"
+                );
+                for parameter in operation["parameters"].as_array().into_iter().flatten() {
+                    let next = successor["parameters"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|next| {
+                            next["name"] == parameter["name"] && next["in"] == parameter["in"]
+                        })
+                        .unwrap();
+                    for field in ["type", "format", "required", "schema"] {
+                        assert_eq!(next[field], parameter[field], "{method} {path}: {field}");
+                    }
+                }
+            }
+        }
+        let mut seen = BTreeSet::new();
+        while let Some(reference) = refs.difference(&seen).next().cloned() {
+            seen.insert(reference.clone());
+            let pointer = reference.strip_prefix('#').unwrap();
+            let prior = old.pointer(pointer).unwrap();
+            let successor = new.pointer(pointer).unwrap();
+            collect_refs(prior, &mut refs);
+            for (name, property) in prior["properties"].as_object().into_iter().flatten() {
+                let next = successor["properties"].get(name).unwrap();
+                for field in ["type", "format", "$ref", "items"] {
+                    assert_eq!(next[field], property[field], "{reference}.{name}: {field}");
+                }
+            }
+        }
+        assert_eq!(seen.len(), 119);
+        let catalog = ForgejoApiCatalog::current().unwrap();
+        let mut added = 0;
+        for endpoint in &catalog.endpoints {
+            if old_paths
+                .get(&endpoint.path)
+                .and_then(|item| item.get(endpoint.method.to_lowercase()))
+                .is_some()
+            {
+                continue;
+            }
+            added += 1;
+            assert_eq!(
+                endpoint.exposure,
+                if endpoint.operation_id.as_deref() == Some("RerunActionRun") {
+                    EndpointExposure::SemanticOverlay
+                } else {
+                    EndpointExposure::Disabled
+                }
+            );
+        }
+        assert_eq!(added, 6);
     }
 }

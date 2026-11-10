@@ -5,6 +5,21 @@ endpoint classification and coverage reporting.
 
 ## Current Pin
 
+- Source tag: `https://codeberg.org/forgejo/forgejo/src/tag/v17.0.1`
+- Source commit: `363f3dc30beef902b187af5a5244ff7af44901e6`
+- OpenAPI template: `templates/swagger/v1_json.tmpl`
+- Rendered version: `17.0.1`
+- Rendered base path: `/api/v1`
+- Pinned file: `forgejo-17.0.1-swagger.v1.json`
+- SHA-256: `dc84d216e852f0eed59b29db80e0bcebd91e7b127d62ba31ebd0ed9432a60bc3`
+- Retrieved: `2026-11-10`
+
+The UTF-8 public release template is rendered with an empty application sub-URL.
+Both root and policy-crate copies have identical LF bytes. The current contract
+review is `docs/generated/forgejo-api-coverage-review-17.0.1.md`.
+
+## Historical 16.0.0 Pin
+
 - Source tag: `https://codeberg.org/forgejo/forgejo/src/tag/v16.0.0`
 - Source commit: `07ba27a02b8db81be78e336f8597a355c04adb18`
 - OpenAPI template: `templates/swagger/v1_json.tmpl`
@@ -31,4 +46,4 @@ When refreshing this pin:
 
 Unknown endpoints are not executable. The generator is allowed to classify them
 for review and reporting, but generated execution must stay blocked unless a
-human-reviewed classification exists.
+reviewed semantic classification exists.

@@ -12,9 +12,9 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SPEC_PATH = ROOT / "vendor" / "forgejo-api" / "forgejo-16.0.0-swagger.v1.json"
+SPEC_PATH = ROOT / "vendor" / "forgejo-api" / "forgejo-17.0.1-swagger.v1.json"
 REPORT_PATH = ROOT / "docs" / "generated" / "forgejo-api-coverage.md"
-REVIEW_PATH = ROOT / "docs" / "generated" / "forgejo-api-coverage-review-16.0.0.md"
+REVIEW_PATH = ROOT / "docs" / "generated" / "forgejo-api-coverage-review-17.0.1.md"
 HTTP_METHODS = {"get", "post", "put", "patch", "delete", "head"}
 
 
@@ -48,6 +48,7 @@ SEMANTIC_OVERLAY = {
     ("GET", "/repos/{owner}/{repo}/releases"): "list_releases",
     ("POST", "/repos/{owner}/{repo}/actions/workflows/{workflowfilename}/dispatches"): "dispatch_workflow",
     ("GET", "/repos/{owner}/{repo}/actions/runs"): "list_action_runs",
+    ("POST", "/repos/{owner}/{repo}/actions/runs/{run_id}/rerun"): "rerun_action_run",
     ("GET", "/repos/{owner}/{repo}/actions/runs/{run_id}"): "list_action_run_jobs",
     ("GET", "/repos/{owner}/{repo}/actions/runs/{run_id}/jobs"): "list_action_run_jobs",
     ("GET", "/repos/{owner}/{repo}/actions/jobs/{job_id}/logs"): "get_action_job_logs",
@@ -137,7 +138,7 @@ def endpoints(spec: dict) -> list[dict]:
                     "operation_id": op_id,
                     "target_type": kind,
                     "risk": risk_name,
-                    "approval_required": semantic != "dispatch_workflow" and approval_required(risk_name),
+                    "approval_required": semantic not in {"dispatch_workflow", "rerun_action_run"} and approval_required(risk_name),
                     "exposure": "semantic_overlay" if semantic else "disabled",
                     "semantic_operation": semantic or "",
                 }

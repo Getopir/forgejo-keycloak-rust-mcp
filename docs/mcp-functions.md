@@ -733,3 +733,55 @@ The gateway resolves `ref` immediately before dispatch and refuses a different c
 A connection failure, timeout, server error, invalid reply or failed run readback after POST issuance produces `result.outcome=unknown`, `retry_safe=false` and an error MCP result. The original request ID and exact workflow/head audit identity remain available. Reconcile current run metadata before another dispatch; the gateway never automatically replays the POST. A definite upstream 401, 403 or 404 remains a technical access or availability result and does not imply a human approval requirement. `dry_run=true` checks local fields and mapped identity but sends no Forgejo requests and cannot establish downstream ACL or source freshness.
 
 The caller must own the repair and distinguish infrastructure cancellation from an explicit user Stop. An old cancelled run does not authorize overriding a Stop or make a newer green revision stale.
+
+## Same-event action-run rerun
+
+`rerun_action_run` uses the existing `forgejo:repo:write` scope, mapped principal
+and Forgejo ACLs, without another approval. It reruns the original event through
+`POST /repos/{owner}/{repo}/actions/runs/{run_id}/rerun`; it does not dispatch a
+replacement workflow, create a commit or change branch protection. The reviewed
+endpoint requires stable Forgejo `17.0.x` from `17.0.1`. Discovery omits the tool
+on Forgejo 16, and direct calls recheck the upstream version before POST.
+
+Use `owner/repository#<API run id>` from `list_action_runs.id`. A PR number or
+`index_in_repo` from a UI URL is not the API run id. Read `list_action_run_jobs`
+with the same exact commit, then supply its maximum real job `attempt`;
+`RunDTO` has no attempt field. The required JSON body is:
+
+```json
+{"expected_head_sha":"0123456789abcdef0123456789abcdef01234567","expected_attempt":2,"expected_status":"failure"}
+```
+
+`expected_head_sha` is a full 40- or 64-hex commit ID. `expected_status` is the
+observed run status: `success`, `failure`, `cancelled` or `skipped`. The gateway
+reads fresh run and complete bounded job metadata twice, verifying repository,
+API run identity, SHA, terminal status, positive real job identities and maximum
+attempt. Missing, malformed, oversized, nonterminal or changed proof refuses
+the operation before POST. The existing Actions limits govern input bytes,
+output including the identity envelope, job count and the whole deadline.
+Redirects are refused and upstream error bodies remain private.
+
+HTTP 204 yields `outcome=accepted`, the same `run_id` and commit, and
+`prior_attempt`/`prior_status`. This confirms enqueueing, not a new attempt
+number or successful CI. Inspect the same run and its real jobs until the
+required candidate checks finish. No invented new run or attempt is returned.
+
+A timeout, connection loss, redirect, server error or unexpected success status
+after POST issuance yields `outcome=unknown`, `retry_safe=false` and an error
+MCP result. The gateway issues at most one POST per invocation and never replays
+it automatically. Reconcile the original operation with actual run/job progress
+before another invocation; an immediately unchanged snapshot is not proof that
+an asynchronous enqueue failed. Explicit upstream ACL refusals stay technical
+results and do not become requests for human approval. `dry_run=true` validates
+local proof fields and mapping without upstream requests or a freshness claim.
+
+Forgejo provides no conditional rerun or idempotency key. Changes after the
+last preflight read and concurrent invocations cannot be made atomic by this
+gateway. Assign one repair owner and serialize submissions. Recheck current
+task authority and supersession before using this capability: preserve explicit
+user Stops/cancellations, do not rerun all historical cancelled jobs, and do not
+hold a newer green revision behind an old failed run.
+
+```sh
+forgejo-mcpctl rerun-action-run example/project#733 --expected-head-sha 0123456789abcdef0123456789abcdef01234567 --expected-attempt 2 --expected-status failure --dry-run
+```

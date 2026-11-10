@@ -216,3 +216,25 @@ forgejo-mcpctl credential-reference-status
 ## Workflow dispatch
 
 `dispatch_workflow` starts one named workflow on a full expected commit under the existing `forgejo:repo:write` role and Forgejo ACLs. No extra approval is required. Its bounded body carries `workflow`, `ref`, `expected_head_sha` and optional string `inputs`; the result identifies the returned run when available. Source movement is refused before dispatch. Unknown POST outcomes require exact-run reconciliation before another dispatch, and input values never appear in gateway receipts or audit records. See the [dispatch reference](../mcp-functions.md#exact-revision-workflow-dispatch) for limits, timeout behavior and acceptance semantics.
+
+## Same-event CI rerun
+
+`rerun_action_run` reruns the same API run and original event through mapped
+Forgejo repository-write authority, with no additional approval. It requires
+the reviewed stable Forgejo 17.0.1 API and is hidden on Forgejo 16. Its target is
+`owner/repository#<list_action_runs.id>`, never a PR number or UI run index.
+
+The required body contains the full `expected_head_sha`, `expected_attempt`
+(maximum real job attempt from `list_action_run_jobs`) and observed terminal
+`expected_status` (`success`, `failure`, `cancelled` or `skipped`). Fresh bounded
+run/job observations verify exact identity and reject drift before one POST.
+HTTP 204 means accepted, not green CI. Receipts retain the same run and prior
+attempt; they do not invent a new run or attempt number.
+
+Unknown submissions return `outcome=unknown` and `retry_safe=false`. Reconcile
+actual run/job progress before another invocation; an unchanged immediate read
+does not prove enqueue failure. The API has no atomic CAS or idempotency key,
+so serialize submissions under one repair owner. Preserve user Stops and
+supersession; never automatically rerun every old cancelled job. Existing
+Actions bounds and credential-safe transport apply. See the
+[complete reference](../mcp-functions.md#same-event-action-run-rerun).

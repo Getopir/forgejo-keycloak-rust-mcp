@@ -55,6 +55,7 @@ enum Command {
     Notifications(NotificationArgs),
     ActionRuns(ListTargetArgs),
     ActionRunJobs(ActionRunJobsArgs),
+    RerunActionRun(ActionRerunArgs),
     ActionJobLogs(ActionJobLogsArgs),
     CreateApproval(ApprovalArgs),
     MergePullRequest(MergePullRequestArgs),
@@ -71,6 +72,21 @@ struct ActionRunJobsArgs {
     target: String,
     #[arg(long)]
     expected_head_sha: String,
+}
+
+#[derive(Debug, Parser)]
+struct ActionRerunArgs {
+    /// owner/repository#API-run-id from action-runs, not a UI run index or PR number.
+    target: String,
+    #[arg(long)]
+    expected_head_sha: String,
+    /// Maximum actual job attempt returned by action-run-jobs.
+    #[arg(long)]
+    expected_attempt: u64,
+    #[arg(long, value_parser = ["success", "failure", "cancelled", "skipped"])]
+    expected_status: String,
+    #[arg(long)]
+    dry_run: bool,
 }
 
 #[derive(Debug, Parser)]
@@ -618,6 +634,13 @@ impl Command {
                 );
                 request
             }
+            Command::RerunActionRun(args) => {
+                let mut request = target_request("rerun_action_run", args.target);
+                request.body = Some(serde_json::json!({"expected_head_sha":args.expected_head_sha,
+                    "expected_attempt":args.expected_attempt,"expected_status":args.expected_status}).to_string());
+                request.dry_run = args.dry_run;
+                request
+            }
             Command::ActionJobLogs(args) => {
                 let mut request = target_request("get_action_job_logs", args.target);
                 let mut body = serde_json::json!({"expected_head_sha": args.expected_head_sha,
@@ -839,6 +862,53 @@ fn is_false(value: &bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rerun_cli_encodes_observed_attempt_status_and_exact_run_without_approval() {
+        let cli = Cli::try_parse_from([
+            "forgejo-mcpctl",
+            "rerun-action-run",
+            "example/project#733",
+            "--expected-head-sha",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "--expected-attempt",
+            "2",
+            "--expected-status",
+            "failure",
+            "--dry-run",
+        ])
+        .unwrap();
+        let request = cli.command.into_request();
+        assert_eq!(request.operation, "rerun_action_run");
+        assert_eq!(request.target.as_deref(), Some("example/project#733"));
+        let body: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+        assert_eq!(body["expected_attempt"], 2);
+        assert_eq!(body["expected_status"], "failure");
+        assert_eq!(
+            body["expected_head_sha"],
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        );
+        assert!(request.approval_id.is_none());
+        assert!(request.dry_run);
+        assert!(
+            Cli::try_parse_from(["forgejo-mcpctl", "rerun-action-run", "example/project#733"])
+                .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "forgejo-mcpctl",
+                "rerun-action-run",
+                "example/project#733",
+                "--expected-head-sha",
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "--expected-attempt",
+                "2",
+                "--expected-status",
+                "running"
+            ])
+            .is_err()
+        );
+    }
 
     #[test]
     fn action_log_cli_encodes_exact_candidate_job_attempt_and_lower_bound() {

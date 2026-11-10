@@ -80,10 +80,12 @@ struct RunRepository {
 }
 
 #[derive(Debug, Deserialize)]
-struct Run {
+pub(super) struct Run {
     id: u64,
     commit_sha: String,
     repository: RunRepository,
+    #[serde(default)]
+    pub(super) status: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -203,7 +205,7 @@ impl ForgejoClient {
         Ok(bytes)
     }
 
-    async fn action_json<T: DeserializeOwned>(
+    pub(super) async fn action_json<T: DeserializeOwned>(
         &self,
         token: &str,
         url: String,
@@ -213,7 +215,7 @@ impl ForgejoClient {
         serde_json::from_slice(&bytes).map_err(|_| ActionLogError::InvalidResponse)
     }
 
-    async fn bound_action_jobs(
+    pub(super) async fn bound_action_jobs(
         &self,
         token: &str,
         target: &NumberedTarget,
