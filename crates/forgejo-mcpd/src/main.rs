@@ -6877,7 +6877,7 @@ mod tests {
     async fn action_dispatcher_logs_bound_the_full_identity_result_and_redact_before_audit() {
         let log = format!(
             "Authorization: Bearer private-fixture-marker\naccess_token=second-private-marker\n{}",
-            "diagnostic ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦\\\"\n".repeat(400)
+            "diagnostic Å\\\"\n".repeat(400)
         );
         let fixture = ActionDispatcherFixture::new(
             vec![

@@ -5769,7 +5769,7 @@ mod tests {
 
     #[tokio::test]
     async fn diff_diagnostics_preserve_complete_size_and_explicit_output_truncation() {
-        let diff = "diff --git a/ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¥ b/ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¥\n".to_string();
+        let diff = "diff --git a/å b/å\n".to_string();
         let (address, server) = spawn_json_sequence(vec![
             ("200 OK", diagnostic_pull()),
             ("200 OK", "[]".to_string()),
@@ -7713,7 +7713,7 @@ mod tests {
 
     #[test]
     fn bounds_pull_request_diff_on_a_utf8_boundary() {
-        let text = "diff --git a/ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¥ b/ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¥\n";
+        let text = "diff --git a/å b/å\n";
         let bounded = bounded_utf8(text.as_bytes(), 20);
 
         assert!(bounded.len() <= 20);
