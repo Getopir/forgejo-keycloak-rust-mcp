@@ -802,4 +802,64 @@ mod tests {
             1
         );
     }
+
+    fn issue_state_request(state: &str) -> McpProbeRequest {
+        let mut request = request("update_issue_state");
+        request.target = Some("rawholding/example#447".to_string());
+        request.body = Some(format!("{{\"state\":\"{state}\"}}"));
+        request
+    }
+
+    #[test]
+    fn issue_state_approval_refuses_the_same_mapped_principal() {
+        let dir =
+            std::env::temp_dir().join(format!("approval-issue-state-{}.jsonl", Uuid::now_v7()));
+        let store = ApprovalStore::new(dir, 60);
+        let approver = principal("approver-subject");
+        let approver_mapping = mapping("approver-user");
+        let mut request = issue_state_request("closed");
+        let grant = store
+            .create("update_issue_state", &request, &approver, &approver_mapping)
+            .unwrap();
+        request.approval_id = Some(grant.approval_id.to_string());
+
+        // Same Keycloak principal is rejected.
+        assert!(matches!(
+            store.validate(&request, &approver, &approver_mapping),
+            Err(ApprovalError::ApproverExecutorSame)
+        ));
+        // A different Keycloak principal on the same mapped Forgejo login is rejected.
+        let other_subject = principal("another-subject");
+        assert!(matches!(
+            store.validate(&request, &other_subject, &approver_mapping),
+            Err(ApprovalError::ApproverExecutorSame)
+        ));
+        // Nothing was consumed by the refusals.
+        let executor = principal("executor-subject");
+        let executor_mapping = mapping("executor-user");
+        assert!(
+            store
+                .validate(&request, &executor, &executor_mapping)
+                .is_ok()
+        );
+
+        // The state transition itself is bound to the approved body.
+        let mut tampered = request.clone();
+        tampered.body = Some("{\"state\":\"open\"}".to_string());
+        assert!(matches!(
+            store.validate(&tampered, &executor, &executor_mapping),
+            Err(ApprovalError::BodyMismatch)
+        ));
+
+        // A single approval authorizes exactly one transition.
+        assert!(
+            store
+                .consume(&request, &executor, &executor_mapping)
+                .is_ok()
+        );
+        assert!(matches!(
+            store.consume(&request, &executor, &executor_mapping),
+            Err(ApprovalError::AlreadyConsumed)
+        ));
+    }
 }

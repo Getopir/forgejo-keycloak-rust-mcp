@@ -18,7 +18,8 @@ use forgejo::{
     ForgejoClient, ForgejoError, MergePullRequestOptions, NumberedTarget, PageRequest,
     REQUIRED_FORGEJO_VERSION, RepositoryFileTarget, RepositoryFileWriteOptions, RepositoryMetadata,
     RepositoryTarget, RequestReviewersOptions, UpdateBranchProtectionOptions,
-    UpdatePullRequestOptions, UpdateRepositoryOptions, UploadReleaseAssetOptions, WikiPageOptions,
+    UpdateIssueStateOptions, UpdatePullRequestOptions, UpdateRepositoryOptions,
+    UploadReleaseAssetOptions, WikiPageOptions,
 };
 use identity::JwtValidator;
 use policy::OperationRegistry;
@@ -1071,6 +1072,13 @@ fn structured_body_schema(operation: &str) -> Option<serde_json::Value> {
             }),
             &["title"],
         )),
+        "update_issue_state" => Some(body_object_schema(
+            serde_json::json!({
+                "state": {"type": "string", "enum": ["open", "closed"]},
+                "title": string(), "labels": integers()
+            }),
+            &["state"],
+        )),
         "create_pull_request" => Some(body_object_schema(
             serde_json::json!({
                 "head": string(), "base": string(), "title": string(), "body": string(),
@@ -1228,6 +1236,7 @@ fn mcp_operation_input_schema(operation: &str) -> serde_json::Value {
         "list_repository_issues",
         "create_issue",
         "create_issue_comment",
+        "update_issue_state",
         "list_pull_requests",
         "create_pull_request",
         "update_pull_request",
@@ -1379,6 +1388,7 @@ fn mcp_operation_input_schema(operation: &str) -> serde_json::Value {
         "update_branch_protection",
         "delete_repository",
         "merge_pull_request",
+        "update_issue_state",
     ];
     if approval_operations.contains(&operation) {
         add(
@@ -1404,6 +1414,7 @@ fn mcp_operation_input_schema(operation: &str) -> serde_json::Value {
         "update_branch_protection",
         "delete_repository",
         "merge_pull_request",
+        "update_issue_state",
     ];
     if dry_run_operations.contains(&operation) {
         add(
@@ -2024,6 +2035,10 @@ async fn execute_mcp_operation_for_principal(
             }
             "merge_pull_request" => {
                 return merge_pull_request_response(request_id, state, principal, body, decision)
+                    .await;
+            }
+            "update_issue_state" => {
+                return update_issue_state_response(request_id, state, principal, body, decision)
                     .await;
             }
             _ => {}
@@ -5800,6 +5815,189 @@ async fn create_issue_comment_response(
             target: body.target,
             repository: None,
             result: Some(serde_json::to_value(comment).unwrap_or_default()),
+            limit: None,
+            next_cursor: None,
+        }),
+    )
+        .into_response()
+}
+
+async fn update_issue_state_response(
+    request_id: Uuid,
+    state: AppState,
+    principal: identity::Principal,
+    body: McpProbeRequest,
+    decision: policy::PolicyDecision,
+) -> axum::response::Response {
+    let target = match parse_numbered_target(&body, request_id) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let options = match UpdateIssueStateOptions::from_body(body.body.as_deref()) {
+        Ok(options) => options,
+        Err(err) => return error_response(StatusCode::BAD_REQUEST, request_id, &err.to_string()),
+    };
+    if body.dry_run {
+        return update_issue_state_preview_response(
+            request_id, state, principal, body, decision, target, options,
+        );
+    }
+    let access = match forgejo_access(&state, &principal, request_id) {
+        Ok(access) => access,
+        Err(response) => return response,
+    };
+    audit_decision(
+        request_id,
+        &principal,
+        Some(&access.mapping),
+        &body,
+        &decision,
+        AuditDecision::Allow,
+        None,
+    );
+    let approval = match consume_approval_when_required(
+        request_id,
+        &state,
+        &principal,
+        &access.mapping,
+        &body,
+        &decision,
+    ) {
+        Ok(approval) => approval,
+        Err(response) => {
+            audit_decision(
+                request_id,
+                &principal,
+                Some(&access.mapping),
+                &body,
+                &decision,
+                AuditDecision::Deny,
+                None,
+            );
+            return response;
+        }
+    };
+    let (update_result, forgejo_status) = match access
+        .forgejo
+        .update_issue_state(&access.token, &target, &options)
+        .await
+    {
+        Ok(result) => result,
+        Err(err) => {
+            audit_decision(
+                request_id,
+                &principal,
+                Some(&access.mapping),
+                &body,
+                &decision,
+                AuditDecision::Deny,
+                None,
+            );
+            return forgejo_error_response(request_id, "Forgejo issue state update failed", err);
+        }
+    };
+    audit_success(
+        request_id,
+        &principal,
+        &access.mapping,
+        &body,
+        &decision,
+        forgejo_status,
+    );
+    let result = serde_json::json!({
+        "approval": approval,
+        "update": update_result,
+    });
+    log_gateway_readback(
+        request_id,
+        &body.operation,
+        body.target.as_deref(),
+        Some(target.number),
+        "update_issue_state",
+        result.get("update").and_then(|update| update.get("issue")),
+    );
+    (
+        StatusCode::OK,
+        Json(McpResponse {
+            request_id,
+            subject: principal.subject,
+            oauth_client: principal.oauth_client,
+            preferred_username: principal.preferred_username,
+            forgejo_login: Some(access.mapping.forgejo_login.clone()),
+            forgejo_user_id: access.mapping.forgejo_user_id,
+            trusted_delegation_headers: state.trusted_headers.delegated_headers(&access.mapping),
+            operation: body.operation,
+            allowed: true,
+            reason: "approval consumed and issue state changed by Forgejo".to_string(),
+            required_scope: decision.required_scope.to_string(),
+            approval_required: true,
+            target: body.target,
+            repository: None,
+            result: Some(result),
+            limit: None,
+            next_cursor: None,
+        }),
+    )
+        .into_response()
+}
+
+fn update_issue_state_preview_response(
+    request_id: Uuid,
+    state: AppState,
+    principal: identity::Principal,
+    body: McpProbeRequest,
+    decision: policy::PolicyDecision,
+    target: NumberedTarget,
+    options: UpdateIssueStateOptions,
+) -> axum::response::Response {
+    let mapping = state
+        .principal_mapper
+        .as_ref()
+        .and_then(|mapper| mapper.resolve(&principal).ok().cloned());
+    audit_decision(
+        request_id,
+        &principal,
+        mapping.as_ref(),
+        &body,
+        &decision,
+        AuditDecision::Allow,
+        None,
+    );
+    (
+        StatusCode::OK,
+        Json(McpResponse {
+            request_id,
+            subject: principal.subject,
+            oauth_client: principal.oauth_client,
+            preferred_username: principal.preferred_username,
+            forgejo_login: mapping
+                .as_ref()
+                .map(|mapping| mapping.forgejo_login.clone()),
+            forgejo_user_id: mapping.as_ref().and_then(|mapping| mapping.forgejo_user_id),
+            trusted_delegation_headers: mapping
+                .as_ref()
+                .map(|mapping| state.trusted_headers.delegated_headers(mapping))
+                .unwrap_or_default(),
+            operation: body.operation,
+            allowed: true,
+            reason: "dry-run preview only; no Forgejo mutation executed".to_string(),
+            required_scope: decision.required_scope.to_string(),
+            approval_required: true,
+            target: body.target,
+            repository: None,
+            result: Some(serde_json::json!({
+                "dry_run": true,
+                "would_execute": false,
+                "operation": "update_issue_state",
+                "resource_uri": format!(
+                    "forgejo://issue/{}/{}/{}",
+                    target.repository.owner, target.repository.repo, target.number
+                ),
+                "requested_state": options.normalized_state().ok(),
+                "issue_options": options,
+                "approval_required": true,
+                "approval_store_configured": state.approval_store.is_some(),
+            })),
             limit: None,
             next_cursor: None,
         }),

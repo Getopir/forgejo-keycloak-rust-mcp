@@ -260,6 +260,7 @@ Resource summaries include `resource_uri` values. Current forms are:
 | `list_repository_issues` | `forgejo:issue:read` | Read private | No | Lists bounded issue summaries for `owner/repository`. |
 | `create_issue` | `forgejo:issue:write` | Write additive | No | Creates a bounded Forgejo issue for `owner/repository`. |
 | `create_issue_comment` | `forgejo:issue:write` | Write additive | No | Creates an issue or pull-request conversation comment for `owner/repository#number`. |
+| `update_issue_state` | `forgejo:issue:write` | Write mutating | Yes | Opens or closes one issue for `owner/repository#number` with optional `title`/`labels` after single-use, different-principal approval. `dry_run=true` previews without an approval. |
 | `list_pull_requests` | `forgejo:pr:read` | Read private | No | Lists bounded pull-request summaries for `owner/repository`. |
 | `create_pull_request` | `forgejo:pr:write` | Write mutating | No | Creates a pull request for `owner/repository`. Configured repository queues require atomic admission and return a receipt. Optional reviewer requests run after PR creation and are reported separately. |
 | `update_pull_request` | `forgejo:pr:write` | Write mutating | No | Updates supported PR fields through mapped identity and Forgejo ACLs. |
@@ -419,6 +420,15 @@ the file count grows.
 ```
 
 ```json
+{
+  "operation": "update_issue_state",
+  "target": "GetOpir/forgejo-keycloak-rust-mcp#447",
+  "body": "{\"state\":\"closed\"}",
+  "dry_run": true
+}
+```
+
+```json
 {"operation":"list_wiki_pages","target":"GetOpir/forgejo-keycloak-rust-mcp","limit":25}
 ```
 
@@ -524,6 +534,48 @@ Example operation body for an independently reviewed administrative request:
 ```
 
 Read the repository's actual check names before choosing contexts. An independent mapped principal grants approval for the exact operation, target and complete body, including the creation flag and every CI/admin field. The approver cannot consume its own grant under the same Keycloak principal or Forgejo login. The gateway checks Forgejo's returned exact rule identity, approval count and every requested setting; an ignored field is failure, not successful configuration. Existing rules are never deleted or recreated, and omitted signature, review, whitelist and file-pattern settings are not reset.
+
+## Issue State
+
+`update_issue_state` is the one reviewed operation that changes issue state. It
+wraps the generated `issueEditIssue` endpoint
+(`PATCH /repos/{owner}/{repo}/issues/{index}`) and requires `forgejo:issue:write`,
+a `write_mutating` risk class, and an independent exact-payload approval.
+
+The body accepts only:
+
+- `state` (required): `open` or `closed`.
+- `title` (optional): a non-empty replacement title.
+- `labels` (optional): replacement label IDs.
+
+Every other generated `EditIssueOption` field stays disabled. `dry_run: true`
+returns the parsed target and the normalized state without an approval and
+without calling Forgejo.
+
+```json
+{
+  "operation": "create_approval",
+  "requested_operation": "update_issue_state",
+  "target": "GetOpir/forgejo-keycloak-rust-mcp#447",
+  "body": "{\"state\":\"closed\"}"
+}
+```
+
+```json
+{
+  "operation": "update_issue_state",
+  "target": "GetOpir/forgejo-keycloak-rust-mcp#447",
+  "body": "{\"state\":\"closed\"}",
+  "approval_id": "019f0c14-9f13-7e80-ae5f-5e3b82f5cc1a"
+}
+```
+
+The approval must be created by a different mapped principal, is consumed
+exactly once, and is bound to the operation, target, and canonicalized body. The
+gateway sends one issue edit and then requires the returned issue to report the
+requested state; a different state is a visible readback failure. Closing a pull
+request through this path is rejected by Forgejo, so pull-request state still
+changes only through `update_pull_request` or `merge_pull_request`.
 
 ## Approval Store
 
