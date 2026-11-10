@@ -1048,8 +1048,8 @@ fn structured_body_schema(operation: &str) -> Option<serde_json::Value> {
         "get_action_job_logs" => Some(body_object_schema(
             serde_json::json!({
                 "expected_head_sha": {"type": "string", "pattern": "^[0-9a-fA-F]{40}([0-9a-fA-F]{24})?$"},
-                "job_id": {"type": "integer", "minimum": 1},
-                "attempt": {"type": "integer", "minimum": 1},
+                "job_id": {"type": "integer", "minimum": 1, "description": "API job id returned by list_action_run_jobs for this run."},
+                "attempt": {"type": "integer", "minimum": 1, "description": "Actual attempt returned with that job by list_action_run_jobs."},
                 "max_bytes": {"type": "integer", "minimum": 1},
                 "tail": {"type": "boolean"}
             }),
@@ -1270,11 +1270,17 @@ fn mcp_operation_input_schema(operation: &str) -> serde_json::Value {
         "merge_pull_request",
     ];
     if target_operations.contains(&operation) {
+        let description = match operation {
+            "list_action_run_jobs" | "get_action_job_logs" | "list_action_run_artifacts" => {
+                "owner/repository#<API run id> using list_action_runs id, not the PR number or index_in_repo shown in UI URLs."
+            }
+            _ => "Typed Forgejo target for this operation.",
+        };
         add(
             &mut properties,
             "target",
             serde_json::json!({
-                "type": "string", "description": "Typed Forgejo target for this operation."
+                "type": "string", "description": description
             }),
         );
         required.push("target");
@@ -5533,7 +5539,15 @@ async fn action_diagnostic_response(
                 ActionLogError::Upstream { status: Some(404) } => StatusCode::NOT_FOUND,
                 _ => StatusCode::BAD_GATEWAY,
             };
-            return error_response(status, request_id, &error.to_string());
+            let detail = match error {
+                ActionLogError::Upstream { status: Some(404) } | ActionLogError::StaleIdentity => {
+                    format!(
+                        "{error}; resolve owner/repository#<API run id> from list_action_runs id (not a PR number or index_in_repo), then use list_action_run_jobs job id and attempt"
+                    )
+                }
+                _ => error.to_string(),
+            };
+            return error_response(status, request_id, &detail);
         }
     };
     record_decision(
@@ -6716,6 +6730,7 @@ mod tests {
     }
 
     include!("workflow_dispatch_route_tests.rs");
+    include!("action_identifier_tests.rs");
 
     fn action_run_response() -> (u16, &'static str, String) {
         (200, "application/json", serde_json::json!({"id":44,"commit_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","repository":{"id":9,"full_name":"rawholding/example"}}).to_string())

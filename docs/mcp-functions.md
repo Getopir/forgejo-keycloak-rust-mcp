@@ -326,6 +326,8 @@ List tools accept:
 
 ### Exact-attempt CI diagnostics
 
+Resolve `list_action_runs` first: its `id` is the API run identifier, while `index_in_repo` is the number in the browser URL. Pass `owner/repository#<id>` to `list_action_run_jobs`, `get_action_job_logs`, and `list_action_run_artifacts`; a pull-request number or UI run number does not identify that API run. Obtain each log's `job_id` and `attempt` from `list_action_run_jobs` on that same run and candidate SHA.
+
 `list_action_run_jobs` requires a JSON `body` containing `expected_head_sha` (40 or 64 hexadecimal characters). `get_action_job_logs` additionally requires positive `job_id` and `attempt`, with optional lower text ceiling `max_bytes` and `tail=true`. The configured output bound covers the serialized operation result and mapped-identity envelope, so escaped text and metadata can reduce returned text below `max_bytes`; metadata that cannot fit is rejected before log delivery. Both use the mapped Forgejo client and repository ACLs; neither accepts upstream URLs, tokens, filters, pagination, approvals, or dry-run parameters. The attempt comes from Forgejo's job listing, never a guessed constant. A mismatched repository, run, head, job, attempt, or changed task handle fails closed. Running jobs have no terminal receipt and are rejected.
 
 The input limit applies separately to each upstream response: run metadata and jobs before reading, the complete log, and run metadata and jobs during revalidation. Aggregate transfer time is bounded by one configured operation deadline, not separate per-response allowances.
