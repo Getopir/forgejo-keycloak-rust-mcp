@@ -12,6 +12,7 @@ Agents need structured Forgejo access without sharing a process-wide Forgejo tok
 - Add a policy registry for operation scope, risk, approval, output limits, egress limits, and admin separation.
 - Use trusted reverse-proxy Forgejo API delegation as the preferred backend, with sudo/PAT fallback interfaces isolated and disabled by default.
 - Provide curated MCP tools first, then generated full API coverage after every endpoint is classified.
+- Add one reviewed semantic operation, `update_issue_state`, so agents can close and reopen issues through the generated `issueEditIssue` endpoint with independent exact-payload approval.
 - Provide deployment packaging for a blank Forgejo VM lab using local Keycloak.
 - Adopt the final MCP `2026-07-28` protocol as the primary stateless transport
   contract while retaining bounded `2025-03-26` initialization compatibility.

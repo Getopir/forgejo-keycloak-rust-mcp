@@ -555,6 +555,28 @@ pub struct CreateIssueResult {
     pub issue: IssueSummary,
 }
 
+/// Reviewed `PATCH /repos/{owner}/{repo}/issues/{index}` overlay payload.
+///
+/// Only the issue state transition and a bounded title/label update are
+/// accepted. Every other field of the generated `EditIssueOption` payload
+/// stays disabled until it receives its own semantic review.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateIssueStateOptions {
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub labels: Option<Vec<u64>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UpdateIssueStateResult {
+    pub resource_uri: String,
+    pub requested_state: String,
+    pub issue: IssueSummary,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct ForgejoPullRequest {
     #[serde(default)]
@@ -1187,6 +1209,12 @@ pub enum ForgejoError {
     InvalidIssueOptions,
     #[error("issue title is required")]
     MissingIssueTitle,
+    #[error("issue state is required and must be open or closed")]
+    InvalidIssueState,
+    #[error("issue state options body must be JSON with a supported state")]
+    InvalidIssueStateOptions,
+    #[error("issue state readback mismatch: expected {expected}, got {actual}")]
+    IssueStateMismatch { expected: String, actual: String },
     #[error("wiki page options body must be JSON when supplied")]
     InvalidWikiPageOptions,
     #[error("wiki page title is required")]
@@ -2217,6 +2245,59 @@ impl ForgejoClient {
         Ok((
             CreateIssueResult {
                 resource_uri: issue.resource_uri.clone(),
+                issue,
+            },
+            status.as_u16(),
+        ))
+    }
+
+    /// Reviewed issue-state transition.
+    ///
+    /// Forgejo remains the authority for repository access. The response must
+    /// read back the exact requested state; anything else is a visible failure
+    /// instead of a silent partial update.
+    pub async fn update_issue_state(
+        &self,
+        token: &str,
+        target: &NumberedTarget,
+        options: &UpdateIssueStateOptions,
+    ) -> Result<(UpdateIssueStateResult, u16), ForgejoError> {
+        options.validate()?;
+        let requested_state = options.normalized_state()?;
+        let url = format!(
+            "{}/api/v1/repos/{}/{}/issues/{}",
+            self.base_url, target.repository.owner, target.repository.repo, target.number
+        );
+        let response = self
+            .http
+            .patch(url)
+            .header(reqwest::header::AUTHORIZATION, format!("token {token}"))
+            .json(&options.to_forgejo_payload()?)
+            .send()
+            .await
+            .map_err(|err| ForgejoError::Request(err.to_string()))?;
+        let status = response.status();
+        let response_body = read_bounded_body(response, Self::MAX_STATUS_RESPONSE_BYTES).await?;
+        if !status.is_success() {
+            return Err(ForgejoError::Api {
+                status,
+                body: bounded_utf8(&response_body, 4096),
+            });
+        }
+        let issue = serde_json::from_slice::<ForgejoIssue>(&response_body)
+            .map_err(|err| ForgejoError::Request(err.to_string()))?;
+        let issue = IssueSummary::from_issue(issue, &target.repository);
+        let actual_state = issue.state.clone().unwrap_or_default();
+        if actual_state != requested_state {
+            return Err(ForgejoError::IssueStateMismatch {
+                expected: requested_state.to_string(),
+                actual: actual_state,
+            });
+        }
+        Ok((
+            UpdateIssueStateResult {
+                resource_uri: issue.resource_uri.clone(),
+                requested_state: requested_state.to_string(),
                 issue,
             },
             status.as_u16(),
@@ -3998,6 +4079,53 @@ impl CreatePullRequestOptions {
             value["assignees"] = serde_json::json!(assignees);
         }
         value
+    }
+}
+
+impl UpdateIssueStateOptions {
+    pub fn from_body(body: Option<&str>) -> Result<Self, ForgejoError> {
+        let Some(body) = body.map(str::trim).filter(|body| !body.is_empty()) else {
+            return Err(ForgejoError::InvalidIssueState);
+        };
+        let options: Self =
+            serde_json::from_str(body).map_err(|_| ForgejoError::InvalidIssueStateOptions)?;
+        options.validate()?;
+        Ok(options)
+    }
+
+    fn validate(&self) -> Result<(), ForgejoError> {
+        self.normalized_state()?;
+        if let Some(title) = &self.title
+            && title.trim().is_empty()
+        {
+            return Err(ForgejoError::MissingIssueTitle);
+        }
+        Ok(())
+    }
+
+    /// Only `open` and `closed` are reviewed transitions.
+    pub fn normalized_state(&self) -> Result<&'static str, ForgejoError> {
+        match self.state.trim().to_ascii_lowercase().as_str() {
+            "open" => Ok("open"),
+            "closed" => Ok("closed"),
+            _ => Err(ForgejoError::InvalidIssueState),
+        }
+    }
+
+    fn to_forgejo_payload(&self) -> Result<serde_json::Value, ForgejoError> {
+        let mut value = serde_json::json!({ "state": self.normalized_state()? });
+        if let Some(title) = self
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+        {
+            value["title"] = serde_json::json!(title);
+        }
+        if let Some(labels) = &self.labels {
+            value["labels"] = serde_json::json!(labels);
+        }
+        Ok(value)
     }
 }
 
@@ -7980,5 +8108,211 @@ mod tests {
         );
         assert_eq!(metadata.full_name, "rawholding/example");
         assert!(metadata.permissions.unwrap().pull);
+    }
+
+    /// Capture both the request line and the JSON body so a test can prove the
+    /// exact payload the gateway sent, not only the HTTP verb.
+    fn spawn_body_capture_server(
+        responses: Vec<(&str, String)>,
+    ) -> (
+        std::net::SocketAddr,
+        std::thread::JoinHandle<Vec<(String, String)>>,
+    ) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let responses = responses
+            .into_iter()
+            .map(|(status, body)| (status.to_string(), body))
+            .collect::<Vec<_>>();
+        let server = std::thread::spawn(move || {
+            let mut captured = Vec::new();
+            for (status, body) in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                reader.read_line(&mut request_line).unwrap();
+                let mut content_length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        content_length = value.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut payload = vec![0u8; content_length];
+                if content_length > 0 {
+                    use std::io::Read;
+                    reader.read_exact(&mut payload).unwrap();
+                }
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+                captured.push((request_line, String::from_utf8(payload).unwrap_or_default()));
+            }
+            captured
+        });
+        (address, server)
+    }
+
+    fn issue_edit_response(number: u64, state: &str, title: &str) -> String {
+        serde_json::json!({
+            "number": number,
+            "title": title,
+            "state": state,
+            "html_url": format!("https://forgejo.example/rawholding/example/issues/{number}"),
+            "comments": 0,
+            "created_at": "2026-11-01T09:00:00Z",
+            "updated_at": "2026-11-10T09:00:00Z",
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn update_issue_state_closes_an_open_issue_with_exactly_one_governed_edit() {
+        let (address, server) = spawn_body_capture_server(vec![(
+            "200 OK",
+            issue_edit_response(447, "closed", "Retire"),
+        )]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let target = NumberedTarget::parse("rawholding/example#447").unwrap();
+        let options = UpdateIssueStateOptions::from_body(Some(r#"{"state":"closed"}"#)).unwrap();
+        let (result, status) = client
+            .update_issue_state("token", &target, &options)
+            .await
+            .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(result.requested_state, "closed");
+        assert_eq!(result.issue.number, 447);
+        assert_eq!(result.issue.state.as_deref(), Some("closed"));
+        assert_eq!(
+            result.resource_uri,
+            "forgejo://issue/rawholding/example/447"
+        );
+
+        let captured = server.join().unwrap();
+        assert_eq!(
+            captured[0].0,
+            "PATCH /api/v1/repos/rawholding/example/issues/447 HTTP/1.1\r\n"
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&captured[0].1).unwrap(),
+            serde_json::json!({ "state": "closed" })
+        );
+    }
+
+    #[tokio::test]
+    async fn update_issue_state_reopens_a_closed_issue_with_exactly_one_governed_edit() {
+        let (address, server) =
+            spawn_body_capture_server(vec![("200 OK", issue_edit_response(509, "open", "Reopen"))]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let target = NumberedTarget::parse("rawholding/example#509").unwrap();
+        let options = UpdateIssueStateOptions::from_body(Some(r#"{"state":"open"}"#)).unwrap();
+        let (result, status) = client
+            .update_issue_state("token", &target, &options)
+            .await
+            .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(result.issue.state.as_deref(), Some("open"));
+
+        let captured = server.join().unwrap();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(
+            captured[0].0,
+            "PATCH /api/v1/repos/rawholding/example/issues/509 HTTP/1.1\r\n"
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&captured[0].1).unwrap(),
+            serde_json::json!({ "state": "open" })
+        );
+    }
+
+    #[tokio::test]
+    async fn update_issue_state_fails_closed_when_forgejo_reads_back_another_state() {
+        let (address, server) =
+            spawn_body_capture_server(vec![("200 OK", issue_edit_response(447, "open", "Retire"))]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let target = NumberedTarget::parse("rawholding/example#447").unwrap();
+        let options = UpdateIssueStateOptions::from_body(Some(r#"{"state":"closed"}"#)).unwrap();
+        let error = client
+            .update_issue_state("token", &target, &options)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            ForgejoError::IssueStateMismatch { expected, actual }
+                if expected == "closed" && actual == "open"
+        ));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn update_issue_state_accepts_only_reviewed_fields_and_states() {
+        let options = UpdateIssueStateOptions::from_body(Some(
+            r#"{"state":" CLOSED ","title":" Retire #447 ","labels":[3,7]}"#,
+        ))
+        .unwrap();
+        assert_eq!(options.normalized_state().unwrap(), "closed");
+        assert_eq!(
+            options.to_forgejo_payload().unwrap(),
+            serde_json::json!({"state": "closed", "title": "Retire #447", "labels": [3, 7]})
+        );
+
+        for body in [
+            r#"{"state":"archived"}"#,
+            r#"{"state":""}"#,
+            r#"{}"#,
+            r#"{"title":"Missing state"}"#,
+        ] {
+            assert!(
+                matches!(
+                    UpdateIssueStateOptions::from_body(Some(body)),
+                    Err(ForgejoError::InvalidIssueStateOptions)
+                        | Err(ForgejoError::InvalidIssueState)
+                ),
+                "body {body} must be rejected"
+            );
+        }
+
+        // Unreviewed EditIssueOption fields stay disabled.
+        for body in [
+            r#"{"state":"closed","assignee":"someone"}"#,
+            r#"{"state":"closed","due_date":"2026-12-01"}"#,
+            r#"{"state":"closed","milestone":4}"#,
+        ] {
+            assert!(matches!(
+                UpdateIssueStateOptions::from_body(Some(body)),
+                Err(ForgejoError::InvalidIssueStateOptions)
+            ));
+        }
+
+        assert!(matches!(
+            UpdateIssueStateOptions::from_body(Some(r#"{"state":"closed","title":"   "}"#)),
+            Err(ForgejoError::MissingIssueTitle)
+        ));
+        assert!(matches!(
+            UpdateIssueStateOptions::from_body(None),
+            Err(ForgejoError::InvalidIssueState)
+        ));
     }
 }

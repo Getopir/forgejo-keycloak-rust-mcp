@@ -7,8 +7,8 @@ Generated from the pinned Forgejo Swagger document.
 - SHA-256: `a41f976f1d616e273c0a1855a625928e59e758f324f0b02fc247a25a5469be84`
 - Refresh review: `docs/generated/forgejo-api-coverage-review-16.0.0.md`
 - Total operations: `506`
-- Semantic overlay operations: `41`
-- Disabled metadata-only operations: `465`
+- Semantic overlay operations: `42`
+- Disabled metadata-only operations: `464`
 - Approval-required operations: `282`
 - Destructive operations: `74`
 - Admin operations: `51`
@@ -76,6 +76,7 @@ scope, risk class, output limit, and approval policy.
 | `update_repository_file` | `PUT` | `/repos/{owner}/{repo}/contents/{filepath}` | `repoUpdateFile` | `write_mutating` | `yes` |
 | `list_repository_issues` | `GET` | `/repos/{owner}/{repo}/issues` | `issueListIssues` | `read_private` | `no` |
 | `create_issue` | `POST` | `/repos/{owner}/{repo}/issues` | `issueCreateIssue` | `write_mutating` | `yes` |
+| `update_issue_state` | `PATCH` | `/repos/{owner}/{repo}/issues/{index}` | `issueEditIssue` | `write_mutating` | `yes` |
 | `create_issue_comment` | `POST` | `/repos/{owner}/{repo}/issues/{index}/comments` | `issueCreateComment` | `write_additive` | `no` |
 | `list_pull_requests` | `GET` | `/repos/{owner}/{repo}/pulls` | `repoListPullRequests` | `read_private` | `no` |
 | `create_pull_request` | `POST` | `/repos/{owner}/{repo}/pulls` | `repoCreatePullRequest` | `write_mutating` | `yes` |

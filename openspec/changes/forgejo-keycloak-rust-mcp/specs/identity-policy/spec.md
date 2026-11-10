@@ -485,6 +485,56 @@ The gateway SHALL expose stable resource URI identifiers for returned Forgejo re
 - **THEN** it SHALL read the bearer token from a configured environment variable
 - **AND** SHALL NOT require the raw token as a command-line argument.
 
+### Requirement: Approval-Backed Issue State Transition
+
+The gateway SHALL expose exactly one reviewed semantic operation,
+`update_issue_state`, for the generated `issueEditIssue`
+(`PATCH /repos/{owner}/{repo}/issues/{index}`) endpoint so agents can close and
+reopen issues without enabling arbitrary generated-endpoint forwarding. The
+operation SHALL require `forgejo:issue:write`, a `write_mutating` risk class, and
+an independent exact-payload approval; the approver and the executor SHALL be
+different mapped principals. The operation body SHALL accept only `state`
+(`open` or `closed`) plus optional bounded `title` and `labels`.
+
+#### Scenario: Closing an open issue
+
+- **WHEN** `update_issue_state` is called for `owner/repository#number` with body `{"state": "closed"}` and a valid exact-payload approval
+- **THEN** the gateway SHALL consume the approval before the Forgejo call
+- **AND** SHALL send one `PATCH /repos/{owner}/{repo}/issues/{index}` body whose only transition is `state: "closed"`
+- **AND** SHALL return the readback issue only when Forgejo reports state `closed`
+- **AND** SHALL audit the executor principal, target, operation, and outcome without any token or secret value.
+
+#### Scenario: Reopening a closed issue
+
+- **WHEN** `update_issue_state` is called with body `{"state": "open"}` and a valid exact-payload approval
+- **THEN** the gateway SHALL send exactly one issue edit request requesting `state: "open"`
+- **AND** SHALL fail closed when the readback issue state is not `open`.
+
+#### Scenario: Missing issue write scope
+
+- **WHEN** a caller invokes `update_issue_state` without `forgejo:issue:write`
+- **THEN** the gateway SHALL deny the request before any Forgejo call
+- **AND** SHALL record a structured denial audit event
+- **AND** repository, pull-request, and read-only issue scopes SHALL NOT authorize the operation.
+
+#### Scenario: Same-principal approver
+
+- **WHEN** the approval record was created by the same mapped principal or mapped Forgejo login that executes `update_issue_state`
+- **THEN** the gateway SHALL refuse the operation with a visible approval error
+- **AND** SHALL NOT consume the approval or call Forgejo.
+
+#### Scenario: Issue state dry-run
+
+- **WHEN** `update_issue_state` is called with `dry_run: true`
+- **THEN** the gateway SHALL return the parsed target and normalized requested state
+- **AND** SHALL NOT require an approval record and SHALL NOT call Forgejo.
+
+#### Scenario: Unreviewed issue edit fields
+
+- **WHEN** the operation body contains a field outside `state`, `title`, and `labels`
+- **THEN** the gateway SHALL reject the request as a bounded bad request
+- **AND** SHALL NOT forward the payload to Forgejo.
+
 ### Requirement: Generated Forgejo API Coverage
 
 The gateway SHALL pin the Forgejo OpenAPI document used for generated endpoint

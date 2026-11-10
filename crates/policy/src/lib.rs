@@ -257,6 +257,13 @@ impl OperationRegistry {
                 description: "Add an issue or pull-request conversation comment.",
             },
             Operation {
+                name: "update_issue_state",
+                scope: "forgejo:issue:write",
+                risk: RiskClass::WriteMutating,
+                approval_required: true,
+                description: "Open or close one issue, optionally with a bounded title or labels, after independent exact-payload approval.",
+            },
+            Operation {
                 name: "list_pull_requests",
                 scope: "forgejo:pr:read",
                 risk: RiskClass::ReadPrivate,
@@ -780,6 +787,7 @@ fn semantic_operation(method: &str, path: &str) -> Option<&'static str> {
         ("GET", "/repos/{owner}/{repo}/issues") => Some("list_repository_issues"),
         ("POST", "/repos/{owner}/{repo}/issues") => Some("create_issue"),
         ("POST", "/repos/{owner}/{repo}/issues/{index}/comments") => Some("create_issue_comment"),
+        ("PATCH", "/repos/{owner}/{repo}/issues/{index}") => Some("update_issue_state"),
         ("GET", "/repos/{owner}/{repo}/pulls") => Some("list_pull_requests"),
         ("POST", "/repos/{owner}/{repo}/pulls") => Some("create_pull_request"),
         ("PATCH", "/repos/{owner}/{repo}/pulls/{index}") => Some("update_pull_request"),
@@ -954,6 +962,69 @@ mod tests {
     }
 
     #[test]
+    fn update_issue_state_requires_issue_write_and_independent_approval() {
+        let registry = OperationRegistry::current();
+        let operation = registry.operation("update_issue_state").unwrap();
+        assert_eq!(operation.scope, "forgejo:issue:write");
+        assert_eq!(operation.risk, RiskClass::WriteMutating);
+        assert!(operation.approval_required);
+
+        let denied = registry
+            .decide("update_issue_state", &BTreeSet::new())
+            .unwrap();
+        assert!(!denied.allowed);
+        assert_eq!(denied.required_scope, "forgejo:issue:write");
+        assert!(denied.approval_required);
+
+        // Repository, pull-request, or read-only issue authority never opens the
+        // issue state transition.
+        for scope in [
+            "forgejo:repo:write",
+            "forgejo:pr:write",
+            "forgejo:issue:read",
+        ] {
+            assert!(
+                !registry
+                    .decide("update_issue_state", &BTreeSet::from([scope.to_string()]))
+                    .unwrap()
+                    .allowed,
+                "{scope} must not authorize update_issue_state"
+            );
+        }
+
+        let allowed = registry
+            .decide(
+                "update_issue_state",
+                &BTreeSet::from(["forgejo:issue:write".to_string()]),
+            )
+            .unwrap();
+        assert!(allowed.allowed);
+        assert!(allowed.approval_required);
+    }
+
+    #[test]
+    fn issue_edit_endpoint_maps_to_the_reviewed_issue_state_overlay() {
+        let catalog = ForgejoApiCatalog::current().unwrap();
+        let endpoint = catalog
+            .endpoints
+            .iter()
+            .find(|endpoint| {
+                endpoint.method == "PATCH"
+                    && endpoint.path == "/repos/{owner}/{repo}/issues/{index}"
+            })
+            .unwrap();
+        assert_eq!(endpoint.operation_id.as_deref(), Some("issueEditIssue"));
+        assert_eq!(endpoint.target_type, EndpointTargetType::Issue);
+        assert_eq!(endpoint.risk, RiskClass::WriteMutating);
+        assert!(endpoint.approval_required);
+        assert_eq!(endpoint.exposure, EndpointExposure::SemanticOverlay);
+        assert_eq!(
+            endpoint.semantic_operation.as_deref(),
+            Some("update_issue_state")
+        );
+    }
+
+    #[test]
     fn pinned_forgejo_api_catalog_classifies_every_operation() {
         let catalog = ForgejoApiCatalog::current().unwrap();
         assert_eq!(catalog.source_version, "16.0.0");
@@ -1055,7 +1126,7 @@ mod tests {
             .iter()
             .filter(|endpoint| endpoint.exposure == EndpointExposure::SemanticOverlay)
             .count();
-        assert_eq!(semantic, 41);
+        assert_eq!(semantic, 42);
         assert!(
             catalog
                 .endpoints
@@ -1113,6 +1184,7 @@ mod tests {
         }
         for operation in [
             "merge_pull_request",
+            "update_issue_state",
             "update_repository",
             "update_branch_protection",
             "delete_repository",
@@ -1178,6 +1250,7 @@ mod tests {
             "request_reviewers",
             "submit_pull_request_review",
             "update_pull_request",
+            "update_issue_state",
             "update_branch_protection",
             "update_repository",
             "update_repository_file",

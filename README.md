@@ -63,6 +63,8 @@ This project does not copy or translate GPL implementation code from other Forge
 
 ## Current Scope
 
+`4.5.0` adds `update_issue_state`, the one reviewed semantic operation that closes or reopens an issue (optionally retitling or relabelling it) through the generated `issueEditIssue` endpoint. It requires `forgejo:issue:write`, a `write_mutating` risk class, and single-use exact-payload approval from a different mapped principal, and it verifies the returned issue state before reporting success. No other generated endpoint changes exposure. See [release details](docs/release-notes/4.5.0.md).
+
 `4.4.0` extends independently approved branch protection with required CI checks, administrator enforcement and safe creation of an absent exact `main` rule. Existing unrelated protection settings remain unchanged. See [release details](docs/release-notes/4.4.0.md).
 
 `4.3.1` adds deployment-configured atomic PR queue admission for create and reopen across gateway processes sharing one persistent store. Dry runs do not reserve capacity, and uncertain mutations retain their slots across restart. See [configuration and recovery](docs/pr-queue-admission.md), including the requirement that automated writers use the shared gateway.
@@ -261,6 +263,7 @@ curl -sS \
 - [Release Notes 4.0.0](docs/release-notes/4.0.0.md)
 - [Release Notes 4.2.0](docs/release-notes/4.2.0.md)
 - [Release Notes 4.4.0](docs/release-notes/4.4.0.md)
+- [Release Notes 4.5.0](docs/release-notes/4.5.0.md)
 - [Release Notes 4.3.0](docs/release-notes/4.3.0.md)
 - [Release Notes 4.1.0](docs/release-notes/4.1.0.md)
 - [Release Notes 3.0.0](docs/release-notes/3.0.0.md)
