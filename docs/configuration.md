@@ -39,11 +39,11 @@ Repository queue limits use `FORGEJO_MCPD_PR_QUEUE_LIMITS=example/project=5` and
 
 Review listing and pull-request diff reads use the configured Forgejo request timeout as one whole-operation deadline. Diff metadata and text cannot each consume a separate full timeout. `RUST_LOG=info` enables request-ID and phase-only diagnostic progress; it never logs review bodies, logs, tokens, or upstream error bodies. Configure `FORGEJO_MCPD_AUDIT_LOG` for durable authorization and downstream-failure records. Keep the caller timeout longer than the configured operation deadline and leave time for identity validation and response delivery.
 
-Release `4.7.0` supports stable Forgejo `16.0.x` and stable `17.0.x` from
+Release `4.8.0` supports stable Forgejo `16.0.x` and stable `17.0.x` from
 `17.0.1`, with build metadata accepted. When `--forgejo-url` is set, the daemon
 requests `<forgejo-url>/api/v1/version` before opening its listener. The new
-`rerun_action_run` operation is omitted from discovery on Forgejo 16 and
-rechecks the supported Forgejo 17 version before any POST. Older operations
+`rerun_action_run` and `rerun_failed_action_job` operations are omitted from discovery on Forgejo 16 and
+recheck the supported Forgejo 17 version before any POST. Older operations
 retain their existing scopes, approvals and Forgejo ACL checks.
 
 An older version, a different major or minor release line, a prerelease,

@@ -56,6 +56,8 @@ enum Command {
     ActionRuns(ListTargetArgs),
     ActionRunJobs(ActionRunJobsArgs),
     RerunActionRun(ActionRerunArgs),
+    /// Retry a failed PR job and dependents, including successful ones; invalidates ALL run artifacts.
+    RerunFailedActionJob(ActionJobRerunArgs),
     ActionJobLogs(ActionJobLogsArgs),
     CreateApproval(ApprovalArgs),
     MergePullRequest(MergePullRequestArgs),
@@ -85,6 +87,24 @@ struct ActionRerunArgs {
     expected_attempt: u64,
     #[arg(long, value_parser = ["success", "failure", "cancelled", "skipped"])]
     expected_status: String,
+    #[arg(long)]
+    dry_run: bool,
+}
+
+#[derive(Debug, Parser)]
+struct ActionJobRerunArgs {
+    /// owner/repository#API-run-id, not a UI index or PR number.
+    target: String,
+    #[arg(long)]
+    expected_head_sha: String,
+    /// The selected failed job's actual attempt.
+    #[arg(long)]
+    expected_attempt: u64,
+    #[arg(long)]
+    job_id: u64,
+    /// Authorize invalidating ALL run artifacts and rerunning dependents, including successful ones.
+    #[arg(long, required = true)]
+    allow_run_artifact_reset: bool,
     #[arg(long)]
     dry_run: bool,
 }
@@ -641,6 +661,17 @@ impl Command {
                 request.dry_run = args.dry_run;
                 request
             }
+            Command::RerunFailedActionJob(args) => {
+                let mut request = target_request("rerun_failed_action_job", args.target);
+                request.body = Some(
+                    serde_json::json!({"expected_head_sha":args.expected_head_sha,
+                    "expected_attempt":args.expected_attempt,"job_id":args.job_id,
+                    "allow_run_artifact_reset":args.allow_run_artifact_reset})
+                    .to_string(),
+                );
+                request.dry_run = args.dry_run;
+                request
+            }
             Command::ActionJobLogs(args) => {
                 let mut request = target_request("get_action_job_logs", args.target);
                 let mut body = serde_json::json!({"expected_head_sha": args.expected_head_sha,
@@ -862,6 +893,51 @@ fn is_false(value: &bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_job_cli_requires_explicit_reset_and_encodes_selected_job_attempt() {
+        let args = [
+            "forgejo-mcpctl",
+            "rerun-failed-action-job",
+            "example/project#733",
+            "--expected-head-sha",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "--expected-attempt",
+            "2",
+            "--job-id",
+            "91",
+            "--allow-run-artifact-reset",
+            "--dry-run",
+        ];
+        let request = Cli::try_parse_from(args).unwrap().command.into_request();
+        assert_eq!(request.operation, "rerun_failed_action_job");
+        assert_eq!(request.target.as_deref(), Some("example/project#733"));
+        let body: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({"expected_head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "expected_attempt":2,"job_id":91,"allow_run_artifact_reset":true})
+        );
+        assert!(request.approval_id.is_none());
+        assert!(request.dry_run);
+        for missing in [
+            "--allow-run-artifact-reset",
+            "--job-id",
+            "--expected-attempt",
+            "--expected-head-sha",
+        ] {
+            let mut invalid = args.to_vec();
+            let index = invalid.iter().position(|arg| *arg == missing).unwrap();
+            invalid.remove(index);
+            if missing != "--allow-run-artifact-reset" {
+                invalid.remove(index);
+            }
+            assert!(
+                Cli::try_parse_from(invalid).is_err(),
+                "{missing} must be explicit"
+            );
+        }
+    }
 
     #[test]
     fn rerun_cli_encodes_observed_attempt_status_and_exact_run_without_approval() {

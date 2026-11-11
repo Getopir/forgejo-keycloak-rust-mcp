@@ -1026,7 +1026,8 @@ fn authenticate_mcp_request(
 }
 
 fn operation_available_on_server(operation: &str, version: Option<&str>) -> bool {
-    operation != "rerun_action_run" || version.is_some_and(forgejo::supports_action_rerun)
+    !matches!(operation, "rerun_action_run" | "rerun_failed_action_job")
+        || version.is_some_and(forgejo::supports_action_rerun)
 }
 
 async fn available_mcp_tools(
@@ -1089,7 +1090,10 @@ fn mcp_tool_descriptors(
                     "APPROVED": policy::APPROVAL_GRANT_SCOPE
                 });
             }
-            if operation.name == "rerun_action_run" {
+            if matches!(
+                operation.name,
+                "rerun_action_run" | "rerun_failed_action_job"
+            ) {
                 descriptor["_meta"]["forgejo/minimumVersion"] = serde_json::json!("17.0.1");
             }
             descriptor
@@ -1112,6 +1116,20 @@ fn structured_body_schema(operation: &str) -> Option<serde_json::Value> {
     let strings = || serde_json::json!({"type": "array", "items": {"type": "string"}});
     let integers = || serde_json::json!({"type": "array", "items": {"type": "integer"}});
     match operation {
+        "rerun_failed_action_job" => Some(body_object_schema(
+            serde_json::json!({
+                "expected_head_sha": {"type":"string","description":"Full commit ID of the observed failed PR run and current open PR head.","pattern":"^[0-9a-fA-F]{40}([0-9a-fA-F]{24})?$"},
+                "expected_attempt": {"type":"integer","minimum":1,"description":"Actual attempt of the selected failed job from list_action_run_jobs; not the maximum run attempt."},
+                "job_id": {"type":"integer","minimum":1,"description":"Selected failed API job ID from the exact run; not a UI index."},
+                "allow_run_artifact_reset": {"type":"boolean","const":true,"description":"Authorize invalidation of ALL artifacts in this failed PR run and rerunning dependent jobs, including successful dependents."}
+            }),
+            &[
+                "expected_head_sha",
+                "expected_attempt",
+                "job_id",
+                "allow_run_artifact_reset",
+            ],
+        )),
         "rerun_action_run" => Some(body_object_schema(
             serde_json::json!({
                 "expected_head_sha": {"type":"string","description":"Full commit ID from the exact observed run.","pattern":"^[0-9a-fA-F]{40}([0-9a-fA-F]{24})?$"},
@@ -1325,6 +1343,7 @@ fn mcp_operation_input_schema(operation: &str) -> serde_json::Value {
     let target_operations = [
         "dispatch_workflow",
         "rerun_action_run",
+        "rerun_failed_action_job",
         "list_repository_metadata",
         "list_repository_branches",
         "get_branch_status",
@@ -1369,7 +1388,8 @@ fn mcp_operation_input_schema(operation: &str) -> serde_json::Value {
             "list_action_run_jobs"
             | "get_action_job_logs"
             | "list_action_run_artifacts"
-            | "rerun_action_run" => {
+            | "rerun_action_run"
+            | "rerun_failed_action_job" => {
                 "owner/repository#<API run id> using list_action_runs id, not the PR number or index_in_repo shown in UI URLs."
             }
             _ => "Typed Forgejo target for this operation.",
@@ -1517,6 +1537,7 @@ fn mcp_operation_input_schema(operation: &str) -> serde_json::Value {
     let dry_run_operations = [
         "dispatch_workflow",
         "rerun_action_run",
+        "rerun_failed_action_job",
         "create_branch",
         "submit_pull_request_review",
         "create_release",
@@ -2212,7 +2233,7 @@ async fn execute_mcp_operation_for_principal(
                 )
                 .await;
             }
-            "rerun_action_run" => {
+            "rerun_action_run" | "rerun_failed_action_job" => {
                 return action_rerun_route::rerun_response(
                     request_id, state, principal, body, decision,
                 )

@@ -348,6 +348,13 @@ impl OperationRegistry {
                 description: "Rerun the same terminal Forgejo run after exact revision and real job-attempt verification. Acceptance is not green CI; uncertain submissions require reconciliation before retry. Requires Forgejo 17.0.1 or a later stable 17.0.x patch.",
             },
             Operation {
+                name: "rerun_failed_action_job",
+                scope: "forgejo:repo:write",
+                risk: RiskClass::WriteMutating,
+                approval_required: false,
+                description: "Retry one failed job and dependent jobs, including successful dependents, in a failed, fully terminal run of a current open same-repository pull request. Invalidates ALL artifacts of that run; requires allow_run_artifact_reset:true. Refuses cancelled jobs and stale PR heads. Verify real attempts afterward; uncertain submissions must not replay. Requires Forgejo 17.0.1 or a later stable 17.0.x patch.",
+            },
+            Operation {
                 name: "list_action_runs",
                 scope: "forgejo:repo:read",
                 risk: RiskClass::ReadPrivate,
@@ -702,7 +709,7 @@ fn classify_endpoint(
     let risk = classify_risk(&method, path, operation_id.as_deref(), target_type);
     let approval_required = !matches!(
         semantic_operation.as_deref(),
-        Some("dispatch_workflow" | "rerun_action_run")
+        Some("dispatch_workflow" | "rerun_action_run" | "rerun_failed_action_job")
     ) && matches!(
         risk,
         RiskClass::WriteMutating
@@ -833,6 +840,9 @@ fn semantic_operation(method: &str, path: &str) -> Option<&'static str> {
         }
         ("GET", "/repos/{owner}/{repo}/actions/runs") => Some("list_action_runs"),
         ("POST", "/repos/{owner}/{repo}/actions/runs/{run_id}/rerun") => Some("rerun_action_run"),
+        ("POST", "/repos/{owner}/{repo}/actions/jobs/{job_id}/rerun") => {
+            Some("rerun_failed_action_job")
+        }
         ("GET", "/repos/{owner}/{repo}/actions/runs/{run_id}") => Some("list_action_run_jobs"),
         ("GET", "/repos/{owner}/{repo}/actions/runs/{run_id}/jobs") => Some("list_action_run_jobs"),
         ("GET", "/repos/{owner}/{repo}/actions/jobs/{job_id}/logs") => Some("get_action_job_logs"),
@@ -1155,7 +1165,7 @@ mod tests {
             .iter()
             .filter(|endpoint| endpoint.exposure == EndpointExposure::SemanticOverlay)
             .count();
-        assert_eq!(semantic, 45);
+        assert_eq!(semantic, 46);
         assert!(
             catalog
                 .endpoints
@@ -1262,6 +1272,7 @@ mod tests {
             "download_action_artifact",
             "dispatch_workflow",
             "rerun_action_run",
+            "rerun_failed_action_job",
             "get_pull_request_diff",
             "get_repository_file",
             "get_branch_status",
@@ -1379,7 +1390,7 @@ mod tests {
                 endpoint.exposure,
                 if matches!(
                     endpoint.operation_id.as_deref(),
-                    Some("RerunActionRun" | "orgCreateTeam")
+                    Some("RerunActionRun" | "orgCreateTeam" | "repoRerunActionJob")
                 ) {
                     EndpointExposure::SemanticOverlay
                 } else {

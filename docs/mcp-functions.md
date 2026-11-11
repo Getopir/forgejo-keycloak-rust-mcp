@@ -792,3 +792,25 @@ forgejo-mcpctl rerun-action-run example/project#733 --expected-head-sha 01234567
 ```
 
 Commit staging has configurable preflight budgets: `FORGEJO_MCPD_COMMIT_FILES` defaults to 20000 files (maximum 100000), and `FORGEJO_MCPD_COMMIT_SOURCE_BYTES` defaults to 268435456 decoded source bytes (maximum 1073741824). Every staged record is checked before file contents are loaded; gzip does not reduce the charged decoded size. Budget failures return HTTP 413 without an upstream mutation. Tree reads validate complete paginated inventories and cache them per immutable tree; final deletion checks require proven absence and never treat request failures as deletion success.
+
+## Failed-PR job rerun
+
+`rerun_failed_action_job` uses the existing `forgejo:repo:write` scope, mapped principal and Forgejo Actions ACLs, without another approval. It submits the selected failed API job to `POST /repos/{owner}/{repo}/actions/jobs/{job_id}/rerun`. Forgejo invalidates **ALL artifacts belonging to the parent run** and reruns the selected job and its dependent closure, including successful or skipped dependent jobs. This is not a guarantee that only one job executes or that every successful result remains unchanged. The caller must authorize these effects with `allow_run_artifact_reset:true`.
+
+The target is `owner/repository#<list_action_runs.id>`, not a PR number or UI index. Read `list_action_run_jobs` for that exact commit and use the selected job's API `id` and actual `attempt`, even when another job has a higher attempt. The body has exactly these required fields:
+
+```json
+{"expected_head_sha":"0123456789abcdef0123456789abcdef01234567","expected_attempt":2,"job_id":91,"allow_run_artifact_reset":true}
+```
+
+The whole run must be `failure`, all jobs must be terminal, no job may be `cancelled`, and the selected job must be `failure`. Both run event fields must identify a normal `pull_request`, and its `prettyref` must identify an open, unmerged PR in the same repository, with a same-repository head equal to the expected full commit ID. Main-branch, release, push, fork-head, closed, superseded, successful and cancelled runs are refused. Two bounded observations must agree on PR number, repository, run, SHA, status and complete job identities/attempts before the POST. Never use retry to override a user Stop or an obsolete candidate.
+
+The reviewed stable Forgejo `17.0.x` line from `17.0.1` is required; discovery hides the tool on Forgejo 16, and execution independently checks the server version. Existing Actions input/output byte, job-count and whole-operation deadline limits apply, including time waiting for another rerun of this run. Cloned clients and both rerun entrypoints share a per-run in-process lock; different runs can proceed independently. Cross-process writers and changes after the last read remain outside this lock because the API provides neither a conditional rerun nor an idempotency key. Assign one repair owner across processes.
+
+HTTP 204 yields `outcome=accepted`, the selected `job_id`, prior attempt/status, `run_artifact_reset_authorized:true` and `dependent_jobs_may_rerun:true`. Acceptance confirms submission, not a completed artifact reset, a new attempt number or green CI. Unknown POST outcomes return an error with `outcome=unknown` and `retry_safe=false`; no automatic retry occurs. Reconcile actual same-run/job progress before another invocation. An immediately unchanged read does not prove that enqueue failed. Audit records retain the exact job/run/head/attempt and authorized effects without upstream error bodies or credentials.
+
+`dry_run=true` validates local fields and mapped identity without upstream requests or a claim about current PR state, downstream ACLs or job freshness.
+
+```sh
+forgejo-mcpctl rerun-failed-action-job example/project#733 --expected-head-sha 0123456789abcdef0123456789abcdef01234567 --expected-attempt 2 --job-id 91 --allow-run-artifact-reset --dry-run
+```

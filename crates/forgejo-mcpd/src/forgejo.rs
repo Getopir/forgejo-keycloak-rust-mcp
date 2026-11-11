@@ -21,7 +21,9 @@ pub use workflow_dispatch::{
 mod action_rerun;
 #[path = "mode_publication.rs"]
 pub(crate) mod mode_publication;
-pub use action_rerun::{ActionRerunError, ActionRerunOutcome, ActionRerunRequest};
+pub use action_rerun::{
+    ActionJobRerunRequest, ActionRerunError, ActionRerunOutcome, ActionRerunRequest,
+};
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -37,6 +39,7 @@ pub struct ForgejoClient {
     commit_files_limit: usize,
     commit_source_limit: usize,
     request_timeout: Duration,
+    rerun_gates: std::sync::Arc<action_rerun::ActionRerunGates>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1452,6 +1455,7 @@ impl ForgejoClient {
             commit_files_limit: crate::content_staging::DEFAULT_COMMIT_FILES,
             commit_source_limit: crate::content_staging::DEFAULT_COMMIT_SOURCE_BYTES,
             request_timeout,
+            rerun_gates: std::sync::Arc::new(action_rerun::ActionRerunGates::default()),
         })
     }
 

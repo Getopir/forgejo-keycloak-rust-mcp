@@ -19,15 +19,16 @@ authenticated dispatcher tests.
 | Added method | Path | Operation ID | Exposure |
 | --- | --- | --- | --- |
 | GET | `/repos/{owner}/{repo}/actions/jobs/{job_id}` | `repoGetActionJob` | disabled |
-| POST | `/repos/{owner}/{repo}/actions/jobs/{job_id}/rerun` | `repoRerunActionJob` | disabled |
+| POST | `/repos/{owner}/{repo}/actions/jobs/{job_id}/rerun` | `repoRerunActionJob` | `rerun_failed_action_job` |
 | POST | `/repos/{owner}/{repo}/actions/runs/{run_id}/rerun` | `RerunActionRun` | `rerun_action_run` |
 | DELETE | `/repos/{owner}/{repo}/issues/{index}/lock` | `unlockIssue` | disabled |
 | PUT | `/repos/{owner}/{repo}/issues/{index}/lock` | `lockIssue` | disabled |
 | GET | `/user/actions/secrets` | `userListActionsSecrets` | disabled |
 
-Only the same-run rerun overlay is added, as repository-write with no additional
-approval. The declared API accepts finished runs and acknowledges with HTTP 204.
+The same-run and guarded failed-PR job rerun overlays use repository-write with
+no additional approval. Failed-job retry requires explicit authorization for ALL
+parent-run artifacts to be invalidated and dependent jobs to rerun. The declared API accepts finished runs and acknowledges with HTTP 204.
 Version-aware discovery and fresh version preflight restrict this operation to
 the reviewed stable 17.0.1 line and later 17.0.x patches. The API has no
 conditional-rerun parameter; the gateway does not claim atomic compare-and-set
-or cross-invocation idempotency. All other additions remain metadata-only.
+or cross-invocation idempotency. The other four additions remain metadata-only. See the [failed-job policy](../mcp-functions.md#failed-pr-job-rerun).

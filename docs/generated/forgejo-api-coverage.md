@@ -7,9 +7,9 @@ Generated from the pinned Forgejo Swagger document.
 - SHA-256: `dc84d216e852f0eed59b29db80e0bcebd91e7b127d62ba31ebd0ed9432a60bc3`
 - Refresh review: `docs/generated/forgejo-api-coverage-review-17.0.1.md`
 - Total operations: `512`
-- Semantic overlay operations: `44`
-- Disabled metadata-only operations: `468`
-- Approval-required operations: `285`
+- Semantic overlay operations: `45`
+- Disabled metadata-only operations: `467`
+- Approval-required operations: `284`
 - Destructive operations: `75`
 - Admin operations: `51`
 
@@ -59,6 +59,7 @@ scope, risk class, output limit, and approval policy.
 | `download_action_artifact` | `GET` | `/repos/{owner}/{repo}/actions/artifacts/{artifact_id}` | `GetActionArtifact` | `read_private` | `no` |
 | `download_action_artifact` | `GET` | `/repos/{owner}/{repo}/actions/artifacts/{artifact_id}/zip` | `DownloadActionArtifact` | `read_private` | `no` |
 | `get_action_job_logs` | `GET` | `/repos/{owner}/{repo}/actions/jobs/{job_id}/logs` | `repoGetActionJobLogs` | `read_private` | `no` |
+| `rerun_failed_action_job` | `POST` | `/repos/{owner}/{repo}/actions/jobs/{job_id}/rerun` | `repoRerunActionJob` | `write_mutating` | `no` |
 | `list_action_runs` | `GET` | `/repos/{owner}/{repo}/actions/runs` | `ListActionRuns` | `read_private` | `no` |
 | `list_action_run_jobs` | `GET` | `/repos/{owner}/{repo}/actions/runs/{run_id}` | `ActionRun` | `read_private` | `no` |
 | `list_action_run_artifacts` | `GET` | `/repos/{owner}/{repo}/actions/runs/{run_id}/artifacts` | `ListActionRunArtifacts` | `read_private` | `no` |
