@@ -130,3 +130,5 @@ cargo test --workspace
 ```
 
 The scan should not return committed infrastructure details or secret material.
+
+The portable CI workflow uses one Rust job. Its runner and displayed check name select `docker` / `rust` for internal Forgejo and `codeberg-medium` / `public` for Codeberg. Internal certificate, dependency audit, policy and SBOM steps remain conditional steps within that job. Keeping host selection out of job-level skip conditions prevents a whole-run retry from requeuing a skipped foreign-host job on an unavailable runner. Both hosts retain the same tests, strict Clippy and coverage thresholds.

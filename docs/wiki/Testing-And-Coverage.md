@@ -29,3 +29,5 @@ validation tests where their logic is separable.
 
 The complete reproducible command and scope policy are maintained in
 [`docs/testing.md`](https://codeberg.org/GetOpir/forgejo-keycloak-rust-mcp/src/branch/main/docs/testing.md).
+
+The portable CI workflow uses one Rust job. Its runner and displayed check name select `docker` / `rust` for internal Forgejo and `codeberg-medium` / `public` for Codeberg. Internal certificate, dependency audit, policy and SBOM steps remain conditional steps within that job. Keeping host selection out of job-level skip conditions prevents a whole-run retry from requeuing a skipped foreign-host job on an unavailable runner. Both hosts retain the same tests, strict Clippy and coverage thresholds.
