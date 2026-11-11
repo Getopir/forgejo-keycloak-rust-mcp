@@ -148,4 +148,6 @@ forgejo-mcpctl repository-issues GetOpir/forgejo-keycloak-rust-mcp --state open 
 
 The public reverse proxy must send the exact MCP endpoint, protected-resource metadata, capability metadata, and every `/artifacts/` request to the gateway bind. Install `deploy/nginx/forgejo-mcp-locations.conf` and include it inside the TLS `server` block before the general Forgejo `location /` route.
 
+The nginx include routes the exact Actions `FinalizeArtifact` endpoint to Forgejo on `127.0.0.1:3000`, with 900-second read and send timeouts for finalizing large uploads. Keep this route directed at Forgejo rather than the MCP gateway, and adapt its upstream to the deployed Forgejo bind when necessary. Other routes retain their own timeout settings. CI runs `python3 tools/test_nginx_forgejo_locations.py -v` to reject missing or broadened routes, the gateway upstream, reduced timeouts and missing forwarded headers.
+
 After each gateway or reverse-proxy deployment, run `nginx -t`, reload nginx, and verify one complete artifact download with a mapped Keycloak identity. A request without a bearer token must be rejected by the gateway. An authenticated request must stream the archive, and the archive's checksum manifest must match its release tarball.

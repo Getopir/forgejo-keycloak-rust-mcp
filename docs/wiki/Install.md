@@ -83,3 +83,7 @@ export FORGEJO_MCPCTL_TOKEN_ENV=ACCESS_JWT
 export ACCESS_JWT="<keycloak-access-token-from-your-token-broker>"
 forgejo-mcpctl repository-metadata forgejo://repository/GetOpir/forgejo-keycloak-rust-mcp
 ```
+
+## Artifact Finalization Proxy
+
+The nginx include routes the exact Actions `FinalizeArtifact` endpoint to Forgejo on `127.0.0.1:3000`, with 900-second read and send timeouts for finalizing large uploads. Keep this route directed at Forgejo rather than the MCP gateway, and adapt its upstream to the deployed Forgejo bind when necessary. Other routes retain their own timeout settings. CI runs `python3 tools/test_nginx_forgejo_locations.py -v` to reject missing or broadened routes, the gateway upstream, reduced timeouts and missing forwarded headers.
