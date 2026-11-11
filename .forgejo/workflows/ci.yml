@@ -16,7 +16,13 @@ jobs:
         run: |
           set -eu
           apt-get update
-          apt-get install -y --no-install-recommends ca-certificates curl git nodejs openssl
+          apt-get install -y --no-install-recommends curl git nodejs openssl
+          rm -rf /var/lib/apt/lists/*
+      - name: Update public certificate store
+        if: ${{ forgejo.server_url == 'https://codeberg.org' }}
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates
           rm -rf /var/lib/apt/lists/*
       - name: Trust internal checkout certificate
         if: ${{ forgejo.server_url != 'https://codeberg.org' }}
