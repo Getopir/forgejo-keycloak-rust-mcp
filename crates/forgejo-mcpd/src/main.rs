@@ -85,6 +85,19 @@ struct Args {
         default_value_t = ForgejoClient::default_request_timeout_seconds()
     )]
     forgejo_request_timeout_seconds: u64,
+    /// Enable only after the Forgejo diffpatch adapter enforces exact SHA CAS.
+    #[arg(
+        long,
+        env = "FORGEJO_MCPD_STRICT_DIFFPATCH_CAS",
+        default_value_t = false
+    )]
+    strict_diffpatch_cas: bool,
+    #[arg(long, env = "FORGEJO_MCPD_MODE_PATCH_BYTES", default_value_t = 96 * 1024 * 1024)]
+    mode_patch_bytes: usize,
+    #[arg(long, env = "FORGEJO_MCPD_COMMIT_FILES", default_value_t = content_staging::DEFAULT_COMMIT_FILES)]
+    commit_files: usize,
+    #[arg(long, env = "FORGEJO_MCPD_COMMIT_SOURCE_BYTES", default_value_t = content_staging::DEFAULT_COMMIT_SOURCE_BYTES)]
+    commit_source_bytes: usize,
     #[arg(long, alias = "ssl", env = "FORGEJO_MCPD_TLS", default_value_t = false)]
     tls: bool,
     #[arg(
@@ -214,6 +227,8 @@ struct ProtectedResourceMetadata {
 
 #[derive(Debug, Serialize)]
 struct Capabilities {
+    /// Availability is checked against the backend, never inferred from its version.
+    structured_commit_modes: &'static str,
     operations: Vec<policy::Operation>,
     disabled_but_planned: Vec<PlannedOperation>,
 }
@@ -401,7 +416,10 @@ async fn main() -> anyhow::Result<()> {
             Duration::from_secs(args.forgejo_connect_timeout_seconds),
             Duration::from_secs(args.forgejo_request_timeout_seconds),
         )
-        .context("failed to configure Forgejo HTTP client")?;
+        .context("failed to configure Forgejo HTTP client")?
+        .with_strict_diffpatch_cas(args.strict_diffpatch_cas)
+        .with_mode_patch_limit(args.mode_patch_bytes)?
+        .with_commit_limits(args.commit_files, args.commit_source_bytes)?;
         let version = client
             .verify_server_version()
             .await
@@ -568,7 +586,12 @@ async fn protected_resource(State(state): State<AppState>) -> Json<ProtectedReso
 }
 
 async fn capabilities(State(state): State<AppState>) -> Json<Capabilities> {
+    let structured_commit_modes = match state.forgejo.as_ref() {
+        Some(client) if client.verify_mode_backend().await.is_ok() => "commit-sha-v1",
+        _ => "unavailable",
+    };
     Json(Capabilities {
+        structured_commit_modes,
         operations: state
             .registry
             .operations()
@@ -690,7 +713,7 @@ async fn json_rpc_handler_for_principal(
         "tools/list" if modern => modern_json_rpc_result(
             id,
             serde_json::json!({
-                "tools": available_mcp_tools(&state, &principal.scopes),
+                "tools": available_mcp_tools(&state, &principal.scopes).await,
                 "ttlMs": MCP_DISCOVERY_TTL_MS,
                 "cacheScope": "private"
             }),
@@ -698,7 +721,7 @@ async fn json_rpc_handler_for_principal(
         "tools/list" => json_rpc_result(
             id,
             serde_json::json!({
-                "tools": available_mcp_tools(&state, &principal.scopes)
+                "tools": available_mcp_tools(&state, &principal.scopes).await
             }),
         ),
         "tools/call" => {
@@ -1006,13 +1029,32 @@ fn operation_available_on_server(operation: &str, version: Option<&str>) -> bool
     operation != "rerun_action_run" || version.is_some_and(forgejo::supports_action_rerun)
 }
 
-fn available_mcp_tools(state: &AppState, scopes: &BTreeSet<String>) -> Vec<serde_json::Value> {
+async fn available_mcp_tools(
+    state: &AppState,
+    scopes: &BTreeSet<String>,
+) -> Vec<serde_json::Value> {
+    let modes_available = match state.forgejo.as_ref() {
+        Some(client) => client.verify_mode_backend().await.is_ok(),
+        None => false,
+    };
     mcp_tool_descriptors(&state.registry, scopes)
         .into_iter()
         .filter(|tool| {
             tool["name"].as_str().is_some_and(|name| {
                 operation_available_on_server(name, state.forgejo_server_version.as_deref())
             })
+        })
+        .map(|mut tool| {
+            if !modes_available && tool["name"] == "commit_repository_files" {
+                if let Some(properties) = tool
+                    .pointer_mut("/inputSchema/properties/body/properties/files/items/properties")
+                    .and_then(serde_json::Value::as_object_mut)
+                {
+                    properties.remove("mode");
+                    properties.remove("expected_prior_mode");
+                }
+            }
+            tool
         })
         .collect()
 }
@@ -1195,6 +1237,8 @@ fn structured_body_schema(operation: &str) -> Option<serde_json::Value> {
                                 "type": "string", "enum": ["create", "update", "delete"]
                             },
                             "path": string(), "sha": string(),
+                            "mode": {"type": "string", "enum": ["100644", "100755", "120000"]},
+                            "expected_prior_mode": {"type": "string", "enum": ["100644", "100755", "120000"]},
                             "staging_id": string(), "content_sha256": string()
                         },
                         "oneOf": [
@@ -2916,23 +2960,45 @@ async fn repository_mutation_response(
                     &ContentStagingError::NotConfigured.to_string(),
                 );
             };
-            let resolved = match manifest.inspect_staged_files(store, &target) {
+            let resolved = match manifest.inspect_staged_files_limited(
+                store,
+                &target,
+                access.forgejo.commit_limits().0,
+                access.forgejo.commit_limits().1,
+            ) {
                 Ok(resolved) => resolved,
                 Err(err) => {
+                    let budget = matches!(err, ContentStagingError::BatchBudgetExceeded { .. });
                     audit_decision(
                         request_id,
                         &principal,
                         Some(&access.mapping),
                         &body,
                         &decision,
-                        AuditDecision::Deny,
+                        if budget {
+                            AuditDecision::DownstreamFailure
+                        } else {
+                            AuditDecision::Deny
+                        },
                         None,
                     );
-                    return error_response(StatusCode::FORBIDDEN, request_id, &err.to_string());
+                    return error_response(
+                        if budget {
+                            StatusCode::PAYLOAD_TOO_LARGE
+                        } else {
+                            StatusCode::FORBIDDEN
+                        },
+                        request_id,
+                        &err.to_string(),
+                    );
                 }
             };
-            let options = manifest.to_change_files_options(&resolved);
-            let readback = match manifest.readback_expectation(&resolved) {
+            let options = manifest.into_change_files_options(resolved);
+            let readback = match forgejo::ChangeFilesReadbackExpectation::from_options(
+                manifest.sha.clone(),
+                manifest.message.clone(),
+                &options,
+            ) {
                 Ok(readback) => readback,
                 Err(err) => {
                     audit_decision(
@@ -8046,6 +8112,15 @@ mod tests {
             commit["properties"]["body"]["properties"]["files"]["type"],
             "array"
         );
+        for key in ["mode", "expected_prior_mode"] {
+            let field =
+                &commit["properties"]["body"]["properties"]["files"]["items"]["properties"][key];
+            assert_eq!(field["type"], "string");
+            assert_eq!(
+                field["enum"],
+                serde_json::json!(["100644", "100755", "120000"])
+            );
+        }
         let file_variants = &commit["properties"]["body"]["properties"]["files"]["items"]["oneOf"];
         assert_eq!(
             file_variants[1]["required"],

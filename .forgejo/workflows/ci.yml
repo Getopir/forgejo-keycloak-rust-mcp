@@ -63,6 +63,14 @@ jobs:
         run: gitleaks git --redact --no-banner .
       - name: Validate artifact finalization proxy routing
         run: python3 tools/test_nginx_forgejo_locations.py -v
+      - name: Verify pinned Forgejo CAS source adaptation
+        run: |
+          set -eu
+          adapter_archive="$(mktemp /tmp/forgejo-cas-source.XXXXXX)"
+          trap 'rm -f "$adapter_archive"' EXIT
+          archive_url="$(python3 -c 'import json; print(json.load(open("deploy/forgejo-mode-cas/source.lock.json"))["url"])')"
+          curl --fail --location --silent --show-error --max-time 120 "$archive_url" --output "$adapter_archive"
+          PYTHONDONTWRITEBYTECODE=1 python3 deploy/forgejo-mode-cas/verify.py --archive "$adapter_archive"
       - name: Format
         run: cargo fmt --check
       - name: Check

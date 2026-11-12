@@ -1,0 +1,22 @@
+<!-- SPDX-FileCopyrightText: 2026 GetOPIR contributors -->
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+
+# Forgejo mode-preserving publication backend
+
+This adapter adds an authenticated `/diffpatch-cas` route to the hash-pinned Forgejo source in `source.lock.json`. It preserves Forgejo repository permissions, archive and quota checks, receive hooks, and commit creation. The route requires a complete expected commit and atomically compares the destination reference when Git receives the commit. Creating a new branch requires that destination to remain absent.
+
+The ordinary upstream route is not a compatibility fallback. A stock or rolled-back backend has no `/diffpatch-cas` route and cannot perform these writes. The `X-Forgejo-Diffpatch-CAS: commit-sha-v1` response header advertises support; the unique route and reference lease enforce it. The backend reports its real build version.
+
+## Build and acceptance
+
+Download the source archive named in `source.lock.json` into this directory as `forgejo-v17.0.1.tar.gz`. The archive is intentionally excluded from source control. The preparation and verification scripts require Python 3.12 or newer. `prepare.py` verifies the archive digest and every changed upstream file before writing reviewed replacements into a new directory. `verify.py --archive forgejo-v17.0.1.tar.gz` also corrupts the last checked source input and verifies rejection leaves every source file unchanged. CI runs this gate. An upstream change fails preparation until the source and adapter are reviewed together.
+
+Build with the Dockerfile and an explicit `forgejo-runtime` named build context containing the approved runtime image. Record the runtime image digest, source archive digest, adapter input hashes and resulting image digest. The builder needs Git, Bash, Python, the frontend toolchain and the pinned Go image; Bash is required by Forgejo receive hooks. Bound build memory, CPU and duration externally. The Dockerfile runs the expected-reference regression tests before compiling the server; a failed test prevents creation of the runtime image.
+
+Run the resulting image in an isolated, loopback-bound fixture with private temporary storage, an independent test identity, SQLite and outbound mail disabled. Acceptance must verify executable and symlink modes, exact binary bytes, mode-only changes, file type replacement, exact parent and changed paths, stale-commit refusal, and concurrent existing/new-branch requests with exactly one winner. Also test an unpatched image: the CAS route must return 404 without changing the repository. Retain the structured acceptance receipt and remove only the owned fixture resources.
+
+## Promotion and future updates
+
+Keep `FORGEJO_MCPD_STRICT_DIFFPATCH_CAS=false` until the candidate backend passes isolated acceptance. Promote reviewed source and its identified image through the normal delivery process, back up the deployment, and verify the real version and capability header after the externally coordinated restart. Enable the gateway capability only after those checks, then publish and read back a governed fixture commit through MCP.
+
+For every future backend image, repeat source preparation, the Git reference tests and isolated API acceptance before promotion. For every gateway update, verify its CAS-only route, mode-aware schema, byte-preserving patch output and actual-tree receipt. Never replace acceptance with a copied version string or enable fallback to the ordinary patch route. A missing capability leaves mode publication unavailable while ordinary compatible publication remains usable.

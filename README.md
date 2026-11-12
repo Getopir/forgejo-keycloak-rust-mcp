@@ -64,6 +64,8 @@ This project does not copy or translate GPL implementation code from other Forge
 
 ## Current Scope
 
+Structured staged commits can preserve regular, executable, and symlink modes through a separately verified strict-CAS backend. Mode support requires a fresh backend capability check and a deployment canary; unpatched backend updates fail closed for mode writes. Ordinary publication stays compatible. See the [mode-aware publication reference](docs/mcp-functions.md) and [configuration](docs/configuration.md).
+
 The `4.7.0` candidate adds `rerun_action_run` for one same-event CI rerun under existing repository-write authority. It verifies the exact run, terminal state and real job attempts before one POST, and reports acceptance or an explicit non-replayable uncertain outcome. Forgejo 16 keeps its previous operations; rerun is available only on the reviewed Forgejo 17 line. See the [rerun reference](docs/mcp-functions.md#same-event-action-run-rerun) and [release notes](docs/release-notes/4.7.0.md).
 
 `4.6.1` clarifies CI diagnostic identifiers and returns actionable lookup guidance for missing or mismatched runs. See the [patch details](docs/release-notes/4.6.1.md).

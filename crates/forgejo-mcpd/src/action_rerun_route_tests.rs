@@ -205,14 +205,19 @@ async fn rerun_on_16_is_hidden_from_discovery_and_refused_before_post_even_when_
             .collect::<BTreeSet<_>>()
     };
     let all = names(mcp_tool_descriptors(&fixture.state.registry, &scopes));
-    let on_16 = names(super::available_mcp_tools(&fixture.state, &scopes));
+    let available = super::available_mcp_tools(&fixture.state, &scopes).await;
+    let commit = available.iter().find(|tool| tool["name"] == "commit_repository_files").unwrap();
+    let fields = &commit["inputSchema"]["properties"]["body"]["properties"]["files"]["items"]["properties"];
+    assert!(fields.get("mode").is_none());
+    assert!(fields.get("expected_prior_mode").is_none());
+    let on_16 = names(available);
     assert_eq!(
         all.difference(&on_16).cloned().collect::<Vec<_>>(),
         vec!["rerun_action_run"]
     );
     fixture.state.forgejo_server_version = Some("17.0.1+gitea-1.22.0".to_string());
     assert_eq!(
-        names(super::available_mcp_tools(&fixture.state, &scopes)),
+        names(super::available_mcp_tools(&fixture.state, &scopes).await),
         all
     );
     let (_, bytes, requests, _, _) = fixture

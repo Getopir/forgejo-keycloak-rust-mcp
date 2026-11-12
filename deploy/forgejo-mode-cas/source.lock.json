@@ -1,0 +1,13 @@
+{
+  "version": "17.0.1",
+  "url": "https://codeberg.org/forgejo/forgejo/archive/v17.0.1.tar.gz",
+  "sha256": "1fd4d883b90d3c5ee273943eec4f2484ea6a70dcc53ba0e25e6334d15028c426",
+  "files": {
+    "routers/api/v1/api.go": "889589a7824613c3e55e4878e6002ef8429e69a1be2e2492dc1c97b3aac55e3a",
+    "routers/api/v1/repo/patch.go": "7cb49418ac7a9c81a7bcd5653b1445b14f67aa2f87722627d9c0673225707566",
+    "routers/api/v1/misc/version.go": "478bd137f67e29a045e6b8ff55073d4d473028f1d6e6889cec1cff81af8046b0",
+    "services/repository/files/patch.go": "0090f08efb7cb15e48dc75a79e2071fd7b1032dd6d8a6fa03d70325c18913165",
+    "services/repository/files/temp_repo.go": "fdc8eebcbc25f05905beebf031433978652c9322f8c1fdaa6d38c0130fcccb5c",
+    "modules/git/repo.go": "837267a848be06321f2d2a2c9809314f464703b2bb5acc9a71442328d413106d"
+  }
+}

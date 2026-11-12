@@ -124,6 +124,11 @@ count grows. These
 calls create commits directly on Forgejo, so there is no separate REST `push`
 step.
 
+
+Mode-aware publication adds `mode` and `expected_prior_mode` to structured file entries; accepted modes are `100644`, `100755`, and `120000`. Annotate every entry in a mode-aware batch: creates require `mode`, updates require both modes, and deletes require `expected_prior_mode`. Symlinks stage their relative target bytes, never the target file. Targets escaping the repository, link chains, writes through symlink ancestors, and submodules are refused. Legacy manifests retain the existing `/contents` path.
+
+Mode-aware batches require `FORGEJO_MCPD_STRICT_DIFFPATCH_CAS=true` and a fresh `X-Forgejo-Diffpatch-CAS: commit-sha-v1` response from `/api/v1/version`, including a second check immediately before writing. Enable this only after a durable deployment canary verifies exact-head and atomic-ref CAS, binary bytes, and Git modes, binding its receipt to the backend image and gateway revision. A Forgejo update without the capability disables modes automatically while ordinary operations remain available. `/capabilities` reports `structured_commit_modes: "commit-sha-v1"` only when available; `tools/list` otherwise omits the mode fields. The caller cannot supply patch text: the gateway constructs Git binary literals from hash-bound staging, uses the reviewed CAS-only `/diffpatch-cas` adapter (ordinary `/diffpatch` is never used for mode writes), and checks the exact single parent, affected paths, blob IDs, and modes before returning `commit.commit_sha` and `commit.tree_sha`. Ambiguous outcomes are inspected without reposting. `FORGEJO_MCPD_MODE_PATCH_BYTES` bounds generated patch and tree-inventory memory (default 100663296 bytes, accepted range 1024 through 536870912); the configured Forgejo request timeout bounds the complete operation.
+
 The staging body may set `content_encoding` to `gzip`; in that case `content` is the base64 form of gzip bytes, while `content_sha256` and the returned byte length describe the decompressed file. Identity and gzip staging both enforce an 8 MiB decoded limit.
 
 Phase 2 baseline tools:
@@ -238,3 +243,5 @@ so serialize submissions under one repair owner. Preserve user Stops and
 supersession; never automatically rerun every old cancelled job. Existing
 Actions bounds and credential-safe transport apply. See the
 [complete reference](../mcp-functions.md#same-event-action-run-rerun).
+
+Commit staging has configurable preflight budgets: `FORGEJO_MCPD_COMMIT_FILES` defaults to 20000 files (maximum 100000), and `FORGEJO_MCPD_COMMIT_SOURCE_BYTES` defaults to 268435456 decoded source bytes (maximum 1073741824). Every staged record is checked before file contents are loaded; gzip does not reduce the charged decoded size. Budget failures return HTTP 413 without an upstream mutation. Tree reads validate complete paginated inventories and cache them per immutable tree; final deletion checks require proven absence and never treat request failures as deletion success.
