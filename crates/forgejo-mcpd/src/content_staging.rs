@@ -382,12 +382,12 @@ impl ContentStagingStore {
             if record.content_sha256 != content_sha256.trim().to_ascii_lowercase() {
                 return Err(ContentStagingError::HashMismatch);
             }
-            total_bytes = total_bytes.checked_add(record.byte_length).ok_or_else(|| {
+            total_bytes = total_bytes.checked_add(record.byte_length).ok_or(
                 ContentStagingError::BatchBudgetExceeded {
                     resource: "source bytes",
                     limit: max_bytes,
-                }
-            })?;
+                },
+            )?;
             if total_bytes > max_bytes || record.byte_length > MAX_STAGED_CONTENT_BYTES {
                 return Err(ContentStagingError::BatchBudgetExceeded {
                     resource: "source bytes",

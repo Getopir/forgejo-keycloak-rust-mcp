@@ -184,7 +184,7 @@ fn append_patch(
         out.push_str(&literal(bytes)?);
     }
     if out.len() > limit {
-        return Err(ForgejoError::ResponseTooLarge { limit: limit });
+        return Err(ForgejoError::ResponseTooLarge { limit });
     }
     Ok(())
 }

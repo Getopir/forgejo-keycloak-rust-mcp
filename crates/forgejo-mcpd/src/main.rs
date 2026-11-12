@@ -1045,14 +1045,14 @@ async fn available_mcp_tools(
             })
         })
         .map(|mut tool| {
-            if !modes_available && tool["name"] == "commit_repository_files" {
-                if let Some(properties) = tool
+            if !modes_available
+                && tool["name"] == "commit_repository_files"
+                && let Some(properties) = tool
                     .pointer_mut("/inputSchema/properties/body/properties/files/items/properties")
                     .and_then(serde_json::Value::as_object_mut)
-                {
-                    properties.remove("mode");
-                    properties.remove("expected_prior_mode");
-                }
+            {
+                properties.remove("mode");
+                properties.remove("expected_prior_mode");
             }
             tool
         })
@@ -2993,7 +2993,7 @@ async fn repository_mutation_response(
                     );
                 }
             };
-            let options = manifest.into_change_files_options(resolved);
+            let options = manifest.build_change_files_options(resolved);
             let readback = match forgejo::ChangeFilesReadbackExpectation::from_options(
                 manifest.sha.clone(),
                 manifest.message.clone(),

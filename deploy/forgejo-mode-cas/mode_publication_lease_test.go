@@ -72,3 +72,11 @@ func TestModePublicationExpectedRef(t *testing.T) {
 		t.Fatal("new branch changed after refused publication")
 	}
 }
+
+func TestModePublicationExpectedRefTypeChangeStatus(t *testing.T) {
+	status := NewCommitFileStatus()
+	parseCommitFileStatus(status, strings.NewReader("M\x00executable\x00T\x00link\x00"))
+	if strings.Join(status.Modified, ",") != "executable,link" || len(status.Added) != 0 || len(status.Removed) != 0 {
+		t.Fatalf("mode and file-type changes must both be reported as modified: %+v", status)
+	}
+}

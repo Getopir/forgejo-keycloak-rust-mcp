@@ -7,6 +7,8 @@ This adapter adds an authenticated `/diffpatch-cas` route to the hash-pinned For
 
 The ordinary upstream route is not a compatibility fallback. A stock or rolled-back backend has no `/diffpatch-cas` route and cannot perform these writes. The `X-Forgejo-Diffpatch-CAS: commit-sha-v1` response header advertises support; the unique route and reference lease enforce it. The backend reports its real build version.
 
+Readback returns the actual tree object ID from the tree API and includes file-type changes in the commit's modified-file list. Acceptance independently reconstructs the complete root tree digest and compares the exact changed paths, modes and blob bytes; a commit ID presented as a tree ID or an omitted type change fails acceptance.
+
 ## Build and acceptance
 
 Download the source archive named in `source.lock.json` into this directory as `forgejo-v17.0.1.tar.gz`. The archive is intentionally excluded from source control. The preparation and verification scripts require Python 3.12 or newer. `prepare.py` verifies the archive digest and every changed upstream file before writing reviewed replacements into a new directory. `verify.py --archive forgejo-v17.0.1.tar.gz` also corrupts the last checked source input and verifies rejection leaves every source file unchanged. CI runs this gate. An upstream change fails preparation until the source and adapter are reviewed together.

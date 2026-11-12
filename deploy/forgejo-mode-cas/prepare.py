@@ -73,6 +73,12 @@ func ApplyDiffPatchCAS(ctx *context.APIContext) {
     sources[name] = replace_once(sources[name], 'if strings.Contains(stderr, "non-fast-forward") {',
         'leaseRefRace := opts.ExpectedRemoteCommit != nil && strings.Contains(stderr, "cannot lock ref \'"+expectedDestination+"\':") && (strings.Contains(stderr, "but expected") || strings.Contains(stderr, "reference already exists"))\n\t\tif strings.Contains(stderr, "non-fast-forward") || strings.Contains(stderr, "stale info") || leaseRefRace {')
 
+    name = "services/repository/files/tree.go"
+    sources[name] = replace_once(sources[name], "tree.SHA = gitTree.ResolvedID.String()", "tree.SHA = gitTree.ID.String()")
+
+    name = "modules/git/commit.go"
+    sources[name] = replace_once(sources[name], "\t\tcase 'M':", "\t\tcase 'M', 'T':")
+
     for name, source in sources.items():
         (root / name).write_text(source, encoding="utf-8", newline="\n")
     return {name: hashlib.sha256(source.encode()).hexdigest() for name, source in sources.items()}

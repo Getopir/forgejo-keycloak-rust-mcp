@@ -206,8 +206,14 @@ class Probe:
         require(status == 200 and data["sha"] == commit, "commit_readback_failed")
         require([row["sha"] for row in data["parents"]] == [parent], "commit_parent_mismatch")
         require(data["commit"]["message"].strip() == message, "commit_message_mismatch")
-        require(sorted(row["filename"] for row in data["files"]) == sorted(changes), "changed_paths_mismatch")
+        if sorted(row["filename"] for row in data["files"]) != sorted(changes):
+            raise Failure("changed_paths_mismatch:" + json.dumps({"expected": sorted(changes), "actual": data["files"]}, sort_keys=True)[:1600])
         tree, inventory = self.entries(data["commit"]["tree"]["sha"])
+        ordered = sorted(inventory.items(), key=lambda item: (item[0] + ("/" if item[1]["type"] == "tree" else "")).encode())
+        encoded = b"".join(entry["mode"].lstrip("0").encode() + b" " + path.encode() + b"\0" + bytes.fromhex(sha(entry["sha"]))
+                           for path, entry in ordered)
+        computed_tree = hashlib.sha1(b"tree " + str(len(encoded)).encode() + b"\0" + encoded).hexdigest()
+        require(tree == computed_tree, "root_tree_oid_mismatch")
         for path, (mode, expected) in changes.items():
             entry = inventory.get(path, {})
             require(entry.get("mode") == mode and entry.get("sha") == oid(expected), "mode_or_blob_mismatch")

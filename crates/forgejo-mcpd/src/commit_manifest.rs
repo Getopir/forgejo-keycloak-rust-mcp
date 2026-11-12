@@ -235,7 +235,7 @@ impl RepositoryCommitManifest {
         store.purge_batch(&refs)
     }
 
-    pub fn into_change_files_options(
+    pub fn build_change_files_options(
         &self,
         resolved: Vec<ResolvedCommitFile>,
     ) -> ChangeFilesOptions {
