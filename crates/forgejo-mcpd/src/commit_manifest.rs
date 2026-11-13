@@ -7,6 +7,10 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct CommitFileEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_prior_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
     pub operation: String,
     pub path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -64,12 +68,27 @@ impl RepositoryCommitManifest {
         {
             return Err(ForgejoError::InvalidCommitManifest);
         }
+        let mode_aware = self
+            .files
+            .iter()
+            .any(|entry| entry.mode.is_some() || entry.expected_prior_mode.is_some());
+        let mut paths = std::collections::BTreeSet::new();
         for entry in &self.files {
+            if !paths.insert(&entry.path) {
+                return Err(ForgejoError::InvalidCommitManifest);
+            }
+            crate::forgejo::mode_publication::validate_modes(
+                &entry.operation,
+                entry.expected_prior_mode.as_deref(),
+                entry.mode.as_deref(),
+                mode_aware,
+            )?;
             entry.validate()?;
         }
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn inspect_staged_files(
         &self,
         store: &ContentStagingStore,
@@ -78,6 +97,26 @@ impl RepositoryCommitManifest {
         // Resolve every staged entry with a single ledger pass. `find_latest_many`
         // scans the whole append-only metadata file, so resolving per file made a
         // large manifest take thousands of full scans.
+        self.inspect_staged_files_limited(
+            store,
+            repository,
+            crate::content_staging::DEFAULT_COMMIT_FILES,
+            crate::content_staging::DEFAULT_COMMIT_SOURCE_BYTES,
+        )
+    }
+    pub fn inspect_staged_files_limited(
+        &self,
+        store: &ContentStagingStore,
+        repository: &RepositoryTarget,
+        max_files: usize,
+        max_bytes: usize,
+    ) -> Result<Vec<ResolvedCommitFile>, ContentStagingError> {
+        if self.files.len() > max_files {
+            return Err(ContentStagingError::BatchBudgetExceeded {
+                resource: "file count",
+                limit: max_files,
+            });
+        }
         let mut requests = Vec::new();
         for entry in &self.files {
             if !entry.is_staged() {
@@ -107,7 +146,9 @@ impl RepositoryCommitManifest {
                 )
             })
             .collect::<Vec<_>>();
-        let mut resolved = store.inspect_batch(&refs)?.into_iter();
+        let mut resolved = store
+            .inspect_batch_limited(&refs, max_files, max_bytes)?
+            .into_iter();
         let mut operations = Vec::with_capacity(self.files.len());
         for entry in &self.files {
             let operation = match entry.operation.as_str() {
@@ -117,6 +158,8 @@ impl RepositoryCommitManifest {
                     sha: entry.sha.clone(),
                     content: None,
                     from_path: None,
+                    expected_prior_mode: entry.expected_prior_mode.clone(),
+                    mode: entry.mode.clone(),
                 },
                 "create" | "update" => {
                     let inspected = resolved.next().ok_or(ContentStagingError::NotFound)?;
@@ -126,6 +169,8 @@ impl RepositoryCommitManifest {
                         sha: entry.sha.clone(),
                         content: Some(inspected.content_base64),
                         from_path: None,
+                        expected_prior_mode: entry.expected_prior_mode.clone(),
+                        mode: entry.mode.clone(),
                     }
                 }
                 _ => {
@@ -190,6 +235,20 @@ impl RepositoryCommitManifest {
         store.purge_batch(&refs)
     }
 
+    pub fn build_change_files_options(
+        &self,
+        resolved: Vec<ResolvedCommitFile>,
+    ) -> ChangeFilesOptions {
+        ChangeFilesOptions {
+            branch: Some(self.branch.clone()),
+            new_branch: self.new_branch.clone(),
+            message: Some(self.message.clone()),
+            signoff: self.signoff,
+            files: resolved.into_iter().map(|entry| entry.operation).collect(),
+        }
+    }
+
+    #[cfg(test)]
     pub fn to_change_files_options(&self, resolved: &[ResolvedCommitFile]) -> ChangeFilesOptions {
         ChangeFilesOptions {
             branch: Some(self.branch.clone()),
@@ -201,18 +260,6 @@ impl RepositoryCommitManifest {
                 .map(|entry| entry.operation.clone())
                 .collect(),
         }
-    }
-
-    pub fn readback_expectation(
-        &self,
-        resolved: &[ResolvedCommitFile],
-    ) -> Result<crate::forgejo::ChangeFilesReadbackExpectation, ForgejoError> {
-        let options = self.to_change_files_options(resolved);
-        crate::forgejo::ChangeFilesReadbackExpectation::from_options(
-            self.sha.clone(),
-            self.message.clone(),
-            &options,
-        )
     }
 }
 
@@ -366,6 +413,8 @@ mod tests {
             sha: "abc123".to_string(),
             message: "update".to_string(),
             files: vec![CommitFileEntry {
+                expected_prior_mode: None,
+                mode: None,
                 operation: "delete".to_string(),
                 path: "README.md".to_string(),
                 sha: Some("deadbeef".to_string()),
@@ -396,6 +445,8 @@ mod tests {
             sha: "base123".to_string(),
             message: "add readme".to_string(),
             files: vec![CommitFileEntry {
+                expected_prior_mode: None,
+                mode: None,
                 operation: "create".to_string(),
                 path: "docs/readme.md".to_string(),
                 sha: None,
@@ -435,6 +486,8 @@ mod tests {
                 format!("payload-{index}").as_bytes(),
             );
             files.push(CommitFileEntry {
+                expected_prior_mode: None,
+                mode: None,
                 operation: "create".to_string(),
                 path,
                 sha: None,

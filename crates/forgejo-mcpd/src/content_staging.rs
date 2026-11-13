@@ -13,6 +13,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
+pub const DEFAULT_COMMIT_FILES: usize = 20_000;
+pub const DEFAULT_COMMIT_SOURCE_BYTES: usize = 256 * 1024 * 1024;
 pub const MAX_STAGED_CONTENT_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
@@ -69,6 +71,11 @@ pub struct ResolvedStagedContent {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ContentStagingError {
+    #[error("commit {resource} exceeds the configured {limit} limit")]
+    BatchBudgetExceeded {
+        resource: &'static str,
+        limit: usize,
+    },
     #[error("content staging store is not configured")]
     NotConfigured,
     #[error("staging target is required")]
@@ -333,10 +340,18 @@ impl ContentStagingStore {
     /// `find_latest_many` reads staging.jsonl from the beginning, so resolving per
     /// file turns a multi-thousand-file commit into thousands of full scans. This
     /// performs the same validation as `inspect`, in the same order, for a batch.
-    pub fn inspect_batch(
+    pub fn inspect_batch_limited(
         &self,
         entries: &[(&str, &str, &str)],
+        max_files: usize,
+        max_bytes: usize,
     ) -> Result<Vec<ResolvedStagedContent>, ContentStagingError> {
+        if entries.len() > max_files {
+            return Err(ContentStagingError::BatchBudgetExceeded {
+                resource: "file count",
+                limit: max_files,
+            });
+        }
         if entries.is_empty() {
             return Ok(Vec::new());
         }
@@ -351,7 +366,8 @@ impl ContentStagingStore {
             parsed.push(staging_id);
         }
         let latest = self.find_latest_many(&ids)?;
-        let mut resolved = Vec::with_capacity(entries.len());
+        let mut records = Vec::with_capacity(entries.len());
+        let mut total_bytes = 0usize;
         for ((_, target, content_sha256), staging_id) in entries.iter().zip(parsed) {
             let record = latest
                 .get(&staging_id)
@@ -366,8 +382,37 @@ impl ContentStagingStore {
             if record.content_sha256 != content_sha256.trim().to_ascii_lowercase() {
                 return Err(ContentStagingError::HashMismatch);
             }
-            let bytes = std::fs::read(self.blob_path(staging_id))
-                .map_err(|err| ContentStagingError::Io(err.to_string()))?;
+            total_bytes = total_bytes.checked_add(record.byte_length).ok_or(
+                ContentStagingError::BatchBudgetExceeded {
+                    resource: "source bytes",
+                    limit: max_bytes,
+                },
+            )?;
+            if total_bytes > max_bytes || record.byte_length > MAX_STAGED_CONTENT_BYTES {
+                return Err(ContentStagingError::BatchBudgetExceeded {
+                    resource: "source bytes",
+                    limit: max_bytes,
+                });
+            }
+            let size = std::fs::metadata(self.blob_path(staging_id))
+                .map_err(|error| ContentStagingError::Io(error.to_string()))?
+                .len();
+            if size != record.byte_length as u64 {
+                return Err(ContentStagingError::ContentHashMismatch);
+            }
+            records.push(record);
+        }
+        let mut resolved = Vec::with_capacity(records.len());
+        for record in records {
+            let mut bytes = Vec::with_capacity(record.byte_length);
+            File::open(self.blob_path(record.staging_id))
+                .map_err(|error| ContentStagingError::Io(error.to_string()))?
+                .take(record.byte_length as u64 + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|error| ContentStagingError::Io(error.to_string()))?;
+            if bytes.len() != record.byte_length {
+                return Err(ContentStagingError::ContentHashMismatch);
+            }
             if sha256_hex(&bytes) != record.content_sha256 {
                 return Err(ContentStagingError::ContentHashMismatch);
             }
@@ -1094,5 +1139,74 @@ mod tests {
             WRITERS
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn batch_limits_preflight_decoded_lengths_before_loading_any_content() {
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("staging-budget-{}", Uuid::now_v7()));
+        let _cleanup = Cleanup(dir.clone());
+        let store = ContentStagingStore::new(dir);
+        let first = store
+            .stage(
+                "owner/repo:first",
+                &base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b"same"),
+                None,
+                &principal("executor"),
+                &mapping("executor-user"),
+            )
+            .unwrap();
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(&vec![b'a'; 10_000]).unwrap();
+        let compressed = encoder.finish().unwrap();
+        assert!(compressed.len() < 100);
+        let second = store
+            .stage_encoded(
+                "owner/repo:second",
+                &base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &compressed),
+                Some("gzip"),
+                None,
+                &principal("executor"),
+                &mapping("executor-user"),
+            )
+            .unwrap();
+        let first_id = first.staging_id.to_string();
+        let second_id = second.staging_id.to_string();
+        let entries = [
+            (
+                first_id.as_str(),
+                "owner/repo:first",
+                first.content_sha256.as_str(),
+            ),
+            (
+                second_id.as_str(),
+                "owner/repo:second",
+                second.content_sha256.as_str(),
+            ),
+        ];
+        // A content read would fail this hash. Budget rejection must precede it.
+        std::fs::write(store.blob_path(first.staging_id), b"evil").unwrap();
+        assert!(matches!(
+            store.inspect_batch_limited(&entries, 1, 20_000),
+            Err(ContentStagingError::BatchBudgetExceeded {
+                resource: "file count",
+                ..
+            })
+        ));
+        assert!(matches!(
+            store.inspect_batch_limited(&entries, 2, 4096),
+            Err(ContentStagingError::BatchBudgetExceeded {
+                resource: "source bytes",
+                ..
+            })
+        ));
+        assert!(matches!(
+            store.inspect_batch_limited(&entries, 2, 20_000),
+            Err(ContentStagingError::ContentHashMismatch)
+        ));
     }
 }

@@ -1,0 +1,7 @@
+# SPDX-FileCopyrightText: 2026 GetOPIR contributors
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# Immutable false positive: the public upstream SHA-256 pin for routers/api/v1/api.go.
+# Verified against the pinned Forgejo v17.0.1 source archive; no credential is present.
+# Scope is exactly this historical commit, file, rule and line; future findings remain scanned.
+ac6c3ebaee5b9dd4f933076018296d9b5e3d8352:deploy/forgejo-mode-cas/source.lock.json:generic-api-key:6

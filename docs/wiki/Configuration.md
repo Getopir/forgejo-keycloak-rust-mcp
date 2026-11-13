@@ -1,5 +1,7 @@
 # Configuration
 
+`FORGEJO_MCPD_STRICT_DIFFPATCH_CAS` defaults to `false`. Enable it only after a durable canary receipt binds the reviewed backend image and gateway revision to exact-parent, atomic-ref-CAS, binary-byte and mode roundtrips. Every mode write also requires a fresh `/api/v1/version` response header `X-Forgejo-Diffpatch-CAS: commit-sha-v1`; a flag alone is insufficient. `FORGEJO_MCPD_MODE_PATCH_BYTES` defaults to 100663296 bytes and accepts 1024 through 536870912, bounding generated binary patches and cached tree metadata. Mode writes share the configured whole-operation Forgejo request timeout. No arbitrary patch, author identity, administrator endpoint, or alternate credential is exposed.
+
 Repository PR queue admission is configured with `FORGEJO_MCPD_PR_QUEUE_LIMITS=example/project=5` and `FORGEJO_MCPD_PR_QUEUE_DIR` (or `--pr-queue-limit` and `--pr-queue-dir`). All automated create/reopen writers must use the same guarded version, persistent store and repository limits. Open drafts and unresolved attempts count toward capacity. Busy/full queues return `409`, storage failures fail closed, and dry runs do not reserve a slot. Direct Forgejo API/UI writers are not protected by this gateway lock. The [queue guide](https://codeberg.org/GetOpir/forgejo-keycloak-rust-mcp/src/branch/main/docs/pr-queue-admission.md) defines receipts, failure behavior and independently reviewed operator recovery; unresolved attempts never expire automatically.
 
 Configure the daemon with these values:
@@ -83,3 +85,5 @@ Same-event reruns reuse the configured Actions input/output byte limits, maximum
 job count and whole-operation timeout. These bounds cover request proof, both
 fresh run/job observations and the result envelope. No new limit or approval
 setting is introduced. See the [rerun reference](../mcp-functions.md#same-event-action-run-rerun).
+
+Commit staging has configurable preflight budgets: `FORGEJO_MCPD_COMMIT_FILES` defaults to 20000 files (maximum 100000), and `FORGEJO_MCPD_COMMIT_SOURCE_BYTES` defaults to 268435456 decoded source bytes (maximum 1073741824). Every staged record is checked before file contents are loaded; gzip does not reduce the charged decoded size. Budget failures return HTTP 413 without an upstream mutation. Tree reads validate complete paginated inventories and cache them per immutable tree; final deletion checks require proven absence and never treat request failures as deletion success.

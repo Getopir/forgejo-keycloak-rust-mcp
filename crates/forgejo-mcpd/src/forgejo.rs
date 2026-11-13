@@ -19,6 +19,8 @@ pub use workflow_dispatch::{
 
 #[path = "action_rerun.rs"]
 mod action_rerun;
+#[path = "mode_publication.rs"]
+pub(crate) mod mode_publication;
 pub use action_rerun::{ActionRerunError, ActionRerunOutcome, ActionRerunRequest};
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -30,6 +32,10 @@ pub struct ForgejoClient {
     base_url: String,
     http: reqwest::Client,
     artifact_http: reqwest::Client,
+    strict_diffpatch_cas: bool,
+    mode_patch_limit: usize,
+    commit_files_limit: usize,
+    commit_source_limit: usize,
     request_timeout: Duration,
 }
 
@@ -99,6 +105,10 @@ pub struct RepositoryFileWriteSummary {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ChangeFileOperation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_prior_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
     pub operation: String,
     pub path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -113,6 +123,7 @@ pub struct ChangeFileOperation {
 pub struct ChangeFilesBlobExpectation {
     pub path: String,
     pub blob_sha: String,
+    pub mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -152,6 +163,7 @@ impl ChangeFilesReadbackExpectation {
                     blobs.push(ChangeFilesBlobExpectation {
                         path: file.path.clone(),
                         blob_sha: git_blob_oid(&bytes),
+                        mode: file.mode.clone(),
                     });
                 }
                 "delete" => deleted_paths.push(file.path.clone()),
@@ -185,6 +197,8 @@ pub struct ChangeFilesOptions {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RepositoryCommitSummary {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tree_sha: Option<String>,
     pub repository_uri: String,
     pub branch: Option<String>,
     pub new_branch: Option<String>,
@@ -254,12 +268,9 @@ struct ForgejoShaRef {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-struct ForgejoGitTreeResponse {
-    tree: Vec<ForgejoGitTreeEntry>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
 struct ForgejoGitTreeEntry {
+    #[serde(default)]
+    mode: Option<String>,
     path: String,
     sha: String,
     #[serde(rename = "type")]
@@ -1275,6 +1286,8 @@ pub enum ForgejoError {
         "repository commit manifest must bind branch, base sha, message, and staged file entries"
     )]
     InvalidCommitManifest,
+    #[error("mode publication capability unavailable: {reason}")]
+    ModePublicationUnavailable { reason: &'static str },
     #[error("repository update body must contain at least one supported bounded field")]
     InvalidRepositoryUpdate,
     #[error(
@@ -1378,6 +1391,10 @@ impl ForgejoClient {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             http,
             artifact_http,
+            strict_diffpatch_cas: false,
+            mode_patch_limit: 96 * 1024 * 1024,
+            commit_files_limit: crate::content_staging::DEFAULT_COMMIT_FILES,
+            commit_source_limit: crate::content_staging::DEFAULT_COMMIT_SOURCE_BYTES,
             request_timeout,
         })
     }
@@ -1650,6 +1667,20 @@ impl ForgejoClient {
         if options.files.is_empty() {
             return Err(ForgejoError::InvalidCommitManifest);
         }
+        if options
+            .files
+            .iter()
+            .any(|file| file.mode.is_some() || file.expected_prior_mode.is_some())
+        {
+            return self
+                .change_repository_modes(
+                    token,
+                    target,
+                    options,
+                    readback.ok_or(ForgejoError::InvalidCommitManifest)?,
+                )
+                .await;
+        }
         let url = format!(
             "{}/api/v1/repos/{}/{}/contents",
             self.base_url, target.owner, target.repo
@@ -1698,6 +1729,7 @@ impl ForgejoClient {
         };
         Ok((
             RepositoryCommitSummary {
+                tree_sha: None,
                 repository_uri: target.resource_uri(),
                 branch: options.branch.clone(),
                 new_branch: options.new_branch.clone(),
@@ -3681,7 +3713,15 @@ impl ForgejoClient {
                 token,
                 url,
                 &query,
-                Self::MAX_STATUS_RESPONSE_BYTES,
+                if options
+                    .files
+                    .iter()
+                    .any(|file| file.mode.is_some() || file.expected_prior_mode.is_some())
+                {
+                    self.mode_patch_limit
+                } else {
+                    Self::MAX_STATUS_RESPONSE_BYTES
+                },
             )
             .await?;
         if !commit_message_matches(&expectation.message, &commit.commit.message) {
@@ -3692,11 +3732,7 @@ impl ForgejoClient {
             ));
         }
         let base_sha = expectation.base_sha.trim();
-        if !commit
-            .parents
-            .iter()
-            .any(|parent| parent.sha.trim() == base_sha)
-        {
+        if commit.parents.len() != 1 || commit.parents[0].sha.trim() != base_sha {
             return Err(change_files_readback_no_match(
                 target,
                 branch,
@@ -3732,11 +3768,31 @@ impl ForgejoClient {
                     "commit readback did not include a tree SHA",
                 )
             })?;
+        let mode_aware = options
+            .files
+            .iter()
+            .any(|file| file.mode.is_some() || file.expected_prior_mode.is_some());
+        let mut cache = mode_publication::TreeCache::default();
         for blob in &expectation.blobs {
-            let (entry, _) = self
-                .git_tree_blob_entry(token, target, &tree_sha, &blob.path)
-                .await?;
-            if entry.sha.trim() != blob.blob_sha.trim() {
+            if !mode_aware {
+                cache = mode_publication::TreeCache::default();
+            }
+            let entry = self
+                .mode_entry(token, target, &tree_sha, &blob.path, &mut cache)
+                .await?
+                .ok_or_else(|| {
+                    change_files_readback_no_match(
+                        target,
+                        branch,
+                        "committed blob is absent from complete tree",
+                    )
+                })?;
+            if entry.sha.trim() != blob.blob_sha.trim()
+                || blob
+                    .mode
+                    .as_ref()
+                    .is_some_and(|mode| entry.mode.as_ref() != Some(mode))
+            {
                 return Err(change_files_readback_no_match(
                     target,
                     branch,
@@ -3748,10 +3804,13 @@ impl ForgejoClient {
             }
         }
         for path in &expectation.deleted_paths {
+            if !mode_aware {
+                cache = mode_publication::TreeCache::default();
+            }
             if self
-                .git_tree_blob_entry(token, target, &tree_sha, path)
-                .await
-                .is_ok()
+                .mode_entry(token, target, &tree_sha, path, &mut cache)
+                .await?
+                .is_some()
             {
                 return Err(change_files_readback_no_match(
                     target,
@@ -3762,6 +3821,7 @@ impl ForgejoClient {
         }
         Ok((
             RepositoryCommitSummary {
+                tree_sha: Some(cache.resolved(&tree_sha).to_string()),
                 repository_uri: target.resource_uri(),
                 branch: options.branch.clone(),
                 new_branch: options.new_branch.clone(),
@@ -3779,45 +3839,18 @@ impl ForgejoClient {
         tree_sha: &str,
         path: &str,
     ) -> Result<(ForgejoGitTreeEntry, u16), ForgejoError> {
-        let segments: Vec<&str> = path
-            .split('/')
-            .filter(|segment| !segment.is_empty())
-            .collect();
-        if segments.is_empty() {
+        let mut cache = mode_publication::TreeCache::default();
+        let entry = tokio::time::timeout(
+            self.request_timeout,
+            self.mode_entry(token, repository, tree_sha, path, &mut cache),
+        )
+        .await
+        .map_err(|_| ForgejoError::Request("complete Git tree read timed out".into()))??
+        .ok_or(ForgejoError::InvalidRepositoryFileTarget)?;
+        if entry.entry_type != "blob" {
             return Err(ForgejoError::InvalidRepositoryFileTarget);
         }
-        let mut current_sha = tree_sha.to_string();
-        for (index, segment) in segments.iter().enumerate() {
-            let is_leaf = index + 1 == segments.len();
-            let url = format!(
-                "{}/api/v1/repos/{}/{}/git/trees/{}",
-                self.base_url, repository.owner, repository.repo, current_sha,
-            );
-            let (tree, status) = self
-                .get_json_bounded::<ForgejoGitTreeResponse>(
-                    token,
-                    url,
-                    &[],
-                    Self::MAX_STATUS_RESPONSE_BYTES,
-                )
-                .await?;
-            let entry = tree
-                .tree
-                .iter()
-                .find(|entry| entry.path == *segment)
-                .ok_or(ForgejoError::InvalidRepositoryFileTarget)?;
-            if is_leaf {
-                if entry.entry_type != "blob" {
-                    return Err(ForgejoError::InvalidRepositoryFileTarget);
-                }
-                return Ok((entry.clone(), status));
-            }
-            if entry.entry_type != "tree" {
-                return Err(ForgejoError::InvalidRepositoryFileTarget);
-            }
-            current_sha.clone_from(&entry.sha);
-        }
-        Err(ForgejoError::InvalidRepositoryFileTarget)
+        Ok((entry, StatusCode::OK.as_u16()))
     }
 
     async fn get_json_optional<T: for<'de> Deserialize<'de>>(
@@ -6707,6 +6740,8 @@ mod tests {
             signoff: None,
             files: vec![
                 ChangeFileOperation {
+                    expected_prior_mode: None,
+                    mode: None,
                     operation: "create".to_string(),
                     path: "docs/a.md".to_string(),
                     content: Some("aGVsbG8=".to_string()),
@@ -6714,6 +6749,8 @@ mod tests {
                     sha: None,
                 },
                 ChangeFileOperation {
+                    expected_prior_mode: None,
+                    mode: None,
                     operation: "delete".to_string(),
                     path: "docs/old.md".to_string(),
                     content: None,
@@ -6807,19 +6844,21 @@ mod tests {
             ],
             "commit": {
                 "message": "bulk update",
-                "tree": {"sha": "tree-root"}
+                "tree": {"sha": "1111111111111111111111111111111111111111"}
             }
         })
         .to_string();
         let root_tree = serde_json::json!({
-            "sha": "tree-root",
+            "sha": "1111111111111111111111111111111111111111",
+            "page": 1, "total_count": 1, "truncated": false,
             "tree": [
-                {"path": "docs", "sha": "tree-docs", "type": "tree", "size": 0}
+                {"path": "docs", "sha": "2222222222222222222222222222222222222222", "type": "tree", "size": 0}
             ]
         })
         .to_string();
         let docs_tree = serde_json::json!({
-            "sha": "tree-docs",
+            "sha": "2222222222222222222222222222222222222222",
+            "page": 1, "total_count": 1, "truncated": false,
             "tree": [
                 {"path": "a.md", "sha": "b6fc4c620b67d95f953a5c1c1230aaab5db5a1b0", "type": "blob", "size": 5}
             ]
@@ -6851,6 +6890,8 @@ mod tests {
             signoff: None,
             files: vec![
                 ChangeFileOperation {
+                    expected_prior_mode: None,
+                    mode: None,
                     operation: "create".to_string(),
                     path: "docs/a.md".to_string(),
                     content: Some("aGVsbG8=".to_string()),
@@ -6858,6 +6899,8 @@ mod tests {
                     sha: None,
                 },
                 ChangeFileOperation {
+                    expected_prior_mode: None,
+                    mode: None,
                     operation: "delete".to_string(),
                     path: "docs/old.md".to_string(),
                     content: None,
@@ -6884,10 +6927,10 @@ mod tests {
                 "GET /api/v1/repos/rawholding/example/branches/main HTTP/1.1\r\n",
                 "GET /api/v1/repos/rawholding/example/commits/newcommit/status HTTP/1.1\r\n",
                 "GET /api/v1/repos/rawholding/example/git/commits/newcommit?stat=false&verification=false&files=true HTTP/1.1\r\n",
-                "GET /api/v1/repos/rawholding/example/git/trees/tree-root HTTP/1.1\r\n",
-                "GET /api/v1/repos/rawholding/example/git/trees/tree-docs HTTP/1.1\r\n",
-                "GET /api/v1/repos/rawholding/example/git/trees/tree-root HTTP/1.1\r\n",
-                "GET /api/v1/repos/rawholding/example/git/trees/tree-docs HTTP/1.1\r\n",
+                "GET /api/v1/repos/rawholding/example/git/trees/1111111111111111111111111111111111111111?page=1&per_page=100 HTTP/1.1\r\n",
+                "GET /api/v1/repos/rawholding/example/git/trees/2222222222222222222222222222222222222222?page=1&per_page=100 HTTP/1.1\r\n",
+                "GET /api/v1/repos/rawholding/example/git/trees/1111111111111111111111111111111111111111?page=1&per_page=100 HTTP/1.1\r\n",
+                "GET /api/v1/repos/rawholding/example/git/trees/2222222222222222222222222222222222222222?page=1&per_page=100 HTTP/1.1\r\n",
                 "POST /api/v1/repos/rawholding/example/contents HTTP/1.1\r\n",
             ]
         );
@@ -6919,6 +6962,8 @@ mod tests {
             message: Some("bulk update".to_string()),
             signoff: None,
             files: vec![ChangeFileOperation {
+                expected_prior_mode: None,
+                mode: None,
                 operation: "create".to_string(),
                 path: "docs/a.md".to_string(),
                 content: Some("aGVsbG8=".to_string()),
@@ -6984,19 +7029,21 @@ mod tests {
             "files": [{"filename": "docs/a.md", "status": "added"}],
             "commit": {
                 "message": "bulk update",
-                "tree": {"sha": "tree-root"}
+                "tree": {"sha": "1111111111111111111111111111111111111111"}
             }
         })
         .to_string();
         let root_tree = serde_json::json!({
-            "sha": "tree-root",
+            "sha": "1111111111111111111111111111111111111111",
+            "page": 1, "total_count": 1, "truncated": false,
             "tree": [
-                {"path": "docs", "sha": "tree-docs", "type": "tree", "size": 0}
+                {"path": "docs", "sha": "2222222222222222222222222222222222222222", "type": "tree", "size": 0}
             ]
         })
         .to_string();
         let docs_tree = serde_json::json!({
-            "sha": "tree-docs",
+            "sha": "2222222222222222222222222222222222222222",
+            "page": 1, "total_count": 1, "truncated": false,
             "tree": [
                 {"path": "a.md", "sha": "wrongblob00000000000000000000000000000000", "type": "blob", "size": 5}
             ]
@@ -7025,6 +7072,8 @@ mod tests {
             message: Some("bulk update".to_string()),
             signoff: None,
             files: vec![ChangeFileOperation {
+                expected_prior_mode: None,
+                mode: None,
                 operation: "create".to_string(),
                 path: "docs/a.md".to_string(),
                 content: Some("aGVsbG8=".to_string()),
@@ -7052,8 +7101,8 @@ mod tests {
                 "GET /api/v1/repos/rawholding/example/branches/main HTTP/1.1\r\n",
                 "GET /api/v1/repos/rawholding/example/commits/newcommit/status HTTP/1.1\r\n",
                 "GET /api/v1/repos/rawholding/example/git/commits/newcommit?stat=false&verification=false&files=true HTTP/1.1\r\n",
-                "GET /api/v1/repos/rawholding/example/git/trees/tree-root HTTP/1.1\r\n",
-                "GET /api/v1/repos/rawholding/example/git/trees/tree-docs HTTP/1.1\r\n",
+                "GET /api/v1/repos/rawholding/example/git/trees/1111111111111111111111111111111111111111?page=1&per_page=100 HTTP/1.1\r\n",
+                "GET /api/v1/repos/rawholding/example/git/trees/2222222222222222222222222222222222222222?page=1&per_page=100 HTTP/1.1\r\n",
                 "POST /api/v1/repos/rawholding/example/contents HTTP/1.1\r\n",
             ]
         );
@@ -7090,6 +7139,8 @@ mod tests {
             message: Some("bulk update".to_string()),
             signoff: None,
             files: vec![ChangeFileOperation {
+                expected_prior_mode: None,
+                mode: None,
                 operation: "create".to_string(),
                 path: "docs/a.md".to_string(),
                 content: Some("aGVsbG8=".to_string()),
@@ -7131,6 +7182,8 @@ mod tests {
             message: Some("bulk update".to_string()),
             signoff: None,
             files: vec![ChangeFileOperation {
+                expected_prior_mode: None,
+                mode: None,
                 operation: "create".to_string(),
                 path: "docs/a.md".to_string(),
                 content: Some("aGVsbG8=".to_string()),
@@ -7158,19 +7211,21 @@ mod tests {
     #[tokio::test]
     async fn metadata_only_repository_file_avoids_content_and_returns_blob_sha() {
         let commit = serde_json::json!({
-            "commit": { "tree": { "sha": "tree-root" } }
+            "commit": { "tree": { "sha": "1111111111111111111111111111111111111111" } }
         })
         .to_string();
         let root_tree = serde_json::json!({
-            "sha": "tree-root",
+            "sha": "1111111111111111111111111111111111111111",
+            "page": 1, "total_count": 2, "truncated": false,
             "tree": [
-                {"path": "docs", "sha": "tree-docs", "type": "tree", "size": 0},
+                {"path": "docs", "sha": "2222222222222222222222222222222222222222", "type": "tree", "size": 0},
                 {"path": "large.bin", "sha": "blob-large", "type": "blob", "size": 2097152}
             ]
         })
         .to_string();
         let docs_tree = serde_json::json!({
-            "sha": "tree-docs",
+            "sha": "2222222222222222222222222222222222222222",
+            "page": 1, "total_count": 1, "truncated": false,
             "tree": [
                 {"path": "read me.md", "sha": "blob123", "type": "blob", "size": 5}
             ]
@@ -7202,8 +7257,8 @@ mod tests {
             server.join().unwrap(),
             vec![
                 "GET /api/v1/repos/rawholding/example/git/commits/main?stat=false&verification=false&files=false HTTP/1.1\r\n",
-                "GET /api/v1/repos/rawholding/example/git/trees/tree-root HTTP/1.1\r\n",
-                "GET /api/v1/repos/rawholding/example/git/trees/tree-docs HTTP/1.1\r\n",
+                "GET /api/v1/repos/rawholding/example/git/trees/1111111111111111111111111111111111111111?page=1&per_page=100 HTTP/1.1\r\n",
+                "GET /api/v1/repos/rawholding/example/git/trees/2222222222222222222222222222222222222222?page=1&per_page=100 HTTP/1.1\r\n",
             ]
         );
     }
