@@ -321,6 +321,62 @@ pub struct UpdateRepositoryOptions {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+pub struct CreateOrganizationTeamOptions {
+    pub name: String,
+    #[serde(default = "default_team_permission")]
+    pub permission: String,
+    #[serde(default)]
+    pub includes_all_repositories: bool,
+    #[serde(default)]
+    pub can_create_org_repo: bool,
+    pub units_map: std::collections::BTreeMap<String, String>,
+}
+
+fn default_team_permission() -> String {
+    "read".to_string()
+}
+
+impl CreateOrganizationTeamOptions {
+    pub fn from_body(body: Option<&str>) -> Result<Self, String> {
+        let raw = body.ok_or_else(|| "body is required".to_string())?;
+        let options =
+            serde_json::from_str::<Self>(raw).map_err(|err| format!("invalid team body: {err}"))?;
+        options.validate().map_err(|err| err.to_string())?;
+        Ok(options)
+    }
+
+    pub fn validate(&self) -> Result<(), ForgejoError> {
+        if self.name.trim().is_empty() {
+            return Err(ForgejoError::Request("team name must not be empty".into()));
+        }
+        if !matches!(self.permission.as_str(), "read" | "write" | "admin") {
+            return Err(ForgejoError::Request(
+                "team permission must be read, write or admin".into(),
+            ));
+        }
+        if self.includes_all_repositories {
+            return Err(ForgejoError::Request(
+                "includes_all_repositories must stay false; list repositories explicitly".into(),
+            ));
+        }
+        if self.units_map.is_empty() {
+            return Err(ForgejoError::Request(
+                "units_map must grant at least one unit".into(),
+            ));
+        }
+        for (unit, granted) in &self.units_map {
+            if !matches!(granted.as_str(), "read" | "write" | "admin") {
+                return Err(ForgejoError::Request(format!(
+                    "unit {unit} must be read, write or admin"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct UpdateBranchProtectionOptions {
     pub required_approvals: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1866,6 +1922,39 @@ impl ForgejoClient {
         );
         self.empty_mutation(token, reqwest::Method::DELETE, url)
             .await
+    }
+
+    pub async fn create_organization_team(
+        &self,
+        token: &str,
+        organization: &str,
+        options: &CreateOrganizationTeamOptions,
+    ) -> Result<(serde_json::Value, u16), ForgejoError> {
+        options.validate()?;
+        let url = format!(
+            "{}/api/v1/orgs/{}/teams",
+            self.base_url,
+            percent_encode_path_segment(organization)
+        );
+        let response = self
+            .http
+            .post(url)
+            .header(reqwest::header::AUTHORIZATION, format!("token {token}"))
+            .json(options)
+            .send()
+            .await
+            .map_err(|err| ForgejoError::Request(err.to_string()))?;
+        let status = response.status();
+        let body = read_bounded_body(response, Self::MAX_STATUS_RESPONSE_BYTES).await?;
+        if !status.is_success() {
+            return Err(ForgejoError::Api {
+                status,
+                body: bounded_utf8(&body, 4096),
+            });
+        }
+        let team = serde_json::from_slice::<serde_json::Value>(&body)
+            .map_err(|err| ForgejoError::Request(err.to_string()))?;
+        Ok((team, status.as_u16()))
     }
 
     pub async fn update_repository(
@@ -5645,6 +5734,88 @@ impl IssueCommentSummary {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn create_organization_team_accepts_an_explicit_team_body() {
+        let options = CreateOrganizationTeamOptions::from_body(Some(
+            r#"{"name":"kb-node-x","permission":"write",
+                "units_map":{"repo.code":"write","repo.issues":"read"}}"#,
+        ))
+        .unwrap();
+        assert_eq!(options.name, "kb-node-x");
+        assert_eq!(options.permission, "write");
+        assert!(!options.includes_all_repositories);
+        assert_eq!(
+            options.units_map.get("repo.code").map(String::as_str),
+            Some("write")
+        );
+    }
+
+    #[test]
+    fn create_organization_team_defaults_permission_to_read() {
+        let options = CreateOrganizationTeamOptions::from_body(Some(
+            r#"{"name":"kb-node-y","units_map":{"repo.code":"read"}}"#,
+        ))
+        .unwrap();
+        assert_eq!(options.permission, "read");
+    }
+
+    #[test]
+    fn create_organization_team_refuses_all_repository_scope() {
+        let err = CreateOrganizationTeamOptions::from_body(Some(
+            r#"{"name":"kb-node-z","includes_all_repositories":true,
+                "units_map":{"repo.code":"read"}}"#,
+        ))
+        .unwrap_err();
+        assert!(err.contains("includes_all_repositories"), "{err}");
+    }
+
+    #[test]
+    fn create_organization_team_refuses_empty_units() {
+        let err = CreateOrganizationTeamOptions::from_body(Some(
+            r#"{"name":"kb-node-empty","units_map":{}}"#,
+        ))
+        .unwrap_err();
+        assert!(err.contains("at least one unit"), "{err}");
+    }
+
+    #[test]
+    fn create_organization_team_refuses_unknown_unit_grant() {
+        let err = CreateOrganizationTeamOptions::from_body(Some(
+            r#"{"name":"kb-node-bad","units_map":{"repo.code":"own"}}"#,
+        ))
+        .unwrap_err();
+        assert!(err.contains("must be read, write or admin"), "{err}");
+    }
+
+    #[test]
+    fn create_organization_team_refuses_unknown_permission() {
+        let err = CreateOrganizationTeamOptions::from_body(Some(
+            r#"{"name":"kb-node-p","permission":"own","units_map":{"repo.code":"read"}}"#,
+        ))
+        .unwrap_err();
+        assert!(err.contains("permission"), "{err}");
+    }
+
+    #[test]
+    fn create_organization_team_refuses_blank_name() {
+        let err = CreateOrganizationTeamOptions::from_body(Some(
+            r#"{"name":"   ","units_map":{"repo.code":"read"}}"#,
+        ))
+        .unwrap_err();
+        assert!(err.contains("must not be empty"), "{err}");
+    }
+
+    #[test]
+    fn create_organization_team_refuses_unknown_fields_and_missing_body() {
+        let err = CreateOrganizationTeamOptions::from_body(Some(
+            r#"{"name":"kb-node-u","units_map":{"repo.code":"read"},"surprise":1}"#,
+        ))
+        .unwrap_err();
+        assert!(err.contains("invalid team body"), "{err}");
+        let err = CreateOrganizationTeamOptions::from_body(None).unwrap_err();
+        assert!(err.contains("body is required"), "{err}");
+    }
     use std::io::{BufRead, BufReader, Write};
 
     fn spawn_version_server(

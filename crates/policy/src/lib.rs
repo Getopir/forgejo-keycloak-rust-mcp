@@ -236,6 +236,13 @@ impl OperationRegistry {
                 description: "Set branch approval and CI requirements, optionally creating an absent main rule, after independent exact-payload approval.",
             },
             Operation {
+                name: "create_organization_team",
+                scope: "forgejo:org:admin",
+                risk: RiskClass::WriteMutating,
+                approval_required: true,
+                description: "Create one organization team with explicit unit permissions, after exact-payload approval.",
+            },
+            Operation {
                 name: "list_repository_issues",
                 scope: "forgejo:issue:read",
                 risk: RiskClass::ReadPrivate,
@@ -799,6 +806,7 @@ fn semantic_operation(method: &str, path: &str) -> Option<&'static str> {
             Some("update_branch_protection")
         }
         ("POST", "/repos/{owner}/{repo}/branch_protections") => Some("update_branch_protection"),
+        ("POST", "/orgs/{org}/teams") => Some("create_organization_team"),
         ("DELETE", "/repos/{owner}/{repo}") => Some("delete_repository"),
         ("GET", "/repos/{owner}/{repo}/commits/{ref}/status") => Some("get_branch_status"),
         ("GET", "/repos/{owner}/{repo}/issues") => Some("list_repository_issues"),
@@ -1147,7 +1155,7 @@ mod tests {
             .iter()
             .filter(|endpoint| endpoint.exposure == EndpointExposure::SemanticOverlay)
             .count();
-        assert_eq!(semantic, 44);
+        assert_eq!(semantic, 45);
         assert!(
             catalog
                 .endpoints
@@ -1240,6 +1248,7 @@ mod tests {
             .filter_map(|endpoint| endpoint.semantic_operation.as_deref())
             .collect::<BTreeSet<_>>();
         let expected = BTreeSet::from([
+            "create_organization_team",
             "commit_repository_files",
             "create_branch",
             "create_issue",
@@ -1354,7 +1363,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(seen.len(), 119);
+        assert_eq!(seen.len(), 121);
         let catalog = ForgejoApiCatalog::current().unwrap();
         let mut added = 0;
         for endpoint in &catalog.endpoints {
@@ -1368,7 +1377,10 @@ mod tests {
             added += 1;
             assert_eq!(
                 endpoint.exposure,
-                if endpoint.operation_id.as_deref() == Some("RerunActionRun") {
+                if matches!(
+                    endpoint.operation_id.as_deref(),
+                    Some("RerunActionRun" | "orgCreateTeam")
+                ) {
                     EndpointExposure::SemanticOverlay
                 } else {
                     EndpointExposure::Disabled
