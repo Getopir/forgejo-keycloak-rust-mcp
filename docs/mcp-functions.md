@@ -613,7 +613,7 @@ Use the returned `approval_id` with the exact same operation payload:
 }
 ```
 
-The gateway rejects approval IDs when the record is missing, expired, revoked, already consumed, created by the same mapped principal that tries to execute it, or bound to a different operation, target, supported state, or body hash. `create_approval` rejects a `state` value when the requested operation's executable MCP schema does not expose `state`; omit it for merges and bind the expected head with `head_commit_id` in the exact merge body.
+The gateway rejects approval IDs when the record is missing, expired, revoked, already consumed, created by the same mapped principal that tries to execute it, bound to a different operation, target, supported state, or body hash, or left with an unresolved attempt that has already used its one retry. `create_approval` rejects a `state` value when the requested operation's executable MCP schema does not expose `state`; omit it for merges and bind the expected head with `head_commit_id` in the exact merge body.
 
 Preview a merge without mutating Forgejo:
 
@@ -629,6 +629,8 @@ Preview a merge without mutating Forgejo:
 Merge options are JSON in the `body` field. Supported `method` values are `merge`, `squash`, `rebase`, and `rebase-merge`. Optional fields are `title`, `message`, `delete_branch_after_merge`, `force_merge`, `head_commit_id`, `status_check_wait_seconds`, and `status_check_poll_seconds`. Before execution, the gateway enforces only the status contexts configured as required on the pull request's base branch. Advisory checks do not become an additional merge policy.
 
 Before merge, the gateway reads back the PR by number and checks the head SHA combined status. If a required status is not green after the optional wait window, the error includes each non-success context with status and target/status URLs. If the PR is open but has no commits and no changed files ahead of base, the gateway comments on the PR, closes it as stale, and returns `result.stale_closed=true` plus the post-close readback instead of treating it as remaining unmerged work.
+
+The merge approval is claimed before dispatch and completed only after Forgejo's merge is authoritative. A refusal that executes no merge, including missing approvals, a failing required check, a readback error, or an already-merged pull request, releases the same record so it can be retried against the identical target and body. An already-merged pull request returns a conflict without consuming the record. An empty Forgejo error body is resolved by reading the pull-request state rather than guessed from the empty message. A transport failure or a 5xx leaves an unknown outcome: the record stays `attempted`, no merge is reported, and exactly one retry is allowed; a second unresolved attempt reports that a new approval record is required. A concurrent executor cannot claim a record that is already in flight.
 
 Create a pull-request approval record:
 
