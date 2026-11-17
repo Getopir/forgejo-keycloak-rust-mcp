@@ -590,6 +590,8 @@ struct ForgejoIssue {
     number: u64,
     title: String,
     state: Option<String>,
+    #[serde(default)]
+    user: Option<ForgejoUser>,
     html_url: Option<String>,
     comments: Option<u64>,
     created_at: Option<String>,
@@ -2439,6 +2441,40 @@ impl ForgejoClient {
         ))
     }
 
+    /// Author of one issue, read through the mapped Forgejo identity.
+    ///
+    /// This is the only ownership input for the close-own-issue exemption. It
+    /// is a bounded, non-mutating read; callers must treat an error or a missing
+    /// user as "not the author" and keep the approval gate.
+    pub async fn issue_author_login(
+        &self,
+        token: &str,
+        target: &NumberedTarget,
+    ) -> Result<Option<String>, ForgejoError> {
+        let url = format!(
+            "{}/api/v1/repos/{}/{}/issues/{}",
+            self.base_url, target.repository.owner, target.repository.repo, target.number
+        );
+        let response = self
+            .http
+            .get(url)
+            .header(reqwest::header::AUTHORIZATION, format!("token {token}"))
+            .send()
+            .await
+            .map_err(|err| ForgejoError::Request(err.to_string()))?;
+        let status = response.status();
+        let response_body = read_bounded_body(response, Self::MAX_STATUS_RESPONSE_BYTES).await?;
+        if !status.is_success() {
+            return Err(ForgejoError::Api {
+                status,
+                body: bounded_utf8(&response_body, 4096),
+            });
+        }
+        let issue = serde_json::from_slice::<ForgejoIssue>(&response_body)
+            .map_err(|err| ForgejoError::Request(err.to_string()))?;
+        Ok(issue.user.and_then(|user| user.login))
+    }
+
     pub async fn create_issue_comment(
         &self,
         token: &str,
@@ -4237,6 +4273,17 @@ impl UpdateIssueStateOptions {
             return Err(ForgejoError::MissingIssueTitle);
         }
         Ok(())
+    }
+
+    /// True only for the exact `{"state":"closed"}` payload.
+    ///
+    /// The author-closure exemption in the gateway must never broaden to a
+    /// title, label, or reopen edit, so this predicate is deliberately strict:
+    /// any additional field makes the payload a different operation.
+    pub fn closes_issue_only(&self) -> bool {
+        self.normalized_state().ok() == Some("closed")
+            && self.title.is_none()
+            && self.labels.is_none()
     }
 
     /// Only `open` and `closed` are reviewed transitions.
@@ -8574,5 +8621,95 @@ mod tests {
             UpdateIssueStateOptions::from_body(None),
             Err(ForgejoError::InvalidIssueState)
         ));
+    }
+
+    #[test]
+    fn closes_issue_only_is_true_only_for_the_exact_close_payload() {
+        let close = UpdateIssueStateOptions::from_body(Some(r#"{"state":"closed"}"#)).unwrap();
+        assert!(close.closes_issue_only());
+
+        for body in [
+            r#"{"state":"open"}"#,
+            r#"{"state":"closed","title":"Retire"}"#,
+            r#"{"state":"closed","labels":[3]}"#,
+            r#"{"state":"closed","labels":[]}"#,
+        ] {
+            let options = UpdateIssueStateOptions::from_body(Some(body)).unwrap();
+            assert!(
+                !options.closes_issue_only(),
+                "{body} must not use the author-closure exemption"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn issue_author_login_reads_the_author_of_the_exact_issue() {
+        let (address, server) = spawn_body_capture_server(vec![(
+            "200 OK",
+            serde_json::json!({
+                "number": 447,
+                "title": "Retire",
+                "state": "open",
+                "user": {"login": "review-agent"},
+            })
+            .to_string(),
+        )]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let target = NumberedTarget::parse("rawholding/example#447").unwrap();
+        let author = client.issue_author_login("token", &target).await.unwrap();
+        assert_eq!(author.as_deref(), Some("review-agent"));
+
+        let captured = server.join().unwrap();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(
+            captured[0].0,
+            "GET /api/v1/repos/rawholding/example/issues/447 HTTP/1.1\r\n"
+        );
+        assert!(captured[0].1.is_empty());
+    }
+
+    #[tokio::test]
+    async fn issue_author_login_is_absent_when_forgejo_returns_no_user() {
+        let (address, server) = spawn_body_capture_server(vec![(
+            "200 OK",
+            serde_json::json!({"number": 509, "title": "Reopen", "state": "closed"}).to_string(),
+        )]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let target = NumberedTarget::parse("rawholding/example#509").unwrap();
+        let author = client.issue_author_login("token", &target).await.unwrap();
+        assert_eq!(author, None);
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn issue_author_login_fails_when_forgejo_refuses_the_read() {
+        let (address, server) =
+            spawn_body_capture_server(vec![("403 Forbidden", "forbidden".to_string())]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let target = NumberedTarget::parse("rawholding/example#447").unwrap();
+        let error = client
+            .issue_author_login("token", &target)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            ForgejoError::Api { status, .. } if status == reqwest::StatusCode::FORBIDDEN
+        ));
+        server.join().unwrap();
     }
 }
