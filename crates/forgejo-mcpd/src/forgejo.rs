@@ -666,6 +666,8 @@ struct ForgejoPullRequest {
     #[serde(default)]
     title: Option<String>,
     #[serde(default)]
+    user: Option<ForgejoUser>,
+    #[serde(default)]
     state: Option<String>,
     #[serde(default)]
     html_url: Option<String>,
@@ -736,6 +738,8 @@ pub struct PullRequestSummary {
     pub resource_uri: String,
     pub number: u64,
     pub url: Option<String>,
+    /// Login of the pull-request author, or `null` when Forgejo did not provide it.
+    pub author: Option<String>,
     pub title: String,
     pub state: Option<String>,
     pub html_url: Option<String>,
@@ -1317,6 +1321,18 @@ pub enum ForgejoError {
     InvalidPullRequestUpdateField,
     #[error("reviewer request body must be JSON with at least one bounded reviewer")]
     InvalidReviewerRequest,
+    #[error(
+        "pull request #{number} author is unavailable; refusing reviewer selection because reviewer independence cannot be verified"
+    )]
+    ReviewerAuthorUnknown { number: u64 },
+    #[error(
+        "reviewer {reviewer} is the author of pull request #{number}; refusing a non-independent review request"
+    )]
+    ReviewerIsAuthor { number: u64, reviewer: String },
+    #[error(
+        "Forgejo refused reviewer selection on {repository}: the mapped identity lacks the repository role required to choose reviewers"
+    )]
+    ReviewerSelectionDenied { repository: String },
     #[error(
         "action-run status must be unknown, waiting, running, success, failure, cancelled, skipped, or blocked"
     )]
@@ -2723,6 +2739,23 @@ impl ForgejoClient {
         options: &RequestReviewersOptions,
     ) -> Result<(RequestedReviewersSummary, u16), ForgejoError> {
         options.validate()?;
+        // Independence is a property of the live pull request, so the author is read from
+        // Forgejo immediately before the write. A missing author fails closed: this gateway
+        // must never turn "author unknown" into "reviewer assumed independent".
+        let (pull, _) = self.get_pull_request(token, target).await?;
+        let author = pull.author.ok_or(ForgejoError::ReviewerAuthorUnknown {
+            number: target.number,
+        })?;
+        if let Some(reviewer) = options
+            .reviewers
+            .iter()
+            .find(|reviewer| reviewer.eq_ignore_ascii_case(&author))
+        {
+            return Err(ForgejoError::ReviewerIsAuthor {
+                number: target.number,
+                reviewer: reviewer.clone(),
+            });
+        }
         let url = format!(
             "{}/api/v1/repos/{}/{}/pulls/{}/requested_reviewers",
             self.base_url, target.repository.owner, target.repository.repo, target.number
@@ -2738,10 +2771,17 @@ impl ForgejoClient {
         let status = response.status();
         let response_body = read_bounded_body(response, Self::MAX_STATUS_RESPONSE_BYTES).await?;
         if !status.is_success() {
-            return Err(ForgejoError::Api {
-                status,
-                body: bounded_utf8(&response_body, 4096),
-            });
+            let body = bounded_utf8(&response_body, 4096);
+            if status == StatusCode::FORBIDDEN
+                && body
+                    .to_ascii_lowercase()
+                    .contains("doer can't choose reviewer")
+            {
+                return Err(ForgejoError::ReviewerSelectionDenied {
+                    repository: format!("{}/{}", target.repository.owner, target.repository.repo),
+                });
+            }
+            return Err(ForgejoError::Api { status, body });
         }
         Ok((
             RequestedReviewersSummary {
@@ -2809,7 +2849,21 @@ impl ForgejoClient {
             let review_status = review_response.status();
             reviewer_request_status = Some(review_status.as_u16());
             if !review_status.is_success() {
-                reviewer_request_error = Some(review_response.text().await.unwrap_or_default());
+                let body = review_response.text().await.unwrap_or_default();
+                reviewer_request_error = Some(
+                    if review_status == StatusCode::FORBIDDEN
+                        && body
+                            .to_ascii_lowercase()
+                            .contains("doer can't choose reviewer")
+                    {
+                        format!(
+                            "Forgejo refused reviewer selection on {}/{}: the mapped identity lacks the repository Write role required to choose reviewers",
+                            target.owner, target.repo
+                        )
+                    } else {
+                        body
+                    },
+                );
             }
         }
         let readback = self
@@ -5475,6 +5529,7 @@ impl PullRequestSummary {
             resource_uri: format!("forgejo://pull/{}/{}/{}", target.owner, target.repo, number),
             number,
             url,
+            author: value.user.and_then(|user| non_empty(user.login)),
             title,
             state: Some(state),
             html_url,
@@ -8167,8 +8222,19 @@ mod tests {
             "base": {"ref": "main", "sha": "def456"}
         })
         .to_string();
+        let reviewer_pull = serde_json::json!({
+            "number": 42,
+            "title": "Updated",
+            "state": "open",
+            "html_url": "https://forgejo.example/rawholding/example/pulls/42",
+            "head": {"ref": "feature", "sha": "abc123"},
+            "base": {"ref": "main", "sha": "def456"},
+            "user": {"login": "bob"}
+        })
+        .to_string();
         let (address, server) = spawn_json_sequence(vec![
             ("201 Created", pull),
+            ("200 OK", reviewer_pull),
             ("201 Created", "[]".to_string()),
         ]);
         let client = ForgejoClient::with_timeouts(
@@ -8199,6 +8265,127 @@ mod tests {
             server.join().unwrap(),
             vec![
                 "PATCH /api/v1/repos/rawholding/example/pulls/42 HTTP/1.1\r\n",
+                "GET /api/v1/repos/rawholding/example/pulls/42 HTTP/1.1\r\n",
+                "POST /api/v1/repos/rawholding/example/pulls/42/requested_reviewers HTTP/1.1\r\n"
+            ]
+        );
+    }
+
+    fn pull_with_author(author: Option<&str>) -> String {
+        let mut pull = serde_json::json!({
+            "number": 42,
+            "title": "Read author",
+            "state": "open",
+            "html_url": "https://forgejo.example/rawholding/example/pulls/42",
+            "head": {"ref": "feature", "sha": "abc123"},
+            "base": {"ref": "main", "sha": "def456"}
+        });
+        if let Some(author) = author {
+            pull["user"] = serde_json::json!({"login": author});
+        }
+        pull.to_string()
+    }
+
+    #[tokio::test]
+    async fn pull_request_summary_exposes_the_author_login() {
+        let (address, server) = spawn_json_sequence(vec![(
+            "200 OK",
+            format!("[{}]", pull_with_author(Some("alice"))),
+        )]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let target = RepositoryTarget::parse("rawholding/example").unwrap();
+        let page = client
+            .list_pull_requests("token", &target, None, PageRequest { page: 1, limit: 25 })
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(page.items[0].author.as_deref(), Some("alice"));
+        assert_eq!(
+            server.join().unwrap(),
+            vec!["GET /api/v1/repos/rawholding/example/pulls?page=1&limit=25 HTTP/1.1\r\n"]
+        );
+    }
+
+    #[tokio::test]
+    async fn reviewer_request_refuses_the_author_and_unknown_authors() {
+        let (address, server) =
+            spawn_json_sequence(vec![("200 OK", pull_with_author(Some("alice")))]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let target = NumberedTarget::parse("rawholding/example#42").unwrap();
+        let reviewers =
+            RequestReviewersOptions::from_body(Some(r#"{"reviewers":["alice"]}"#)).unwrap();
+        let err = client
+            .request_reviewers("token", &target, &reviewers)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ForgejoError::ReviewerIsAuthor { number: 42, .. }
+        ));
+        assert_eq!(
+            server.join().unwrap(),
+            vec!["GET /api/v1/repos/rawholding/example/pulls/42 HTTP/1.1\r\n"]
+        );
+
+        let (address, server) = spawn_json_sequence(vec![("200 OK", pull_with_author(None))]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let err = client
+            .request_reviewers("token", &target, &reviewers)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ForgejoError::ReviewerAuthorUnknown { number: 42 }
+        ));
+        assert_eq!(
+            server.join().unwrap(),
+            vec!["GET /api/v1/repos/rawholding/example/pulls/42 HTTP/1.1\r\n"]
+        );
+    }
+
+    #[tokio::test]
+    async fn reviewer_request_names_the_missing_repository_role() {
+        let (address, server) = spawn_json_sequence(vec![
+            ("200 OK", pull_with_author(Some("bob"))),
+            (
+                "403 Forbidden",
+                r#"{"message":"Doer can't choose reviewer [user_id: 56, repo_id: 137]"}"#
+                    .to_string(),
+            ),
+        ]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let target = NumberedTarget::parse("rawholding/example#42").unwrap();
+        let reviewers =
+            RequestReviewersOptions::from_body(Some(r#"{"reviewers":["alice"]}"#)).unwrap();
+        let err = client
+            .request_reviewers("token", &target, &reviewers)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ForgejoError::ReviewerSelectionDenied { .. }));
+        assert_eq!(
+            server.join().unwrap(),
+            vec![
+                "GET /api/v1/repos/rawholding/example/pulls/42 HTTP/1.1\r\n",
                 "POST /api/v1/repos/rawholding/example/pulls/42/requested_reviewers HTTP/1.1\r\n"
             ]
         );
@@ -8281,6 +8468,7 @@ mod tests {
             url: Some(format!(
                 "https://forgejo.example/api/v1/repos/rawholding/example/pulls/{number}"
             )),
+            author: Some("author".to_string()),
             title: title.into(),
             state: Some("open".to_string()),
             html_url: Some(format!(

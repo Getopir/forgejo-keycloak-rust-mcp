@@ -136,9 +136,10 @@ Phase 2 baseline tools:
 - `list_repository_issues`: bounded issue summaries for `owner/repository`.
 - `create_issue`: additive issue creation for `owner/repository`.
 - `create_issue_comment`: additive issue or pull-request comment for `owner/repository#number`.
-- `list_pull_requests`: bounded pull-request summaries.
-- `create_pull_request`: PR creation from a pushed branch through mapped identity, with optional assignee and reviewer request inputs. Successful responses return the normalized PR at `result.pull_request`. Configured repository queues reserve capacity atomically across shared-store writers and return `result.queue_admission`; reopen through `update_pull_request` uses the same gate. Dry runs explicitly do not reserve capacity.
+- `list_pull_requests`: bounded pull-request summaries; each summary carries the author login as `author`, or `null` when Forgejo omits it.
+- `create_pull_request`: PR creation from a pushed branch through mapped identity, with optional assignee and reviewer request inputs. Successful responses return the normalized PR at `result.pull_request`. Configured repository queues reserve capacity atomically across shared-store writers and return `result.queue_admission`; reopen through `update_pull_request` uses the same gate. Dry runs explicitly do not reserve capacity. A reviewer matching the mapped creating identity is refused before creation, and an ACL-refused inline request names the missing repository Write role.
 - `list_pull_request_reviews`: bounded review summaries for `owner/repository#number`.
+- `request_reviewers`: reads the live PR author first, refuses a reviewer equal to the author, and fails closed when the author is unavailable. An ACL refusal names the mapped identity's missing repository Write role rather than Forgejo's generic message. Requests at most 50 user/team reviewers.
 - `submit_pull_request_review`: submit an evidence-backed `COMMENT`, `REQUEST_CHANGES`, or `APPROVED` review as the mapped reviewer identity; pass the review text in `body` and the verdict in `state`. `COMMENT` and `REQUEST_CHANGES` require the provisioned `forgejo:pr:write`; `APPROVED` requires `forgejo:approval:grant`. Missing `state` defaults to `COMMENT`. `dry_run=true` returns a non-executing preview.
 - `get_pull_request_diff`: bounded pull-request metadata, changed-file summaries, and diff text for `owner/repository#number`.
 - `list_releases`: bounded release summaries.
