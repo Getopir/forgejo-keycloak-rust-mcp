@@ -257,10 +257,11 @@ Resource summaries include `resource_uri` values. Current forms are:
 | `delete_branch` | `forgejo:pr:write` | Destructive | No | Deletes one non-default feature branch through mapped identity and Forgejo ACLs. |
 | `update_branch_protection` | `forgejo:org:admin` | Write mutating | Yes | Sets required reviews and optional enabled CI/admin protection; explicit safe `main` creation is supported. Every requested setting is verified. |
 | `update_repository` | `forgejo:org:admin` | Write mutating | Yes | Updates only the documented bounded repository fields. |
-| `list_repository_issues` | `forgejo:issue:read` | Read private | No | Lists bounded issue summaries for `owner/repository`. |
+| `list_repository_issues` | `forgejo:issue:read` | Read private | No | Lists bounded issue summaries for `owner/repository`, including current assignee logins. |
+| `list_repository_assignees` | `forgejo:issue:read` | Read private | No | Lists at most 50 Forgejo logins that have write access and can be assigned to issues in `owner/repository`. The reply reports whether the upstream list was truncated. |
 | `create_issue` | `forgejo:issue:write` | Write additive | No | Creates a bounded Forgejo issue for `owner/repository`. |
 | `create_issue_comment` | `forgejo:issue:write` | Write additive | No | Creates an issue or pull-request conversation comment for `owner/repository#number`. |
-| `update_issue_state` | `forgejo:issue:write` | Write mutating | Yes | Opens or closes one issue for `owner/repository#number` with optional `title`/`labels` after single-use, different-principal approval. `dry_run=true` previews without an approval. |
+| `update_issue_state` | `forgejo:issue:write` | Write mutating | Yes | Opens or closes one issue for `owner/repository#number` with optional `title`/`labels`/`assignees` after single-use, different-principal approval. `dry_run=true` previews without an approval. |
 | `list_pull_requests` | `forgejo:pr:read` | Read private | No | Lists bounded pull-request summaries for `owner/repository`. |
 | `create_pull_request` | `forgejo:pr:write` | Write mutating | No | Creates a pull request for `owner/repository`. Configured repository queues require atomic admission and return a receipt. Optional reviewer requests run after PR creation and are reported separately. |
 | `update_pull_request` | `forgejo:pr:write` | Write mutating | No | Updates supported PR fields through mapped identity and Forgejo ACLs. |
@@ -554,6 +555,8 @@ The body accepts only:
 - `state` (required): `open` or `closed`.
 - `title` (optional): a non-empty replacement title.
 - `labels` (optional): replacement label IDs.
+- `assignees` (optional): replacement Forgejo logins, at most 50 distinct names.
+  An empty array clears the assignee set.
 
 Every other generated `EditIssueOption` field stays disabled. `dry_run: true`
 returns the parsed target and the normalized state without an approval and
@@ -580,9 +583,51 @@ without calling Forgejo.
 The approval must be created by a different mapped principal, is consumed
 exactly once, and is bound to the operation, target, and canonicalized body. The
 gateway sends one issue edit and then requires the returned issue to report the
-requested state; a different state is a visible readback failure. Closing a pull
+requested state; a different state is a visible readback failure. When the
+request carries `assignees`, the returned assignee set must match it as well, so
+a dropped field is failure instead of a silent partial update. Closing a pull
 request through this path is rejected by Forgejo, so pull-request state still
 changes only through `update_pull_request` or `merge_pull_request`.
+
+## Issue Assignees
+
+`list_repository_assignees` maps the generated `repoGetAssignees`
+(`GET /repos/{owner}/{repo}/assignees`) as one bounded `forgejo:issue:read` read
+with no approval. The generated endpoint has no pagination, so the gateway
+parses at most 256 KiB, keeps at most 50 login strings, and reports
+`truncated: true` when the upstream list was larger. Use it to discover valid
+assignees before proposing an exact `update_issue_state` payload.
+
+```json
+{"operation":"list_repository_assignees","target":"GetOpir/forgejo-keycloak-rust-mcp"}
+```
+
+`list_repository_issues` and `list_pull_requests` include each item's current
+`assignees` logins, so current load can be read in one bounded page instead of
+one request per issue. To replace an issue's assignees, create an approval for
+the exact payload and execute it with the returned `approval_id`:
+
+```json
+{
+  "operation": "create_approval",
+  "requested_operation": "update_issue_state",
+  "target": "GetOpir/forgejo-keycloak-rust-mcp#447",
+  "body": "{\"state\":\"open\",\"assignees\":[\"sa2\"]}"
+}
+```
+
+```json
+{
+  "operation": "update_issue_state",
+  "target": "GetOpir/forgejo-keycloak-rust-mcp#447",
+  "body": "{\"state\":\"open\",\"assignees\":[\"sa2\"]}",
+  "approval_id": "019f0c14-9f13-7e80-ae5f-5e3b82f5cc1a"
+}
+```
+
+`assignees: []` clears the set. Logins are exact: surrounding whitespace,
+duplicates, and values outside the bounded login grammar are rejected before
+any Forgejo request.
 
 ## Approval Store
 

@@ -66,6 +66,8 @@ context/status caps, and bounded UTF-8 string fields.
 
 The `4.3.0` artifact tests cover repository-read scope, Keycloak authentication, path and ID validation, exact run-and-artifact audit identity, bounded metadata, omission of upstream URLs and credentials, declared oversize rejection, mid-stream byte-cap termination, success only at EOF, and one downstream-failure audit on stream error or client drop.
 
+The `4.9.0` assignee tests cover the accepted replacement payload, clearing with an empty array, the readback mismatch when Forgejo drops an assignee, malformed/duplicated/whitespace-padded/oversized lists before any Forgejo request, the unchanged `update_issue_state` approval requirement, every unreviewed `EditIssueOption` field staying rejected, the bounded `repoGetAssignees` read and truncation flag, and assignee logins in issue and pull-request summaries.
+
 Unauthenticated `/mcp` requests should return `401`:
 
 ```sh
@@ -83,6 +85,8 @@ With a valid token, test these operation decisions:
 | `gateway_probe` | no `forgejo:repo:read` | `403 allowed=false` |
 | `get_branch_status` | `forgejo:repo:read` | `200 allowed=true approval_required=false` |
 | `list_repository_branches` | `forgejo:repo:read` | `200 allowed=true approval_required=false` |
+| `list_repository_assignees` | `forgejo:issue:read` | `200 allowed=true approval_required=false` |
+| `list_repository_assignees` | no `forgejo:issue:read` | `403 allowed=false` before Forgejo access |
 | `list_action_run_artifacts` | `forgejo:repo:read` | `200 allowed=true approval_required=false`; returned metadata contains gateway URLs only |
 | `get_branch_status` | no `forgejo:repo:read` | `403 allowed=false` before Forgejo access |
 | `submit_pull_request_review` with `COMMENT` or `REQUEST_CHANGES` | `forgejo:pr:write` | `200 allowed=true approval_required=false` |

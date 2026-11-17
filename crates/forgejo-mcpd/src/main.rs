@@ -1183,7 +1183,8 @@ fn structured_body_schema(operation: &str) -> Option<serde_json::Value> {
         "update_issue_state" => Some(body_object_schema(
             serde_json::json!({
                 "state": {"type": "string", "enum": ["open", "closed"]},
-                "title": string(), "labels": integers()
+                "title": string(), "labels": integers(),
+                "assignees": {"type": "array", "items": {"type": "string"}, "maxItems": 50, "uniqueItems": true}
             }),
             &["state"],
         )),
@@ -1360,6 +1361,7 @@ fn mcp_operation_input_schema(operation: &str) -> serde_json::Value {
         "update_branch_protection",
         "delete_repository",
         "list_repository_issues",
+        "list_repository_assignees",
         "create_issue",
         "create_issue_comment",
         "update_issue_state",
@@ -2252,7 +2254,7 @@ async fn execute_mcp_operation_for_principal(
                     request_id, state, principal, body, decision,
                 );
             }
-            "list_repository_issues" => {
+            "list_repository_issues" | "list_repository_assignees" => {
                 return phase2_list_response(request_id, state, principal, body, decision).await;
             }
             "list_repository_branches" => {
@@ -5322,6 +5324,20 @@ async fn phase2_list_response(
                 }
             }
         }
+        "list_repository_assignees" => {
+            let target = match parse_repository_target(&body, request_id) {
+                Ok(target) => target,
+                Err(response) => return response,
+            };
+            match access.forgejo.list_assignees(&access.token, &target).await {
+                Ok((assignees, status)) => {
+                    (serde_json::to_value(&assignees).unwrap_or_default(), status)
+                }
+                Err(err) => {
+                    return forgejo_error_response(request_id, "Forgejo assignee list failed", err);
+                }
+            }
+        }
         "list_pull_requests" => {
             let target = match parse_repository_target(&body, request_id) {
                 Ok(target) => target,
@@ -8142,6 +8158,8 @@ mod tests {
             "forgejo:repo:read".to_string(),
             "forgejo:repo:write".to_string(),
             "forgejo:pr:read".to_string(),
+            "forgejo:issue:read".to_string(),
+            "forgejo:issue:write".to_string(),
         ]);
         let tools = mcp_tool_descriptors(&OperationRegistry::current(), &scopes);
         let schema = |name: &str| {
@@ -8151,6 +8169,20 @@ mod tests {
         let list = schema("list_pull_requests");
         assert_eq!(list["required"], serde_json::json!(["target"]));
         assert!(list["properties"].get("body").is_none());
+
+        let assignees = schema("list_repository_assignees");
+        assert_eq!(assignees["required"], serde_json::json!(["target"]));
+        assert!(assignees["properties"].get("body").is_none());
+
+        let issue_state = super::structured_body_schema("update_issue_state").unwrap();
+        assert_eq!(issue_state["properties"]["assignees"]["type"], "array");
+        assert_eq!(
+            issue_state["properties"]["assignees"]["items"]["type"],
+            "string"
+        );
+        assert!(issue_state["properties"].get("assignee").is_none());
+        assert!(issue_state["properties"].get("due_date").is_none());
+        assert!(issue_state["properties"].get("milestone").is_none());
 
         let protection = super::structured_body_schema("update_branch_protection").unwrap();
         let fields = &protection["properties"];

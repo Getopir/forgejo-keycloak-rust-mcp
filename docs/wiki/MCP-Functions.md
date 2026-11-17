@@ -60,6 +60,7 @@ The endpoint validates the token and evaluates policy for these registered opera
 - `update_branch_protection` (required reviews and optional enabled CI/admin enforcement; explicitly approved safe exact-`main` creation)
 - `update_repository`
 - `list_repository_issues`
+- `list_repository_assignees`
 - `create_issue`
 - `create_issue_comment`
 - `list_pull_requests`
@@ -133,7 +134,8 @@ The staging body may set `content_encoding` to `gzip`; in that case `content` is
 
 Phase 2 baseline tools:
 
-- `list_repository_issues`: bounded issue summaries for `owner/repository`.
+- `list_repository_issues`: bounded issue summaries for `owner/repository`, including current assignee logins.
+- `list_repository_assignees`: bounded `owner/repository` read of at most 50 Forgejo logins that can be assigned to issues; reports whether the upstream list was truncated.
 - `create_issue`: additive issue creation for `owner/repository`.
 - `create_issue_comment`: additive issue or pull-request comment for `owner/repository#number`.
 - `list_pull_requests`: bounded pull-request summaries.

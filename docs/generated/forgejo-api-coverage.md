@@ -7,8 +7,8 @@ Generated from the pinned Forgejo Swagger document.
 - SHA-256: `dc84d216e852f0eed59b29db80e0bcebd91e7b127d62ba31ebd0ed9432a60bc3`
 - Refresh review: `docs/generated/forgejo-api-coverage-review-17.0.1.md`
 - Total operations: `512`
-- Semantic overlay operations: `45`
-- Disabled metadata-only operations: `467`
+- Semantic overlay operations: `47`
+- Disabled metadata-only operations: `465`
 - Approval-required operations: `284`
 - Destructive operations: `75`
 - Admin operations: `51`
@@ -53,6 +53,7 @@ scope, risk class, output limit, and approval policy.
 | MCP operation | Method | Path | Forgejo operationId | Risk | Approval |
 | --- | --- | --- | --- | --- | --- |
 | `list_notifications` | `GET` | `/notifications` | `notifyGetList` | `read_private` | `no` |
+| `create_organization_team` | `POST` | `/orgs/{org}/teams` | `orgCreateTeam` | `write_mutating` | `yes` |
 | `delete_repository` | `DELETE` | `/repos/{owner}/{repo}` | `repoDelete` | `destructive` | `yes` |
 | `list_repository_metadata` | `GET` | `/repos/{owner}/{repo}` | `repoGet` | `read_private` | `no` |
 | `update_repository` | `PATCH` | `/repos/{owner}/{repo}` | `repoEdit` | `write_mutating` | `yes` |
@@ -66,6 +67,7 @@ scope, risk class, output limit, and approval policy.
 | `list_action_run_jobs` | `GET` | `/repos/{owner}/{repo}/actions/runs/{run_id}/jobs` | `ListActionRunJobs` | `read_private` | `no` |
 | `rerun_action_run` | `POST` | `/repos/{owner}/{repo}/actions/runs/{run_id}/rerun` | `RerunActionRun` | `write_mutating` | `no` |
 | `dispatch_workflow` | `POST` | `/repos/{owner}/{repo}/actions/workflows/{workflowfilename}/dispatches` | `DispatchWorkflow` | `write_mutating` | `no` |
+| `list_repository_assignees` | `GET` | `/repos/{owner}/{repo}/assignees` | `repoGetAssignees` | `read_private` | `no` |
 | `update_branch_protection` | `POST` | `/repos/{owner}/{repo}/branch_protections` | `repoCreateBranchProtection` | `write_mutating` | `yes` |
 | `update_branch_protection` | `PATCH` | `/repos/{owner}/{repo}/branch_protections/{name}` | `repoEditBranchProtection` | `write_mutating` | `yes` |
 | `list_repository_branches` | `GET` | `/repos/{owner}/{repo}/branches` | `repoListBranches` | `read_private` | `no` |

@@ -34,11 +34,11 @@ The canonical wiki source lives in `docs/wiki` in the repository. Hosted Forgejo
 
 ## Release
 
-Current source candidate: `4.8.0`. Publication and deployment are verified as
+Current source candidate: `4.9.0`. Publication and deployment are verified as
 separate release operations.
 
 The `1.x` line is the pre-Forgejo-16 compatibility line. Release `4.0.0`
-supports stable Forgejo `16.0.x`; `4.8.0` also supports `17.0.x` from `17.0.1`.
+supports stable Forgejo `16.0.x`; `4.9.0` also supports `17.0.x` from `17.0.1`.
 Both retain final stateless MCP `2026-07-28` and a
 bounded `2025-03-26` client-migration profile.
 
@@ -48,3 +48,5 @@ The 4.7 candidate adds bounded same-event action-run rerun without a new human
 approval step. It does not claim a rerun is green CI. See [MCP Functions](MCP-Functions.md).
 
 The 4.8 candidate adds guarded failed-PR job retry with explicit whole-run artifact reset and dependent-job rerun effects. See [MCP Functions](MCP-Functions.md#failed-pr-job-rerun).
+
+The 4.9 candidate adds bounded issue-assignee read and write. `update_issue_state` accepts a reviewed `assignees` replacement (empty clears it) and fails when Forgejo drops it; `list_repository_assignees` exposes the generated assignee read under `forgejo:issue:read`. See [MCP Functions](MCP-Functions.md).

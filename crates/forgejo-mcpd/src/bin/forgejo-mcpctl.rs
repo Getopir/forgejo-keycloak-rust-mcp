@@ -35,6 +35,7 @@ enum Command {
     UpdateRepository(PullMutationArgs),
     DeleteRepository(ApprovalTargetArgs),
     RepositoryIssues(ListTargetArgs),
+    RepositoryAssignees(TargetArgs),
     CreateIssue(CreateIssueArgs),
     IssueComment(CommentArgs),
     PullRequests(ListTargetArgs),
@@ -473,6 +474,9 @@ impl Command {
                 args.limit,
                 args.cursor,
             ),
+            Command::RepositoryAssignees(args) => {
+                target_request("list_repository_assignees", args.target)
+            }
             Command::CreateIssue(args) => McpRequest {
                 operation: "create_issue",
                 requested_operation: None,

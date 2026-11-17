@@ -1,7 +1,7 @@
 # Features
 
 The completed `1.x` line is the compatibility line for Forgejo versions before
-`16.0.0`. Release `4.8.0` supports stable Forgejo `16.0.x` and `17.0.x` from `17.0.1`, with final MCP
+`16.0.0`. Release `4.9.0` supports stable Forgejo `16.0.x` and `17.0.x` from `17.0.1`, with final MCP
 `2026-07-28`; the historical `2.x` line introduced one reviewed semantic
 operation per minor release. See the
 [Forgejo 16 Release Plan](Forgejo-16-Release-Plan.md).
@@ -46,6 +46,7 @@ listening and exposes the required and verified versions in `/health`.
 - `list_repository_branches`
 - `create_branch`
 - `list_repository_issues`
+- `list_repository_assignees`
 - `create_issue_comment`
 - `list_pull_requests`
 - `create_pull_request`
