@@ -60,6 +60,7 @@ The endpoint validates the token and evaluates policy for these registered opera
 - `update_branch_protection` (required reviews and optional enabled CI/admin enforcement; explicitly approved safe exact-`main` creation)
 - `update_repository`
 - `list_repository_issues`
+- `list_issue_comments`
 - `create_issue`
 - `create_issue_comment`
 - `list_pull_requests`
@@ -134,10 +135,12 @@ The staging body may set `content_encoding` to `gzip`; in that case `content` is
 Phase 2 baseline tools:
 
 - `list_repository_issues`: bounded issue summaries for `owner/repository`.
+- `list_issue_comments`: one bounded conversation page for an issue or pull request (`owner/repository#number`), returning author, body, `created_at`, `updated_at`, and an explicit body-truncation marker; `next_cursor` means more comments remain.
 - `create_issue`: additive issue creation for `owner/repository`.
 - `create_issue_comment`: additive issue or pull-request comment for `owner/repository#number`.
 - `list_pull_requests`: bounded pull-request summaries.
 - `create_pull_request`: PR creation from a pushed branch through mapped identity, with optional assignee and reviewer request inputs. Successful responses return the normalized PR at `result.pull_request`. Configured repository queues reserve capacity atomically across shared-store writers and return `result.queue_admission`; reopen through `update_pull_request` uses the same gate. Dry runs explicitly do not reserve capacity.
+- `update_pull_request`: updates supported PR fields. `draft` sets draft state through the configured work-in-progress title prefix and is verified on readback; pass `draft_prefix` when the instance overrides the default `WIP:` / `[WIP]` pair.
 - `list_pull_request_reviews`: bounded review summaries for `owner/repository#number`.
 - `submit_pull_request_review`: submit an evidence-backed `COMMENT`, `REQUEST_CHANGES`, or `APPROVED` review as the mapped reviewer identity; pass the review text in `body` and the verdict in `state`. `COMMENT` and `REQUEST_CHANGES` require the provisioned `forgejo:pr:write`; `APPROVED` requires `forgejo:approval:grant`. Missing `state` defaults to `COMMENT`. `dry_run=true` returns a non-executing preview.
 - `get_pull_request_diff`: bounded pull-request metadata, changed-file summaries, and diff text for `owner/repository#number`.

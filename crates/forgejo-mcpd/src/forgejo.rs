@@ -854,6 +854,15 @@ pub struct UpdatePullRequestOptions {
     pub due_date: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unset_due_date: Option<bool>,
+    /// Forgejo derives draft state from a work-in-progress title prefix rather
+    /// than an editable column. The gateway translates this flag into the
+    /// title sent upstream and verifies the returned draft state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft: Option<bool>,
+    /// Optional configured WIP prefix when the instance overrides the default
+    /// `WIP:` / `[WIP]` pair. Never sent to Forgejo as a field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_prefix: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -1134,6 +1143,10 @@ pub struct NotificationSummary {
 #[derive(Debug, Clone, Deserialize)]
 struct ForgejoIssueComment {
     id: i64,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    user: Option<ForgejoUser>,
     html_url: Option<String>,
     created_at: Option<String>,
     updated_at: Option<String>,
@@ -1143,6 +1156,10 @@ struct ForgejoIssueComment {
 pub struct IssueCommentSummary {
     pub resource_uri: String,
     pub id: i64,
+    pub author: Option<String>,
+    pub body: Option<String>,
+    pub body_bytes: usize,
+    pub body_truncated: bool,
     pub html_url: Option<String>,
     pub created_at: Option<String>,
     pub updated_at: Option<String>,
@@ -1315,6 +1332,16 @@ pub enum ForgejoError {
     InvalidPullRequestUpdate,
     #[error("pull request update contains an invalid or oversized field")]
     InvalidPullRequestUpdateField,
+    #[error(
+        "pull request is a draft but its title has no recognized work-in-progress prefix; pass the configured draft_prefix to clear it"
+    )]
+    PullRequestDraftPrefixUnknown,
+    #[error(
+        "pull request title is only a work-in-progress prefix; give the pull request a title first"
+    )]
+    PullRequestDraftTitleEmpty,
+    #[error("pull request draft readback mismatch: expected {expected}, got {actual}")]
+    PullRequestDraftStateMismatch { expected: bool, actual: bool },
     #[error("reviewer request body must be JSON with at least one bounded reviewer")]
     InvalidReviewerRequest,
     #[error(
@@ -1429,6 +1456,11 @@ impl ForgejoClient {
     /// before the compact `commit` object, so total response size must not be
     /// confused with the amount retained in memory.
     pub const MAX_FILE_WRITE_PARSE_BYTES: usize = 1536 * 1024;
+    /// Largest upstream issue-comment thread read accepted before pagination.
+    /// The response is bounded as one complete JSON document.
+    pub const MAX_COMMENT_RESPONSE_BYTES: usize = 1024 * 1024;
+    /// Per-comment body bytes returned before an explicit truncation marker.
+    pub const MAX_COMMENT_BODY_BYTES: usize = 16 * 1024;
 
     pub fn with_timeouts(
         base_url: impl Into<String>,
@@ -2475,6 +2507,51 @@ impl ForgejoClient {
         ))
     }
 
+    /// Read one bounded page of conversation comments for an issue or pull
+    /// request. Forgejo stores pull-request conversation comments on the issue
+    /// endpoint and returns the complete thread at once; the gateway applies
+    /// the page window locally so callers still receive the ordinary
+    /// `limit`/`next_cursor` contract.
+    pub async fn list_issue_comments(
+        &self,
+        token: &str,
+        target: &NumberedTarget,
+        page: PageRequest,
+        max_input_bytes: usize,
+    ) -> Result<(Page<IssueCommentSummary>, u16), ForgejoError> {
+        tokio::time::timeout(self.request_timeout, async {
+            let url = format!(
+                "{}/api/v1/repos/{}/{}/issues/{}/comments",
+                self.base_url, target.repository.owner, target.repository.repo, target.number
+            );
+            let (comments, status) = self
+                .get_diagnostic_json::<Vec<ForgejoIssueComment>>(token, url, &[], max_input_bytes)
+                .await?;
+            let total = comments.len();
+            let start = (page.page.saturating_sub(1) as usize).saturating_mul(page.limit as usize);
+            let items = comments
+                .into_iter()
+                .skip(start)
+                .take(page.limit as usize)
+                .map(|comment| IssueCommentSummary::from_comment(comment, target))
+                .collect::<Vec<_>>();
+            let next_cursor = (start.saturating_add(items.len()) < total)
+                .then(|| page.page.saturating_add(1).to_string());
+            Ok((
+                Page {
+                    items,
+                    limit: page.limit,
+                    next_cursor,
+                },
+                status,
+            ))
+        })
+        .await
+        .map_err(|_| {
+            ForgejoError::Request("Forgejo issue-comment operation timed out".to_string())
+        })?
+    }
+
     pub async fn list_pull_requests(
         &self,
         token: &str,
@@ -2687,6 +2764,69 @@ impl ForgejoClient {
         options: &UpdatePullRequestOptions,
     ) -> Result<(PullRequestSummary, u16), ForgejoError> {
         options.validate()?;
+        let mut options = options.clone();
+        let desired_draft = options.draft;
+        if let Some(desired) = desired_draft {
+            // Forgejo computes draft from a configurable title prefix and has no
+            // draft column. Reading the current pull request is the only way to
+            // translate the requested boolean without silently changing nothing.
+            let (current, _) = self.get_pull_request(token, target).await?;
+            let current_draft = current.draft.unwrap_or(false);
+            let explicit_title = options.title.take();
+            let source_title = explicit_title.as_deref().unwrap_or(&current.title);
+            let prefixes = draft_prefixes(options.draft_prefix.as_deref());
+            let matched = draft_prefix_match(source_title, &prefixes);
+            match (desired, matched) {
+                (false, Some(prefix)) => {
+                    let remainder = source_title[prefix.len()..].trim_start();
+                    if remainder.is_empty() {
+                        return Err(ForgejoError::PullRequestDraftTitleEmpty);
+                    }
+                    options.title = Some(remainder.to_string());
+                }
+                (false, None) => {
+                    if explicit_title.is_some() {
+                        // A caller-supplied title without a prefix is already
+                        // ready; keep it so a simultaneous title edit applies.
+                        options.title = explicit_title;
+                    } else if current_draft {
+                        return Err(ForgejoError::PullRequestDraftPrefixUnknown);
+                    }
+                }
+                (true, Some(_)) => {
+                    options.title = explicit_title;
+                }
+                (true, None) => {
+                    let prefix = options
+                        .draft_prefix
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .unwrap_or("WIP:");
+                    let separator = if prefix.chars().last().is_some_and(char::is_whitespace) {
+                        ""
+                    } else {
+                        " "
+                    };
+                    options.title = Some(format!("{prefix}{separator}{source_title}"));
+                }
+            }
+            if !options.has_forgejo_field() {
+                if current.draft == Some(desired) {
+                    // The pull request is already in the requested state and no
+                    // other field was supplied; do not generate a no-op mutation.
+                    return Ok((current, 200));
+                }
+                // The title already carries the prefix this gateway would use,
+                // yet Forgejo reports the opposite state. Silently posting an
+                // empty update would repeat the defect this operation repairs.
+                return Err(ForgejoError::PullRequestDraftStateMismatch {
+                    expected: desired,
+                    actual: current_draft,
+                });
+            }
+        }
+        let payload = options.to_forgejo_payload()?;
         let url = format!(
             "{}/api/v1/repos/{}/{}/pulls/{}",
             self.base_url, target.repository.owner, target.repository.repo, target.number
@@ -2695,7 +2835,7 @@ impl ForgejoClient {
             .http
             .patch(url)
             .header(reqwest::header::AUTHORIZATION, format!("token {token}"))
-            .json(options)
+            .json(&payload)
             .send()
             .await
             .map_err(|err| ForgejoError::Request(err.to_string()))?;
@@ -2713,6 +2853,15 @@ impl ForgejoClient {
             PullRequestSummary::from_pull_request(pull, &target.repository).ok_or_else(|| {
                 ForgejoError::Request("Forgejo returned a sparse pull-request update".to_string())
             })?;
+        if let Some(desired) = desired_draft {
+            let actual = pull.draft.unwrap_or(false);
+            if actual != desired {
+                return Err(ForgejoError::PullRequestDraftStateMismatch {
+                    expected: desired,
+                    actual,
+                });
+            }
+        }
         Ok((pull, status.as_u16()))
     }
 
@@ -4275,17 +4424,7 @@ impl UpdatePullRequestOptions {
     }
 
     fn validate(&self) -> Result<(), ForgejoError> {
-        let has_field = self.title.is_some()
-            || self.body.is_some()
-            || self.base.is_some()
-            || self.state.is_some()
-            || self.allow_maintainer_edit.is_some()
-            || self.assignee.is_some()
-            || self.assignees.is_some()
-            || self.labels.is_some()
-            || self.milestone.is_some()
-            || self.due_date.is_some()
-            || self.unset_due_date.is_some();
+        let has_field = self.has_forgejo_field() || self.draft.is_some();
         if !has_field {
             return Err(ForgejoError::InvalidPullRequestUpdate);
         }
@@ -4319,11 +4458,61 @@ impl UpdatePullRequestOptions {
                 .due_date
                 .as_ref()
                 .is_some_and(|value| value.trim().is_empty() || value.len() > 64)
+            || self.draft_prefix.as_ref().is_some_and(|value| {
+                value.trim().is_empty() || value.len() > 32 || value.chars().any(char::is_control)
+            })
         {
             return Err(ForgejoError::InvalidPullRequestUpdateField);
         }
         Ok(())
     }
+
+    /// Fields Forgejo accepts directly. Draft state is translated into `title`
+    /// and is never sent as its own upstream field.
+    fn has_forgejo_field(&self) -> bool {
+        self.title.is_some()
+            || self.body.is_some()
+            || self.base.is_some()
+            || self.state.is_some()
+            || self.allow_maintainer_edit.is_some()
+            || self.assignee.is_some()
+            || self.assignees.is_some()
+            || self.labels.is_some()
+            || self.milestone.is_some()
+            || self.due_date.is_some()
+            || self.unset_due_date.is_some()
+    }
+
+    fn to_forgejo_payload(&self) -> Result<serde_json::Value, ForgejoError> {
+        let mut value =
+            serde_json::to_value(self).map_err(|err| ForgejoError::Request(err.to_string()))?;
+        if let Some(object) = value.as_object_mut() {
+            object.remove("draft");
+            object.remove("draft_prefix");
+        }
+        Ok(value)
+    }
+}
+
+fn draft_prefixes(override_prefix: Option<&str>) -> Vec<String> {
+    match override_prefix
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(prefix) => vec![prefix.to_string()],
+        None => vec!["WIP:".to_string(), "[WIP]".to_string()],
+    }
+}
+
+fn draft_prefix_match<'a>(title: &str, prefixes: &'a [String]) -> Option<&'a str> {
+    prefixes
+        .iter()
+        .find(|prefix| {
+            title
+                .get(..prefix.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+        })
+        .map(String::as_str)
 }
 
 impl RequestReviewersOptions {
@@ -5722,15 +5911,32 @@ impl From<ForgejoNotification> for NotificationSummary {
 
 impl IssueCommentSummary {
     fn from_comment(value: ForgejoIssueComment, target: &NumberedTarget) -> Self {
+        let ForgejoIssueComment {
+            id,
+            mut body,
+            user,
+            html_url,
+            created_at,
+            updated_at,
+        } = value;
+        let body_bytes = body.as_ref().map_or(0, String::len);
+        let body_truncated = body_bytes > ForgejoClient::MAX_COMMENT_BODY_BYTES;
+        if let Some(value) = body.take() {
+            body = Some(bounded_string(value, ForgejoClient::MAX_COMMENT_BODY_BYTES));
+        }
         Self {
             resource_uri: format!(
                 "forgejo://issue-comment/{}/{}/{}/{}",
-                target.repository.owner, target.repository.repo, target.number, value.id
+                target.repository.owner, target.repository.repo, target.number, id
             ),
-            id: value.id,
-            html_url: value.html_url,
-            created_at: value.created_at,
-            updated_at: value.updated_at,
+            id,
+            author: user.and_then(|user| user.login),
+            body,
+            body_bytes,
+            body_truncated,
+            html_url,
+            created_at,
+            updated_at,
         }
     }
 }
@@ -8202,6 +8408,260 @@ mod tests {
                 "POST /api/v1/repos/rawholding/example/pulls/42/requested_reviewers HTTP/1.1\r\n"
             ]
         );
+    }
+
+    fn pull_response(number: u64, title: &str, draft: bool) -> String {
+        serde_json::json!({
+            "number": number,
+            "title": title,
+            "state": "open",
+            "html_url": format!("https://forgejo.example/rawholding/example/pulls/{number}"),
+            "draft": draft,
+            "head": {"ref": "feature", "sha": "abc123"},
+            "base": {"ref": "main", "sha": "def456"}
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn pull_request_draft_false_strips_the_wip_prefix_and_verifies_readback() {
+        let (address, server) = spawn_body_capture_server(vec![
+            ("200 OK", pull_response(42, "WIP: Ready change", true)),
+            ("200 OK", pull_response(42, "Ready change", false)),
+        ]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let target = NumberedTarget::parse("rawholding/example#42").unwrap();
+        let update = UpdatePullRequestOptions::from_body(Some(r#"{"draft":false}"#)).unwrap();
+
+        let (pull, status) = client
+            .update_pull_request("token", &target, &update)
+            .await
+            .unwrap();
+
+        assert_eq!(status, 200);
+        assert_eq!(pull.title, "Ready change");
+        assert_eq!(pull.draft, Some(false));
+        let requests = server.join().unwrap();
+        assert_eq!(
+            requests[0].0,
+            "GET /api/v1/repos/rawholding/example/pulls/42 HTTP/1.1\r\n"
+        );
+        assert_eq!(
+            requests[1].0,
+            "PATCH /api/v1/repos/rawholding/example/pulls/42 HTTP/1.1\r\n"
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&requests[1].1).unwrap(),
+            serde_json::json!({"title": "Ready change"})
+        );
+    }
+
+    #[tokio::test]
+    async fn pull_request_draft_true_adds_the_wip_prefix_and_verifies_readback() {
+        let (address, server) = spawn_body_capture_server(vec![
+            ("200 OK", pull_response(42, "Ready change", false)),
+            ("200 OK", pull_response(42, "WIP: Ready change", true)),
+        ]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let target = NumberedTarget::parse("rawholding/example#42").unwrap();
+        let update = UpdatePullRequestOptions::from_body(Some(r#"{"draft":true}"#)).unwrap();
+
+        let (pull, status) = client
+            .update_pull_request("token", &target, &update)
+            .await
+            .unwrap();
+
+        assert_eq!(status, 200);
+        assert_eq!(pull.title, "WIP: Ready change");
+        assert_eq!(pull.draft, Some(true));
+        let requests = server.join().unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&requests[1].1).unwrap(),
+            serde_json::json!({"title": "WIP: Ready change"})
+        );
+    }
+
+    #[tokio::test]
+    async fn pull_request_draft_false_rejects_an_unrecognized_prefix_without_mutating() {
+        let (address, server) =
+            spawn_body_capture_server(vec![("200 OK", pull_response(42, "Ready change", true))]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let target = NumberedTarget::parse("rawholding/example#42").unwrap();
+        let update = UpdatePullRequestOptions::from_body(Some(r#"{"draft":false}"#)).unwrap();
+
+        let error = client
+            .update_pull_request("token", &target, &update)
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, ForgejoError::PullRequestDraftPrefixUnknown));
+        assert_eq!(server.join().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn pull_request_draft_already_desired_skips_the_mutation() {
+        let (address, server) =
+            spawn_body_capture_server(vec![("200 OK", pull_response(42, "Ready change", false))]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let target = NumberedTarget::parse("rawholding/example#42").unwrap();
+        let update = UpdatePullRequestOptions::from_body(Some(r#"{"draft":false}"#)).unwrap();
+
+        let (pull, status) = client
+            .update_pull_request("token", &target, &update)
+            .await
+            .unwrap();
+
+        assert_eq!(status, 200);
+        assert_eq!(pull.draft, Some(false));
+        assert_eq!(server.join().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn pull_request_draft_readback_mismatch_fails() {
+        let (address, server) = spawn_body_capture_server(vec![
+            ("200 OK", pull_response(42, "WIP: Ready change", true)),
+            ("200 OK", pull_response(42, "Ready change", true)),
+        ]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let target = NumberedTarget::parse("rawholding/example#42").unwrap();
+        let update = UpdatePullRequestOptions::from_body(Some(r#"{"draft":false}"#)).unwrap();
+
+        let error = client
+            .update_pull_request("token", &target, &update)
+            .await
+            .unwrap_err();
+
+        assert!(matches!(
+            error,
+            ForgejoError::PullRequestDraftStateMismatch {
+                expected: false,
+                actual: true
+            }
+        ));
+        assert_eq!(server.join().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn issue_comments_are_paginated_bounded_and_marked_truncated() {
+        let long = "a".repeat(ForgejoClient::MAX_COMMENT_BODY_BYTES + 10);
+        let comments = serde_json::json!([
+            {
+                "id": 1,
+                "body": "first",
+                "user": {"login": "alice"},
+                "html_url": "https://forgejo.example/rawholding/example/issues/42#issuecomment-1",
+                "created_at": "2026-11-01T09:00:00Z",
+                "updated_at": "2026-11-01T09:00:00Z"
+            },
+            {
+                "id": 2,
+                "body": long,
+                "user": {"login": "bob"},
+                "html_url": "https://forgejo.example/rawholding/example/issues/42#issuecomment-2",
+                "created_at": "2026-11-02T09:00:00Z",
+                "updated_at": "2026-11-02T10:00:00Z"
+            },
+            {"id": 3, "body": "third", "created_at": "2026-11-03T09:00:00Z"}
+        ])
+        .to_string();
+        let (address, server) = spawn_json_sequence(vec![("200 OK", comments)]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let target = NumberedTarget::parse("rawholding/example#42").unwrap();
+
+        let (page, status) = client
+            .list_issue_comments(
+                "token",
+                &target,
+                PageRequest { page: 2, limit: 1 },
+                ForgejoClient::MAX_COMMENT_RESPONSE_BYTES,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(status, 200);
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].id, 2);
+        assert_eq!(page.items[0].author.as_deref(), Some("bob"));
+        assert_eq!(
+            page.items[0].resource_uri,
+            "forgejo://issue-comment/rawholding/example/42/2"
+        );
+        assert_eq!(
+            page.items[0].body_bytes,
+            ForgejoClient::MAX_COMMENT_BODY_BYTES + 10
+        );
+        assert!(page.items[0].body_truncated);
+        assert_eq!(
+            page.items[0].body.as_ref().unwrap().len(),
+            ForgejoClient::MAX_COMMENT_BODY_BYTES
+        );
+        assert_eq!(page.next_cursor.as_deref(), Some("3"));
+        assert_eq!(
+            server.join().unwrap(),
+            vec!["GET /api/v1/repos/rawholding/example/issues/42/comments HTTP/1.1\r\n"]
+        );
+    }
+
+    #[tokio::test]
+    async fn issue_comments_return_no_cursor_at_the_end_and_an_empty_thread() {
+        let comments = serde_json::json!([
+            {"id": 1, "body": "only", "user": {"login": "alice"}}
+        ])
+        .to_string();
+        let (address, server) = spawn_json_sequence(vec![("200 OK", comments)]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let target = NumberedTarget::parse("rawholding/example#42").unwrap();
+
+        let (page, status) = client
+            .list_issue_comments(
+                "token",
+                &target,
+                PageRequest { page: 1, limit: 50 },
+                ForgejoClient::MAX_COMMENT_RESPONSE_BYTES,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(status, 200);
+        assert_eq!(page.items.len(), 1);
+        assert!(!page.items[0].body_truncated);
+        assert_eq!(page.next_cursor, None);
+        assert_eq!(server.join().unwrap().len(), 1);
     }
 
     #[test]

@@ -1200,7 +1200,17 @@ fn structured_body_schema(operation: &str) -> Option<serde_json::Value> {
                 "title": string(), "body": string(), "base": string(), "state": string(),
                 "allow_maintainer_edit": boolean(), "assignee": string(), "assignees": strings(),
                 "labels": integers(), "milestone": {"type": "integer"}, "due_date": string(),
-                "unset_due_date": boolean()
+                "unset_due_date": boolean(),
+                "draft": {
+                    "type": "boolean",
+                    "description": "Set draft state. Forgejo derives it from the configured work-in-progress title prefix; the gateway adds or strips that prefix and verifies the returned state."
+                },
+                "draft_prefix": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 32,
+                    "description": "Optional configured work-in-progress prefix when the instance overrides the default WIP: / [WIP] pair."
+                }
             }),
             &[],
         )),
@@ -1360,6 +1370,7 @@ fn mcp_operation_input_schema(operation: &str) -> serde_json::Value {
         "update_branch_protection",
         "delete_repository",
         "list_repository_issues",
+        "list_issue_comments",
         "create_issue",
         "create_issue_comment",
         "update_issue_state",
@@ -1469,6 +1480,7 @@ fn mcp_operation_input_schema(operation: &str) -> serde_json::Value {
         "forgejo_api_coverage",
         "list_repository_branches",
         "list_repository_issues",
+        "list_issue_comments",
         "list_pull_requests",
         "list_pull_request_reviews",
         "list_releases",
@@ -2267,6 +2279,7 @@ async fn execute_mcp_operation_for_principal(
             }
             "list_pull_requests"
             | "list_pull_request_reviews"
+            | "list_issue_comments"
             | "list_releases"
             | "list_action_runs"
             | "list_action_run_artifacts"
@@ -5377,6 +5390,31 @@ async fn phase2_list_response(
                 }
             }
         }
+        "list_issue_comments" => {
+            let target = match parse_numbered_target(&body, request_id) {
+                Ok(target) => target,
+                Err(response) => return response,
+            };
+            match access
+                .forgejo
+                .list_issue_comments(
+                    &access.token,
+                    &target,
+                    page,
+                    ForgejoClient::MAX_COMMENT_RESPONSE_BYTES,
+                )
+                .await
+            {
+                Ok((page, status)) => (serde_json::to_value(&page).unwrap_or_default(), status),
+                Err(err) => {
+                    return forgejo_error_response(
+                        request_id,
+                        "Forgejo issue-comment list failed",
+                        err,
+                    );
+                }
+            }
+        }
         "list_releases" => {
             let target = match parse_repository_target(&body, request_id) {
                 Ok(target) => target,
@@ -8142,6 +8180,7 @@ mod tests {
             "forgejo:repo:read".to_string(),
             "forgejo:repo:write".to_string(),
             "forgejo:pr:read".to_string(),
+            "forgejo:issue:read".to_string(),
         ]);
         let tools = mcp_tool_descriptors(&OperationRegistry::current(), &scopes);
         let schema = |name: &str| {
@@ -8151,6 +8190,17 @@ mod tests {
         let list = schema("list_pull_requests");
         assert_eq!(list["required"], serde_json::json!(["target"]));
         assert!(list["properties"].get("body").is_none());
+
+        let comments = schema("list_issue_comments");
+        assert_eq!(comments["required"], serde_json::json!(["target"]));
+        assert!(comments["properties"].get("body").is_none());
+        assert_eq!(comments["properties"]["limit"]["minimum"], 1);
+        assert_eq!(comments["properties"]["cursor"]["type"], "string");
+
+        let update = super::structured_body_schema("update_pull_request").unwrap();
+        assert_eq!(update["properties"]["draft"]["type"], "boolean");
+        assert_eq!(update["properties"]["draft_prefix"]["maxLength"], 32);
+        assert_eq!(update["properties"]["draft_prefix"]["minLength"], 1);
 
         let protection = super::structured_body_schema("update_branch_protection").unwrap();
         let fields = &protection["properties"];
