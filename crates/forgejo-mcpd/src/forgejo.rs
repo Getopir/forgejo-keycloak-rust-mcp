@@ -8892,4 +8892,25 @@ mod tests {
             "GET /api/v1/repos/rawholding/example/assignees HTTP/1.1\r\n"
         );
     }
+
+    #[tokio::test]
+    async fn list_assignees_truncates_above_the_fifty_login_bound() {
+        let users = (0..51)
+            .map(|index| serde_json::json!({ "login": format!("agent{index}") }))
+            .collect::<Vec<_>>();
+        let (address, server) =
+            spawn_body_capture_server(vec![("200 OK", serde_json::to_string(&users).unwrap())]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let target = RepositoryTarget::parse("rawholding/example").unwrap();
+        let (result, _) = client.list_assignees("token", &target).await.unwrap();
+        assert_eq!(result.returned, 50);
+        assert!(result.truncated);
+        assert_eq!(result.assignees.len(), 50);
+        server.join().unwrap();
+    }
 }
