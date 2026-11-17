@@ -3,11 +3,13 @@
 Clean-room Rust MCP gateway for Forgejo with Keycloak identity and Forgejo ACL
 enforcement.
 
-The 4.7 candidate adds same-event `rerun_action_run` under existing repository
-write authority, with exact-run/job proof, bounded receipts and explicit unknown
-outcomes. Forgejo 16 remains supported for older operations; rerun is available
+The 4.8 candidate adds `rerun_failed_action_job` for one failed job in a terminal
+failed same-repository PR run at the current open PR head. It requires explicit
+authorization to invalidate ALL run artifacts and rerun dependent jobs. Both rerun
+operations use existing repository-write authority, bounded exact-run/job proof
+and explicit unknown outcomes. Forgejo 16 remains supported for older operations; rerun is available
 only on reviewed stable Forgejo 17.0.x from 17.0.1. See the
-[operation reference](../../docs/mcp-functions.md#same-event-action-run-rerun).
+[operation reference](../../docs/mcp-functions.md#failed-pr-job-rerun).
 
 Release `4.4.0` extends `update_branch_protection` with independently approved required CI checks, administrator enforcement and safe creation of an absent exact `main` rule. See [operation settings and approval requirements](../../docs/mcp-functions.md#branch-protection).
 

@@ -3,7 +3,7 @@
 //! Authenticated same-event rerun with exact preflight attribution and no implicit replay.
 
 use super::*;
-use forgejo::{ActionRerunError, ActionRerunOutcome, ActionRerunRequest};
+use forgejo::{ActionJobRerunRequest, ActionRerunError, ActionRerunOutcome, ActionRerunRequest};
 
 pub(super) async fn rerun_response(
     request_id: Uuid,
@@ -33,13 +33,24 @@ pub(super) async fn rerun_response(
         }
         let target = NumberedTarget::parse(body.target.as_deref().unwrap_or_default())
             .map_err(|_| ActionRerunError::InvalidRequest)?;
-        let request = ActionRerunRequest::from_body(
-            body.body.as_deref(),
-            state.action_log_limits.input_bytes,
-        )?;
-        Ok((target, request))
+        let (request, job_request) = if body.operation == "rerun_failed_action_job" {
+            let job = ActionJobRerunRequest::from_body(
+                body.body.as_deref(),
+                state.action_log_limits.input_bytes,
+            )?;
+            (job.run_request(), Some(job))
+        } else {
+            (
+                ActionRerunRequest::from_body(
+                    body.body.as_deref(),
+                    state.action_log_limits.input_bytes,
+                )?,
+                None,
+            )
+        };
+        Ok((target, request, job_request))
     })();
-    let (target, request) = match parsed {
+    let (target, request, job_request) = match parsed {
         Ok(parsed) => parsed,
         Err(error) => {
             record(&audit_body, None, AuditDecision::Deny, None);
@@ -55,6 +66,14 @@ pub(super) async fn rerun_response(
         request.expected_attempt,
         request.expected_status.as_str()
     ));
+    if let Some(job) = &job_request {
+        audit_body.target = audit_body.target.map(|target| {
+            format!(
+                "{target}&job_id={}&run_artifact_reset=true&dependent_jobs_may_rerun=true",
+                job.job_id
+            )
+        });
+    }
     let access = match forgejo_access(&state, &principal, request_id) {
         Ok(access) => access,
         Err(response) => {
@@ -118,6 +137,12 @@ pub(super) async fn rerun_response(
         envelope.result = Some(serde_json::json!({"dry_run":true,"would_execute":false,
             "run_id":target.number,"expected_head_sha":request.expected_head_sha,
             "expected_attempt":request.expected_attempt,"expected_status":request.expected_status}));
+        if let Some(job) = &job_request {
+            let preview = envelope.result.as_mut().expect("preview is present");
+            preview["job_id"] = job.job_id.into();
+            preview["run_artifact_reset_authorized"] = true.into();
+            preview["dependent_jobs_may_rerun"] = true.into();
+        }
         if serde_json::to_vec(&envelope)
             .expect("typed rerun preview serializes")
             .len()
@@ -143,11 +168,21 @@ pub(super) async fn rerun_response(
         );
         return (StatusCode::OK, Json(envelope)).into_response();
     }
-    match access
-        .forgejo
-        .rerun_action_run(&access.token, &target, &request, limits)
-        .await
-    {
+    let outcome = match job_request {
+        Some(job) => {
+            access
+                .forgejo
+                .rerun_failed_action_job(&access.token, &target, &job, limits)
+                .await
+        }
+        None => {
+            access
+                .forgejo
+                .rerun_action_run(&access.token, &target, &request, limits)
+                .await
+        }
+    };
+    match outcome {
         Ok((summary, upstream)) => {
             let unknown = summary.outcome == ActionRerunOutcome::Unknown;
             record(

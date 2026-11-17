@@ -22,7 +22,7 @@ Clean-room Rust MCP gateway for Forgejo with Keycloak identity and Forgejo ACL e
 | `2.x` starting with `2.0.0` | Forgejo `16.0.0` only |
 | `3.x` starting with `3.0.1` | Stable Forgejo `16.0.x` patch releases |
 | `4.0.0` through `4.6.x` | Stable Forgejo `16.0.x`; MCP `2026-07-28` with bounded `2025-03-26` compatibility |
-| `4.7.0` | Stable Forgejo `16.0.x` and `17.0.x` from `17.0.1`; same-event rerun requires the reviewed `17.0.1` API |
+| `4.8.0` | Stable Forgejo `16.0.x` and `17.0.x` from `17.0.1`; same-event rerun requires the reviewed `17.0.1` API |
 
 Version `4.3.0` adds bounded action-run artifact metadata and an authenticated gateway download stream that never exposes the mapped Forgejo credential or artifact bytes through MCP. Version `4.0.0` makes final MCP `2026-07-28` the primary stateless protocol,
 adds `server/discover` and Streamable HTTP metadata validation, and retains the
@@ -31,7 +31,7 @@ Version `3.0.1` accepts stable Forgejo `16.0.x` security and bug-fix patches.
 Version `3.0.0` adds bounded source/check/action reads and approval-backed
 source, pull-request, branch, and repository lifecycle writes. Version `2.1.0`
 verifies the configured Forgejo server through
-`/api/v1/version` before listening. Release `4.7.0` retains the reviewed `16.0.x` compatibility line and adds
+`/api/v1/version` before listening. Release `4.8.0` retains the reviewed `16.0.x` compatibility line and adds
 stable `17.0.x` from `17.0.1`. Build metadata such as
 `17.0.1+gitea-1.22.0` is accepted; other release lines and prereleases are refused.
 
@@ -65,6 +65,8 @@ This project does not copy or translate GPL implementation code from other Forge
 ## Current Scope
 
 Structured staged commits can preserve regular, executable, and symlink modes through a separately verified strict-CAS backend. Mode support requires a fresh backend capability check and a deployment canary; unpatched backend updates fail closed for mode writes. Ordinary publication stays compatible. See the [mode-aware publication reference](docs/mcp-functions.md) and [configuration](docs/configuration.md).
+
+The `4.8.0` candidate adds `rerun_failed_action_job` for a terminal failed same-repository PR run at its current open PR head. The selected failed job and its dependent jobs rerun, and ALL parent-run artifacts are invalidated. Explicit `allow_run_artifact_reset:true` is required under the existing repository-write authority. The gateway serializes both rerun operations per run within one process. See the [job rerun reference](docs/mcp-functions.md#failed-pr-job-rerun) and [release notes](docs/release-notes/4.8.0.md).
 
 The `4.7.0` candidate adds `rerun_action_run` for one same-event CI rerun under existing repository-write authority. It verifies the exact run, terminal state and real job attempts before one POST, and reports acceptance or an explicit non-replayable uncertain outcome. Forgejo 16 keeps its previous operations; rerun is available only on the reviewed Forgejo 17 line. See the [rerun reference](docs/mcp-functions.md#same-event-action-run-rerun) and [release notes](docs/release-notes/4.7.0.md).
 

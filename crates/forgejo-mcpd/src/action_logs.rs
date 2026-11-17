@@ -74,18 +74,24 @@ impl ActionLogError {
 }
 
 #[derive(Debug, Deserialize)]
-struct RunRepository {
-    id: u64,
-    full_name: String,
+pub(super) struct RunRepository {
+    pub(super) id: u64,
+    pub(super) full_name: String,
 }
 
 #[derive(Debug, Deserialize)]
 pub(super) struct Run {
     id: u64,
     commit_sha: String,
-    repository: RunRepository,
+    pub(super) repository: RunRepository,
     #[serde(default)]
     pub(super) status: Option<String>,
+    #[serde(default)]
+    pub(super) prettyref: Option<String>,
+    #[serde(default)]
+    pub(super) event: Option<String>,
+    #[serde(default)]
+    pub(super) trigger_event: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]

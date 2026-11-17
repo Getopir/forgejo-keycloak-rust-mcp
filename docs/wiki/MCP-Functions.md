@@ -245,3 +245,15 @@ Actions bounds and credential-safe transport apply. See the
 [complete reference](../mcp-functions.md#same-event-action-run-rerun).
 
 Commit staging has configurable preflight budgets: `FORGEJO_MCPD_COMMIT_FILES` defaults to 20000 files (maximum 100000), and `FORGEJO_MCPD_COMMIT_SOURCE_BYTES` defaults to 268435456 decoded source bytes (maximum 1073741824). Every staged record is checked before file contents are loaded; gzip does not reduce the charged decoded size. Budget failures return HTTP 413 without an upstream mutation. Tree reads validate complete paginated inventories and cache them per immutable tree; final deletion checks require proven absence and never treat request failures as deletion success.
+
+## Failed-PR job rerun
+
+`rerun_failed_action_job` retries a selected failed API job only after the complete run has failed and all jobs are terminal, with no cancelled jobs. Its normal same-repository PR must remain open and unmerged at the exact expected head. Both run event fields, PR number and complete job identity must remain stable across two preflight observations.
+
+The target is `owner/repository#<API run id>`. Its required body fields are `expected_head_sha`, `expected_attempt` (the selected job's actual attempt), `job_id` and `allow_run_artifact_reset:true`. Forgejo invalidates **ALL parent-run artifacts** and reruns dependent jobs, including successful or skipped dependents. It cannot promise that only the selected job executes. Existing repository-write authority and Forgejo ACLs apply without a new approval.
+
+Stable Forgejo 17.0.x from 17.0.1 is required. Both rerun entrypoints serialize per run within one process under the whole deadline. Assign one owner across processes; there is no upstream CAS or idempotency key. Acceptance is not green CI, and unknown POST outcomes must be reconciled without automatic retry. Dry run checks local fields and mapping only. See the [full reference](../mcp-functions.md#failed-pr-job-rerun) for effects, bounds and audit evidence.
+
+```sh
+forgejo-mcpctl rerun-failed-action-job example/project#733 --expected-head-sha 0123456789abcdef0123456789abcdef01234567 --expected-attempt 2 --job-id 91 --allow-run-artifact-reset --dry-run
+```

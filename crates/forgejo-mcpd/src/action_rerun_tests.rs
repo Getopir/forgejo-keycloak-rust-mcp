@@ -11,7 +11,10 @@ enum Reply {
     Json(serde_json::Value),
     Status(u16, &'static str),
     Drop,
-    Hold,
+    Hold {
+        entered: tokio::sync::oneshot::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    },
     Redirect(String),
 }
 #[derive(Debug)]
@@ -75,8 +78,9 @@ fn server(replies: Vec<Reply>) -> (ForgejoClient, std::thread::JoinHandle<Vec<Re
                 Reply::Status(status, body) => Some((status, body.to_string(), String::new())),
                 Reply::Redirect(url) => Some((302, String::new(), format!("Location: {url}\r\n"))),
                 Reply::Drop => None,
-                Reply::Hold => {
-                    std::thread::sleep(Duration::from_millis(600));
+                Reply::Hold { entered, release } => {
+                    let _ = entered.send(());
+                    let _ = release.recv();
                     None
                 }
             };
@@ -141,6 +145,296 @@ fn proof() -> Vec<Reply> {
         Reply::Json(run()),
         Reply::Json(jobs()),
     ]
+}
+
+fn failed_job_request() -> ActionJobRerunRequest {
+    ActionJobRerunRequest::from_body(
+        Some(
+            &serde_json::json!({"expected_head_sha":HEAD,
+        "expected_attempt":2,"job_id":91,"allow_run_artifact_reset":true})
+            .to_string(),
+        ),
+        4096,
+    )
+    .unwrap()
+}
+
+fn pr_run() -> serde_json::Value {
+    let mut value = run();
+    value["prettyref"] = serde_json::json!("#8");
+    value["event"] = serde_json::json!("pull_request");
+    value["trigger_event"] = serde_json::json!("pull_request");
+    value
+}
+
+fn pr() -> serde_json::Value {
+    serde_json::json!({"number":8,"state":"open","merged":false,"head":{"sha":HEAD,"repo":{"id":7,"full_name":"example/project"}},
+        "base":{"repo":{"id":7,"full_name":"example/project"}}})
+}
+
+fn failed_job_proof() -> Vec<Reply> {
+    vec![
+        version("17.0.1"),
+        Reply::Json(pr_run()),
+        Reply::Json(jobs()),
+        Reply::Json(pr()),
+        Reply::Json(pr_run()),
+        Reply::Json(jobs()),
+        Reply::Json(pr()),
+    ]
+}
+
+#[test]
+fn failed_job_inputs_require_explicit_artifact_reset_and_exact_job_identity() {
+    let valid = serde_json::to_value(failed_job_request()).unwrap();
+    for (field, value) in [
+        ("job_id", serde_json::json!(0)),
+        ("expected_attempt", serde_json::json!(0)),
+        ("expected_head_sha", serde_json::json!("main")),
+        ("allow_run_artifact_reset", serde_json::json!(false)),
+        ("allow_run_artifact_reset", serde_json::json!("true")),
+        ("expected_status", serde_json::json!("failure")),
+    ] {
+        let mut invalid = valid.clone();
+        invalid[field] = value;
+        assert_eq!(
+            ActionJobRerunRequest::from_body(Some(&invalid.to_string()), 4096).unwrap_err(),
+            ActionRerunError::InvalidRequest
+        );
+    }
+    for field in [
+        "job_id",
+        "expected_attempt",
+        "expected_head_sha",
+        "allow_run_artifact_reset",
+    ] {
+        let mut invalid = valid.clone();
+        invalid.as_object_mut().unwrap().remove(field);
+        assert!(ActionJobRerunRequest::from_body(Some(&invalid.to_string()), 4096).is_err());
+    }
+    assert!(ActionJobRerunRequest::from_body(None, 4096).is_err());
+    assert!(ActionJobRerunRequest::from_body(Some(&valid.to_string()), 1).is_err());
+}
+
+#[tokio::test]
+async fn failed_job_rerun_targets_the_job_and_reports_artifact_and_dependency_effects() {
+    let mut replies = failed_job_proof();
+    // A different job may already have a higher attempt: selected-job identity is authoritative.
+    for index in [2, 5] {
+        if let Reply::Json(value) = &mut replies[index] {
+            value
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({"id":92,"run_id":44,"repo_id":7,
+                "attempt":7,"handle":"other-private-handle","name":"source","status":"success"}));
+        }
+    }
+    replies.push(Reply::Status(204, ""));
+    let (client, join) = server(replies);
+    let (result, _) = client
+        .rerun_failed_action_job("fixture-only", &target(), &failed_job_request(), limits())
+        .await
+        .unwrap();
+    assert_eq!(result.outcome, ActionRerunOutcome::Accepted);
+    assert_eq!(result.job_id, Some(91));
+    assert_eq!(result.run_artifact_reset_authorized, Some(true));
+    assert_eq!(result.dependent_jobs_may_rerun, Some(true));
+    assert_eq!(result.prior_attempt, 2);
+    assert!(!result.retry_safe);
+    let requests = join.join().unwrap();
+    assert_eq!(requests.len(), 8);
+    assert_eq!(
+        requests[7].line,
+        "POST /api/v1/repos/example/project/actions/jobs/91/rerun HTTP/1.1"
+    );
+    assert!(requests.iter().all(|request| request.authorized));
+    assert!(requests[7].body.is_empty());
+    let output = serde_json::to_string(&result).unwrap();
+    assert!(!output.contains("private"));
+}
+
+#[tokio::test]
+async fn failed_job_rerun_refuses_live_cancelled_wrong_attempt_and_unrelated_jobs() {
+    for case in [
+        "running-run",
+        "waiting-run",
+        "blocked-run",
+        "unknown-run",
+        "success-run",
+        "skipped-run",
+        "cancelled-run",
+        "running-job",
+        "waiting-job",
+        "blocked-job",
+        "unknown-job",
+        "success-job",
+        "skipped-job",
+        "cancelled-job",
+        "other-cancelled",
+        "wrong-attempt",
+        "wrong-job",
+    ] {
+        let mut run = pr_run();
+        let mut list = jobs();
+        match case {
+            "running-run" | "waiting-run" | "blocked-run" | "unknown-run" | "success-run" | "skipped-run" | "cancelled-run" => run["status"] = serde_json::json!(case.strip_suffix("-run").unwrap()),
+            "running-job" | "waiting-job" | "blocked-job" | "unknown-job" | "success-job" | "skipped-job" => list[0]["status"] = serde_json::json!(case.strip_suffix("-job").unwrap()),
+            "cancelled-job"=>list[0]["status"]=serde_json::json!("cancelled"),
+            "other-cancelled"=>list.as_array_mut().unwrap().push(serde_json::json!({"id":92,"run_id":44,"repo_id":7,"attempt":1,"handle":"other","name":"cancelled","status":"cancelled"})),
+            "wrong-attempt"=>list[0]["attempt"]=serde_json::json!(3),
+            "wrong-job"=>list[0]["id"]=serde_json::json!(92),
+            _=>unreachable!(),
+        }
+        let (client, join) = server(vec![version("17.0.1"), Reply::Json(run), Reply::Json(list)]);
+        assert!(
+            client
+                .rerun_failed_action_job("fixture-only", &target(), &failed_job_request(), limits())
+                .await
+                .is_err(),
+            "{case}"
+        );
+        assert!(
+            join.join()
+                .unwrap()
+                .iter()
+                .all(|request| request.line.starts_with("GET "))
+        );
+    }
+}
+
+#[tokio::test]
+async fn failed_job_rerun_refuses_push_target_events_and_unbound_pull_requests() {
+    for field in ["prettyref", "event", "trigger_event"] {
+        let mut run = pr_run();
+        run.as_object_mut().unwrap().remove(field);
+        let (client, join) = server(vec![
+            version("17.0.1"),
+            Reply::Json(run),
+            Reply::Json(jobs()),
+        ]);
+        assert!(
+            client
+                .rerun_failed_action_job("fixture-only", &target(), &failed_job_request(), limits())
+                .await
+                .is_err()
+        );
+        assert_eq!(join.join().unwrap().len(), 3);
+    }
+    for (field, value) in [
+        ("prettyref", "refs/heads/main"),
+        ("event", "push"),
+        ("trigger_event", "pull_request_target"),
+    ] {
+        let mut run = pr_run();
+        run[field] = serde_json::json!(value);
+        let (client, join) = server(vec![
+            version("17.0.1"),
+            Reply::Json(run),
+            Reply::Json(jobs()),
+        ]);
+        assert!(
+            client
+                .rerun_failed_action_job("fixture-only", &target(), &failed_job_request(), limits())
+                .await
+                .is_err()
+        );
+        assert_eq!(join.join().unwrap().len(), 3);
+    }
+    for case in ["closed", "merged", "new-head", "wrong-number", "wrong-repo"] {
+        let mut pr = pr();
+        match case {
+            "closed" => pr["state"] = serde_json::json!("closed"),
+            "merged" => pr["merged"] = serde_json::json!(true),
+            "new-head" => {
+                pr["head"]["sha"] = serde_json::json!("ffffffffffffffffffffffffffffffffffffffff")
+            }
+            "wrong-number" => pr["number"] = serde_json::json!(9),
+            "wrong-repo" => pr["base"]["repo"]["id"] = serde_json::json!(8),
+            _ => unreachable!(),
+        }
+        let (client, join) = server(vec![
+            version("17.0.1"),
+            Reply::Json(pr_run()),
+            Reply::Json(jobs()),
+            Reply::Json(pr),
+        ]);
+        assert!(
+            client
+                .rerun_failed_action_job("fixture-only", &target(), &failed_job_request(), limits())
+                .await
+                .is_err(),
+            "{case}"
+        );
+        assert_eq!(join.join().unwrap().len(), 4);
+    }
+}
+
+#[tokio::test]
+async fn failed_job_rerun_rechecks_head_attempt_and_handle_before_post() {
+    for case in ["head", "attempt", "handle"] {
+        let mut replies = failed_job_proof();
+        match case {
+            "head" => {
+                if let Reply::Json(value) = &mut replies[6] {
+                    value["head"]["sha"] =
+                        serde_json::json!("ffffffffffffffffffffffffffffffffffffffff")
+                }
+            }
+            "attempt" => {
+                if let Reply::Json(value) = &mut replies[5] {
+                    value[0]["attempt"] = serde_json::json!(3);
+                    replies.pop();
+                }
+            }
+            "handle" => {
+                if let Reply::Json(value) = &mut replies[5] {
+                    value[0]["handle"] = serde_json::json!("changed")
+                }
+            }
+            _ => unreachable!(),
+        }
+        let (client, join) = server(replies);
+        assert!(
+            client
+                .rerun_failed_action_job("fixture-only", &target(), &failed_job_request(), limits())
+                .await
+                .is_err(),
+            "{case}"
+        );
+        assert!(
+            join.join()
+                .unwrap()
+                .iter()
+                .all(|request| request.line.starts_with("GET "))
+        );
+    }
+}
+
+#[tokio::test]
+async fn failed_job_rerun_never_replays_an_uncertain_post() {
+    for reply in [
+        Reply::Drop,
+        Reply::Status(500, "private downstream body"),
+        Reply::Redirect("http://elsewhere.invalid".into()),
+    ] {
+        let mut replies = failed_job_proof();
+        replies.push(reply);
+        let (client, join) = server(replies);
+        let (result, _) = client
+            .rerun_failed_action_job("fixture-only", &target(), &failed_job_request(), limits())
+            .await
+            .unwrap();
+        assert_eq!(result.outcome, ActionRerunOutcome::Unknown);
+        assert!(!result.retry_safe);
+        assert_eq!(
+            join.join()
+                .unwrap()
+                .iter()
+                .filter(|request| request.line.starts_with("POST "))
+                .count(),
+            1
+        );
+    }
 }
 
 #[test]
@@ -379,16 +673,13 @@ async fn rerun_unknown_post_outcomes_never_replay_and_never_expose_upstream_bodi
         Reply::Status(500, "private-upstream-marker"),
         Reply::Status(200, "private-upstream-marker"),
         Reply::Drop,
-        Reply::Hold,
         Reply::Redirect(format!("http://{}/private", redirect.local_addr().unwrap())),
     ] {
         let mut replies = proof();
         replies.push(reply);
         let (client, server) = server(replies);
-        let mut bounded = limits();
-        bounded.timeout = Duration::from_millis(300);
         let (summary, _) = client
-            .rerun_action_run("fixture-only", &target(), &request(), bounded)
+            .rerun_action_run("fixture-only", &target(), &request(), limits())
             .await
             .unwrap();
         assert_eq!(summary.outcome, ActionRerunOutcome::Unknown);
@@ -412,17 +703,6 @@ async fn rerun_unknown_post_outcomes_never_replay_and_never_expose_upstream_bodi
         redirect.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
     );
-    let (client, server) = server(vec![Reply::Hold]);
-    let mut bounded = limits();
-    bounded.timeout = Duration::from_millis(300);
-    assert_eq!(
-        client
-            .rerun_action_run("fixture-only", &target(), &request(), bounded)
-            .await
-            .unwrap_err(),
-        ActionRerunError::PreflightTimeout
-    );
-    assert_eq!(server.join().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -439,5 +719,139 @@ async fn rerun_definite_acl_rejection_does_not_claim_acceptance() {
             ActionRerunError::Rejected { status }
         );
         assert_eq!(server.join().unwrap().len(), 6);
+    }
+}
+
+#[tokio::test]
+async fn rerun_deadline_distinguishes_held_preflight_from_possibly_submitted_post() {
+    for after_post in [false, true] {
+        let (entered, waiting) = tokio::sync::oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        let mut replies = if after_post { proof() } else { vec![] };
+        replies.push(Reply::Hold {
+            entered,
+            release: held,
+        });
+        let (client, server) = server(replies);
+        // Keep the transport timer distinct so this exercises the whole-operation deadline.
+        let client = ForgejoClient::with_timeouts(
+            client.base_url.clone(),
+            Duration::from_secs(1),
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        let target = target();
+        let request = request();
+        let operation = client.rerun_action_run("fixture-only", &target, &request, limits());
+        tokio::pin!(operation);
+        tokio::select! {
+            result = &mut operation => panic!("operation finished before the held phase: {result:?}"),
+            entered = waiting => entered.unwrap(),
+        }
+        // Advance only once the expected network phase is held, independent of host load.
+        tokio::time::pause();
+        tokio::time::advance(limits().timeout + Duration::from_millis(1)).await;
+        let result = operation.await;
+        tokio::time::resume();
+        release.send(()).unwrap();
+        let requests = server.join().unwrap();
+        if after_post {
+            let (summary, _) = result.unwrap();
+            assert_eq!(summary.outcome, ActionRerunOutcome::Unknown);
+            assert!(!summary.retry_safe);
+            assert_eq!(requests.len(), 6);
+            assert_eq!(
+                requests
+                    .iter()
+                    .filter(|r| r.line.starts_with("POST "))
+                    .count(),
+                1
+            );
+        } else {
+            assert_eq!(result.unwrap_err(), ActionRerunError::PreflightTimeout);
+            assert_eq!(requests.len(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn rerun_entrypoints_share_a_bounded_per_run_gate_across_client_clones() {
+    let mut replies = proof();
+    replies.push(Reply::Status(204, ""));
+    let (client, server) = server(replies);
+    let held = client.acquire_rerun(&target()).await.unwrap();
+    let clone = client.clone();
+    let same_run = NumberedTarget::parse("EXAMPLE/PROJECT#44").unwrap();
+    let full_request = request();
+    let job_request = failed_job_request();
+    let original_target = target();
+    let (full, job) = tokio::join!(
+        client.rerun_action_run("fixture-only", &original_target, &full_request, limits()),
+        clone.rerun_failed_action_job("fixture-only", &same_run, &job_request, limits()),
+    );
+    // A different run can acquire its gate while this run remains owned.
+    let other = NumberedTarget::parse("example/project#45").unwrap();
+    let independent = tokio::time::timeout(limits().timeout, clone.acquire_rerun(&other)).await;
+    drop(held);
+    let accepted = client
+        .rerun_action_run("fixture-only", &original_target, &full_request, limits())
+        .await;
+    let requests = server.join().unwrap();
+    assert_eq!(full.unwrap_err(), ActionRerunError::PreflightTimeout);
+    assert_eq!(job.unwrap_err(), ActionRerunError::PreflightTimeout);
+    assert!(independent.unwrap().is_ok());
+    assert_eq!(accepted.unwrap().0.outcome, ActionRerunOutcome::Accepted);
+    assert_eq!(
+        requests.len(),
+        6,
+        "queued callers must not start upstream preflight"
+    );
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r.line.starts_with("POST "))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn failed_job_rerun_refuses_a_different_open_pr_with_the_same_head_between_reads() {
+    let mut replies = failed_job_proof();
+    if let Reply::Json(run) = &mut replies[4] {
+        run["prettyref"] = serde_json::json!("#9");
+    }
+    if let Reply::Json(pr) = &mut replies[6] {
+        pr["number"] = serde_json::json!(9);
+    }
+    let (client, server) = server(replies);
+    let result = client
+        .rerun_failed_action_job("fixture-only", &target(), &failed_job_request(), limits())
+        .await;
+    let requests = server.join().unwrap();
+    assert_eq!(result.unwrap_err(), ActionRerunError::StaleIdentity);
+    assert_eq!(requests.len(), 7);
+    assert!(requests.iter().all(|r| !r.line.starts_with("POST ")));
+}
+
+#[tokio::test]
+async fn failed_job_rerun_refuses_fork_and_missing_head_repository_proof() {
+    for repo in [
+        serde_json::json!({"id":10,"full_name":"other/project"}),
+        serde_json::Value::Null,
+    ] {
+        let mut replies = failed_job_proof();
+        if let Reply::Json(pr) = &mut replies[3] {
+            pr["head"]["repo"] = repo;
+        }
+        replies.truncate(4);
+        let (client, server) = server(replies);
+        let result = client
+            .rerun_failed_action_job("fixture-only", &target(), &failed_job_request(), limits())
+            .await;
+        let requests = server.join().unwrap();
+        assert!(result.is_err());
+        assert_eq!(requests.len(), 4);
+        assert!(requests.iter().all(|r| !r.line.starts_with("POST ")));
     }
 }

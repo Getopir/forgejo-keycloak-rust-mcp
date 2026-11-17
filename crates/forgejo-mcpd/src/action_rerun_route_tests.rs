@@ -213,7 +213,7 @@ async fn rerun_on_16_is_hidden_from_discovery_and_refused_before_post_even_when_
     let on_16 = names(available);
     assert_eq!(
         all.difference(&on_16).cloned().collect::<Vec<_>>(),
-        vec!["rerun_action_run"]
+        vec!["rerun_action_run", "rerun_failed_action_job"]
     );
     fixture.state.forgejo_server_version = Some("17.0.1+gitea-1.22.0".to_string());
     assert_eq!(
@@ -262,6 +262,218 @@ fn rerun_schema_policy_and_pin_expose_only_the_reviewed_terminal_operation() {
     assert_eq!(
         endpoint.semantic_operation.as_deref(),
         Some("rerun_action_run")
+    );
+    assert!(!endpoint.approval_required);
+}
+
+fn failed_job_rerun_body() -> serde_json::Value {
+    serde_json::json!({"expected_head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "expected_attempt":2,"job_id":91,"allow_run_artifact_reset":true})
+}
+
+fn failed_job_rerun_proof() -> Vec<(u16, &'static str, String)> {
+    let mut proof = rerun_proof();
+    let pr = serde_json::json!({"number":8,"state":"open","merged":false,
+        "head":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "repo":{"id":9,"full_name":"rawholding/example"}},
+        "base":{"repo":{"id":9,"full_name":"rawholding/example"}}});
+    for index in [1, 3] {
+        let mut run: serde_json::Value = serde_json::from_str(&proof[index].2).unwrap();
+        run["prettyref"] = serde_json::json!("#8");
+        run["event"] = serde_json::json!("pull_request");
+        run["trigger_event"] = serde_json::json!("pull_request");
+        proof[index].2 = run.to_string();
+    }
+    proof.insert(3, (200, "application/json", pr.to_string()));
+    proof.push((200, "application/json", pr.to_string()));
+    proof
+}
+
+#[tokio::test]
+async fn failed_job_rerun_rpc_audits_explicit_artifact_reset_and_never_replays_unknown_post() {
+    for status in [204, 500, 401, 403, 404] {
+        let mut proof = failed_job_rerun_proof();
+        proof.push((
+            status,
+            "application/json",
+            "private-upstream-marker".to_string(),
+        ));
+        let fixture = ActionDispatcherFixture::with_scope(proof, 4096, "forgejo:repo:write");
+        let (http_status, bytes, requests, events, audit) = fixture
+            .call_mode("rerun_failed_action_job", failed_job_rerun_body(), true)
+            .await;
+        let rpc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        if status == 401 {
+            assert_eq!(http_status, StatusCode::UNAUTHORIZED);
+            assert_eq!(rpc["error"]["code"], -32001);
+            assert!(
+                rpc["error"]["data"]["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Forgejo rejected")
+            );
+        } else {
+            assert_eq!(http_status, StatusCode::OK);
+            assert_eq!(rpc["result"]["isError"], status != 204);
+        }
+        if ![401, 403, 404].contains(&status) {
+            let result = &rpc["result"]["structuredContent"]["result"];
+            assert_eq!(result["job_id"], 91);
+            assert_eq!(result["run_artifact_reset_authorized"], true);
+            assert_eq!(result["dependent_jobs_may_rerun"], true);
+            assert_eq!(result["retry_safe"], false);
+            assert_eq!(
+                result["outcome"],
+                if status == 204 { "accepted" } else { "unknown" }
+            );
+        }
+        assert_eq!(requests.len(), 8);
+        assert!(requests.iter().all(|(_, authorized)| *authorized));
+        assert_eq!(
+            requests[7].0,
+            "POST /api/v1/repos/rawholding/example/actions/jobs/91/rerun HTTP/1.1"
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|(line, _)| line.starts_with("POST "))
+                .count(),
+            1
+        );
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].decision,
+            if status == 204 {
+                audit::AuditDecision::Allow
+            } else {
+                audit::AuditDecision::DownstreamFailure
+            }
+        );
+        assert!(
+            events[0]
+                .target
+                .as_ref()
+                .unwrap()
+                .ends_with("&job_id=91&run_artifact_reset=true&dependent_jobs_may_rerun=true")
+        );
+        assert!(!audit.contains("private-upstream-marker"));
+        assert!(!String::from_utf8_lossy(&bytes).contains("private-upstream-marker"));
+    }
+}
+
+#[tokio::test]
+async fn failed_job_rerun_rpc_requires_scope_mapping_reset_and_supported_server() {
+    for scope in ["forgejo:repo:read", "forgejo:repo:write"] {
+        for reset in [false, true] {
+            let fixture = ActionDispatcherFixture::with_scope(vec![], 4096, scope);
+            let mut body = failed_job_rerun_body();
+            body["allow_run_artifact_reset"] = reset.into();
+            let (_, bytes, requests, events, _) = fixture.call_arguments("rerun_failed_action_job", serde_json::json!({"target":"rawholding/example#44","body":body,"dry_run":true}), true).await;
+            let rpc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                rpc["result"]["isError"],
+                scope != "forgejo:repo:write" || !reset
+            );
+            if scope == "forgejo:repo:write" && reset {
+                let preview = &rpc["result"]["structuredContent"]["result"];
+                assert_eq!(preview["would_execute"], false);
+                assert_eq!(preview["run_artifact_reset_authorized"], true);
+                assert_eq!(preview["dependent_jobs_may_rerun"], true);
+            }
+            assert!(requests.is_empty());
+            // Registry scope denial uses the common dispatcher audit sink, before this route.
+            assert_eq!(events.len(), usize::from(scope == "forgejo:repo:write"));
+        }
+    }
+    let fixture = ActionDispatcherFixture::with_scope(vec![], 1, "forgejo:repo:write");
+    let (_, bytes, requests, events, _) = fixture
+        .call_mode("rerun_failed_action_job", failed_job_rerun_body(), true)
+        .await;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["result"]["isError"],
+        true
+    );
+    assert!(requests.is_empty());
+    assert_eq!(events.len(), 1);
+    let mut fixture = ActionDispatcherFixture::with_scope(vec![], 4096, "forgejo:repo:write");
+    fixture.state.principal_mapper = None;
+    let (_, bytes, requests, events, _) = fixture
+        .call_mode("rerun_failed_action_job", failed_job_rerun_body(), true)
+        .await;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["result"]["isError"],
+        true
+    );
+    assert!(requests.is_empty());
+    assert_eq!(events.len(), 1);
+    let fixture = ActionDispatcherFixture::with_scope(
+        vec![(
+            200,
+            "application/json",
+            r#"{"version":"16.0.9"}"#.to_string(),
+        )],
+        4096,
+        "forgejo:repo:write",
+    );
+    let (_, bytes, requests, _, _) = fixture
+        .call_mode("rerun_failed_action_job", failed_job_rerun_body(), true)
+        .await;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["result"]["isError"],
+        true
+    );
+    assert_eq!(requests.len(), 1);
+}
+
+#[test]
+fn failed_job_rerun_schema_and_policy_require_reset_without_new_authority() {
+    let registry = OperationRegistry::current();
+    let scopes = BTreeSet::from(["forgejo:repo:write".to_string()]);
+    let decision = registry.decide("rerun_failed_action_job", &scopes).unwrap();
+    assert!(decision.allowed);
+    assert!(!decision.approval_required);
+    assert!(
+        !registry
+            .decide(
+                "rerun_failed_action_job",
+                &BTreeSet::from(["forgejo:repo:read".to_string()])
+            )
+            .unwrap()
+            .allowed
+    );
+    let tools = mcp_tool_descriptors(&registry, &scopes);
+    let tool = tools
+        .iter()
+        .find(|tool| tool["name"] == "rerun_failed_action_job")
+        .unwrap();
+    assert_eq!(tool["_meta"]["forgejo/minimumVersion"], "17.0.1");
+    assert_eq!(
+        tool["inputSchema"]["properties"]["body"]["required"],
+        serde_json::json!([
+            "expected_head_sha",
+            "expected_attempt",
+            "job_id",
+            "allow_run_artifact_reset"
+        ])
+    );
+    assert_eq!(
+        tool["inputSchema"]["properties"]["body"]["properties"]["allow_run_artifact_reset"]["const"],
+        true
+    );
+    assert!(
+        tool["inputSchema"]["properties"]
+            .get("approval_id")
+            .is_none()
+    );
+    let catalog = policy::ForgejoApiCatalog::current().unwrap();
+    let endpoint = catalog
+        .endpoints
+        .iter()
+        .find(|e| e.operation_id.as_deref() == Some("repoRerunActionJob"))
+        .unwrap();
+    assert_eq!(
+        endpoint.semantic_operation.as_deref(),
+        Some("rerun_failed_action_job")
     );
     assert!(!endpoint.approval_required);
 }
