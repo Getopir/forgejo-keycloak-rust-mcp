@@ -14,12 +14,12 @@ use clap::Parser;
 use content_staging::{ContentStagingError, ContentStagingStore};
 use forgejo::{
     ActionLogError, ActionLogLimits, ActionLogRequest, ActionRunJobsRequest, BranchTarget,
-    CreateBranchOptions, CreateIssueOptions, CreatePullRequestOptions, CreateReleaseOptions,
-    ForgejoClient, ForgejoError, MergePullRequestOptions, NumberedTarget, PageRequest,
-    REQUIRED_FORGEJO_VERSION, RepositoryFileTarget, RepositoryFileWriteOptions, RepositoryMetadata,
-    RepositoryTarget, RequestReviewersOptions, UpdateBranchProtectionOptions,
-    UpdateIssueStateOptions, UpdatePullRequestOptions, UpdateRepositoryOptions,
-    UploadReleaseAssetOptions, WikiPageOptions,
+    CreateBranchOptions, CreateIssueOptions, CreateOrganizationTeamOptions,
+    CreatePullRequestOptions, CreateReleaseOptions, ForgejoClient, ForgejoError,
+    MergePullRequestOptions, NumberedTarget, PageRequest, REQUIRED_FORGEJO_VERSION,
+    RepositoryFileTarget, RepositoryFileWriteOptions, RepositoryMetadata, RepositoryTarget,
+    RequestReviewersOptions, UpdateBranchProtectionOptions, UpdateIssueStateOptions,
+    UpdatePullRequestOptions, UpdateRepositoryOptions, UploadReleaseAssetOptions, WikiPageOptions,
 };
 use identity::JwtValidator;
 use policy::OperationRegistry;
@@ -1267,6 +1267,19 @@ fn structured_body_schema(operation: &str) -> Option<serde_json::Value> {
             }),
             &["branch", "sha", "message", "files"],
         )),
+        "create_organization_team" => Some(body_object_schema(
+            serde_json::json!({
+                "name": {"type": "string", "minLength": 1, "maxLength": 100},
+                "permission": {"type": "string", "enum": ["read", "write", "admin"]},
+                "includes_all_repositories": {"type": "boolean", "const": false,
+                    "description": "Always false: a new team must list its repositories explicitly."},
+                "can_create_org_repo": {"type": "boolean"},
+                "units_map": {"type": "object", "minProperties": 1,
+                    "description": "Unit grants such as repo.code.",
+                    "additionalProperties": {"type": "string", "enum": ["read", "write", "admin"]}}
+            }),
+            &["name", "units_map"],
+        )),
         "update_branch_protection" => Some(body_object_schema(
             serde_json::json!({
                 "required_approvals": {"type": "integer", "minimum": 0, "maximum": 100},
@@ -1492,6 +1505,7 @@ fn mcp_operation_input_schema(operation: &str) -> serde_json::Value {
         "delete_repository",
         "merge_pull_request",
         "update_issue_state",
+        "create_organization_team",
     ];
     if approval_operations.contains(&operation) {
         add(
@@ -1520,6 +1534,7 @@ fn mcp_operation_input_schema(operation: &str) -> serde_json::Value {
         "delete_repository",
         "merge_pull_request",
         "update_issue_state",
+        "create_organization_team",
     ];
     if dry_run_operations.contains(&operation) {
         add(
@@ -2134,7 +2149,8 @@ async fn execute_mcp_operation_for_principal(
             | "delete_branch"
             | "update_branch_protection"
             | "update_repository"
-            | "delete_repository" => {
+            | "delete_repository"
+            | "create_organization_team" => {
                 return repository_mutation_response(request_id, state, principal, body, decision)
                     .await;
             }
@@ -2565,6 +2581,7 @@ enum RepositoryMutation {
     UpdateBranchProtection(BranchTarget, UpdateBranchProtectionOptions),
     UpdateRepository(RepositoryTarget, UpdateRepositoryOptions),
     DeleteRepository(RepositoryTarget),
+    CreateOrganizationTeam(String, CreateOrganizationTeamOptions),
 }
 
 fn resolve_repository_mutation_staging(
@@ -2836,6 +2853,29 @@ async fn repository_mutation_response(
                 }
             }
         }
+        "create_organization_team" => {
+            let Some(target) = body.target.as_deref() else {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    request_id,
+                    "organization target is required",
+                );
+            };
+            let organization = target.trim().trim_end_matches('/').to_string();
+            if organization.is_empty() || organization.contains('/') {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    request_id,
+                    "organization target must be a bare organization name",
+                );
+            }
+            match CreateOrganizationTeamOptions::from_body(body.body.as_deref()) {
+                Ok(options) => RepositoryMutation::CreateOrganizationTeam(organization, options),
+                Err(err) => {
+                    return error_response(StatusCode::BAD_REQUEST, request_id, &err);
+                }
+            }
+        }
         "delete_repository" => match parse_repository_target(&body, request_id) {
             Ok(target) => RepositoryMutation::DeleteRepository(target),
             Err(response) => return response,
@@ -3058,6 +3098,11 @@ async fn repository_mutation_response(
             .update_repository(&access.token, &target, &options)
             .await
             .map(|(repository, status)| (serde_json::json!({"repository": repository}), status)),
+        RepositoryMutation::CreateOrganizationTeam(organization, options) => access
+            .forgejo
+            .create_organization_team(&access.token, organization.as_str(), &options)
+            .await
+            .map(|(team, status)| (serde_json::json!({"team": team}), status)),
         RepositoryMutation::DeleteRepository(target) => access
             .forgejo
             .delete_repository(&access.token, &target)
