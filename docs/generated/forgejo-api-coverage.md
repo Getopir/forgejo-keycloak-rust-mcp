@@ -7,8 +7,8 @@ Generated from the pinned Forgejo Swagger document.
 - SHA-256: `dc84d216e852f0eed59b29db80e0bcebd91e7b127d62ba31ebd0ed9432a60bc3`
 - Refresh review: `docs/generated/forgejo-api-coverage-review-17.0.1.md`
 - Total operations: `512`
-- Semantic overlay operations: `46`
-- Disabled metadata-only operations: `466`
+- Semantic overlay operations: `47`
+- Disabled metadata-only operations: `465`
 - Approval-required operations: `284`
 - Destructive operations: `75`
 - Admin operations: `51`
@@ -53,6 +53,7 @@ scope, risk class, output limit, and approval policy.
 | MCP operation | Method | Path | Forgejo operationId | Risk | Approval |
 | --- | --- | --- | --- | --- | --- |
 | `list_notifications` | `GET` | `/notifications` | `notifyGetList` | `read_private` | `no` |
+| `create_organization_team` | `POST` | `/orgs/{org}/teams` | `orgCreateTeam` | `write_mutating` | `yes` |
 | `delete_repository` | `DELETE` | `/repos/{owner}/{repo}` | `repoDelete` | `destructive` | `yes` |
 | `list_repository_metadata` | `GET` | `/repos/{owner}/{repo}` | `repoGet` | `read_private` | `no` |
 | `update_repository` | `PATCH` | `/repos/{owner}/{repo}` | `repoEdit` | `write_mutating` | `yes` |

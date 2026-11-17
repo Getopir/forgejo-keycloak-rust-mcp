@@ -26,6 +26,10 @@ struct Upstream {
     response_gate: Option<Arc<Notify>>,
     fail_readback: bool,
     existing_open: bool,
+    existing_title: String,
+    existing_draft: bool,
+    existing_reads: usize,
+    fail_existing_read_at: Option<usize>,
 }
 
 struct Fixture {
@@ -144,10 +148,25 @@ async fn create(State(state): State<Arc<Mutex<Upstream>>>, Json(_body): Json<Val
         .into_response()
 }
 
-async fn existing(State(state): State<Arc<Mutex<Upstream>>>) -> Json<Value> {
-    Json(
-        json!({"number":42,"state":if state.lock().unwrap().existing_open {"open"} else {"closed"},"title":"existing","html_url":"https://forgejo.example/owner/repo/pulls/42"}),
-    )
+async fn existing(State(state): State<Arc<Mutex<Upstream>>>) -> Response {
+    let mut upstream = state.lock().unwrap();
+    upstream.existing_reads += 1;
+    if upstream.fail_existing_read_at == Some(upstream.existing_reads) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let title = if upstream.existing_title.is_empty() {
+        "existing".to_string()
+    } else {
+        upstream.existing_title.clone()
+    };
+    Json(json!({
+        "number":42,
+        "state":if upstream.existing_open {"open"} else {"closed"},
+        "title":title,
+        "draft":upstream.existing_draft,
+        "html_url":"https://forgejo.example/owner/repo/pulls/42"
+    }))
+    .into_response()
 }
 
 async fn update(State(state): State<Arc<Mutex<Upstream>>>) -> Json<Value> {
@@ -183,10 +202,31 @@ fn request(operation: &str, dry_run: bool) -> McpProbeRequest {
     })).unwrap()).unwrap()
 }
 
+fn update_request(payload: Value) -> McpProbeRequest {
+    mcp_operation_from_tool_call(
+        serde_json::from_value::<ToolsCallParams>(json!({
+            "name":"update_pull_request","arguments": {
+                "target":"owner/repo#42",
+                "body":payload.to_string()
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap()
+}
+
 async fn execute(
     state: AppState,
     operation: &str,
     dry_run: bool,
+    scope: &str,
+) -> (StatusCode, Value) {
+    execute_request(state, request(operation, dry_run), scope).await
+}
+
+async fn execute_request(
+    state: AppState,
+    request: McpProbeRequest,
     scope: &str,
 ) -> (StatusCode, Value) {
     let response = execute_mcp_operation_for_principal(
@@ -199,7 +239,7 @@ async fn execute(
             preferred_username: None,
             scopes: BTreeSet::from([scope.into()]),
         },
-        request(operation, dry_run),
+        request,
     )
     .await;
     let status = response.status();
@@ -396,6 +436,69 @@ async fn definitive_rejection_releases_its_slot_but_failed_success_readback_does
     assert_eq!(retry.0, StatusCode::CONFLICT);
     assert_eq!(fixture.upstream.lock().unwrap().posts, 2);
     assert!(retry.1.to_string().contains("unresolved=1"));
+}
+
+#[tokio::test]
+async fn draft_prefix_refusal_releases_the_reopen_reservation() {
+    let fixture = Fixture::new(0).await;
+    let mut state = fixture.state.clone();
+    state.pr_queue =
+        PrQueueStore::new(Some(fixture.directory.clone()), &["owner/repo=1".into()]).unwrap();
+    {
+        let mut upstream = fixture.upstream.lock().unwrap();
+        upstream.existing_open = false;
+        upstream.existing_draft = true;
+        upstream.existing_title = "Draft: existing".into();
+    }
+    let failed = execute_request(
+        state.clone(),
+        update_request(json!({"state":"open","draft":false})),
+        "forgejo:pr:write",
+    )
+    .await;
+    assert_eq!(failed.0, StatusCode::UNPROCESSABLE_ENTITY, "{failed:?}");
+    assert_eq!(fixture.upstream.lock().unwrap().patches, 0);
+
+    fixture.upstream.lock().unwrap().existing_title = "WIP: existing".into();
+    let retry = execute_request(
+        state,
+        update_request(json!({"state":"open","draft":false})),
+        "forgejo:pr:write",
+    )
+    .await;
+    assert_eq!(retry.0, StatusCode::OK, "{retry:?}");
+    assert_eq!(fixture.upstream.lock().unwrap().patches, 1);
+}
+
+#[tokio::test]
+async fn draft_pre_read_rejection_releases_the_reopen_reservation() {
+    let fixture = Fixture::new(0).await;
+    let mut state = fixture.state.clone();
+    state.pr_queue =
+        PrQueueStore::new(Some(fixture.directory.clone()), &["owner/repo=1".into()]).unwrap();
+    {
+        let mut upstream = fixture.upstream.lock().unwrap();
+        upstream.existing_open = false;
+        upstream.fail_existing_read_at = Some(2);
+    }
+    let failed = execute_request(
+        state.clone(),
+        update_request(json!({"state":"open","draft":false})),
+        "forgejo:pr:write",
+    )
+    .await;
+    assert_eq!(failed.0, StatusCode::NOT_FOUND, "{failed:?}");
+    assert_eq!(fixture.upstream.lock().unwrap().patches, 0);
+
+    fixture.upstream.lock().unwrap().fail_existing_read_at = None;
+    let retry = execute_request(
+        state,
+        update_request(json!({"state":"open","draft":false})),
+        "forgejo:pr:write",
+    )
+    .await;
+    assert_eq!(retry.0, StatusCode::OK, "{retry:?}");
+    assert_eq!(fixture.upstream.lock().unwrap().patches, 1);
 }
 
 #[tokio::test]

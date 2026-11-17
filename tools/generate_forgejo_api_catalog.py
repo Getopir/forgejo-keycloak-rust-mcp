@@ -32,6 +32,7 @@ SEMANTIC_OVERLAY = {
     ("PUT", "/repos/{owner}/{repo}/contents/{filepath}"): "update_repository_file",
     ("PATCH", "/repos/{owner}/{repo}"): "update_repository",
     ("DELETE", "/repos/{owner}/{repo}"): "delete_repository",
+    ("POST", "/orgs/{org}/teams"): "create_organization_team",
     ("GET", "/repos/{owner}/{repo}/commits/{ref}/status"): "get_branch_status",
     ("GET", "/repos/{owner}/{repo}/issues"): "list_repository_issues",
     ("POST", "/repos/{owner}/{repo}/issues"): "create_issue",

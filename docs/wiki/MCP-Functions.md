@@ -59,6 +59,7 @@ The endpoint validates the token and evaluates policy for these registered opera
 - `delete_branch`
 - `update_branch_protection` (required reviews and optional enabled CI/admin enforcement; explicitly approved safe exact-`main` creation)
 - `update_repository`
+- `create_organization_team`
 - `list_repository_issues`
 - `list_issue_comments`
 - `create_issue`

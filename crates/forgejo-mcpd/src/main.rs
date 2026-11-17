@@ -2426,6 +2426,10 @@ fn settle_pr_admission(lease: &mut Option<QueueLease>) -> Result<(), QueueError>
 fn pr_mutation_definitively_rejected(err: &ForgejoError) -> bool {
     matches!(err, ForgejoError::PullRequestRejected { status, .. }
         if status.is_client_error() && *status != StatusCode::REQUEST_TIMEOUT)
+        || matches!(
+            err,
+            ForgejoError::PullRequestDraftPrefixUnknown | ForgejoError::PullRequestDraftTitleEmpty
+        )
 }
 
 async fn create_pull_request_response(
@@ -5189,6 +5193,9 @@ fn forgejo_status_from_error(error: &ForgejoError) -> Option<u16> {
         ForgejoError::Api { status, .. } | ForgejoError::PullRequestRejected { status, .. } => {
             Some(status.as_u16())
         }
+        ForgejoError::PullRequestDraftPrefixUnknown | ForgejoError::PullRequestDraftTitleEmpty => {
+            Some(StatusCode::UNPROCESSABLE_ENTITY.as_u16())
+        }
         _ => None,
     }
 }
@@ -6597,6 +6604,12 @@ fn forgejo_error_response(
             let status = StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
             error_response(status, request_id, &format!("{prefix}: {body}"))
         }
+        err @ (ForgejoError::PullRequestDraftPrefixUnknown
+        | ForgejoError::PullRequestDraftTitleEmpty) => error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            request_id,
+            &format!("{prefix}: {err}"),
+        ),
         err => error_response(StatusCode::BAD_GATEWAY, request_id, &err.to_string()),
     }
 }

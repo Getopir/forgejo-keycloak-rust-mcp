@@ -257,6 +257,7 @@ Resource summaries include `resource_uri` values. Current forms are:
 | `delete_branch` | `forgejo:pr:write` | Destructive | No | Deletes one non-default feature branch through mapped identity and Forgejo ACLs. |
 | `update_branch_protection` | `forgejo:org:admin` | Write mutating | Yes | Sets required reviews and optional enabled CI/admin protection; explicit safe `main` creation is supported. Every requested setting is verified. |
 | `update_repository` | `forgejo:org:admin` | Write mutating | Yes | Updates only the documented bounded repository fields. |
+| `create_organization_team` | `forgejo:org:admin` | Write mutating | Yes | Creates one organization team with explicit unit permissions after independent exact-payload approval. |
 | `list_repository_issues` | `forgejo:issue:read` | Read private | No | Lists bounded issue summaries for `owner/repository`. |
 | `list_issue_comments` | `forgejo:issue:read` | Read private | No | Lists one bounded conversation page for an issue or pull request, with author, timestamps, and an explicit body-truncation marker. |
 | `create_issue` | `forgejo:issue:write` | Write additive | No | Creates a bounded Forgejo issue for `owner/repository`. |

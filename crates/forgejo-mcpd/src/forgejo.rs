@@ -2770,7 +2770,12 @@ impl ForgejoClient {
             // Forgejo computes draft from a configurable title prefix and has no
             // draft column. Reading the current pull request is the only way to
             // translate the requested boolean without silently changing nothing.
-            let (current, _) = self.get_pull_request(token, target).await?;
+            // A 4xx pre-read is a definitive pre-mutation rejection; surfacing it
+            // as an API error would leave a PR-queue reservation unresolved.
+            let (current, _) = self
+                .get_pull_request(token, target)
+                .await
+                .map_err(pull_request_pre_read_error)?;
             let current_draft = current.draft.unwrap_or(false);
             let explicit_title = options.title.take();
             let source_title = explicit_title.as_deref().unwrap_or(&current.title);
@@ -4491,6 +4496,15 @@ impl UpdatePullRequestOptions {
             object.remove("draft_prefix");
         }
         Ok(value)
+    }
+}
+
+fn pull_request_pre_read_error(error: ForgejoError) -> ForgejoError {
+    match error {
+        ForgejoError::Api { status, body } if status.is_client_error() => {
+            ForgejoError::PullRequestRejected { status, body }
+        }
+        error => error,
     }
 }
 
@@ -8564,6 +8578,114 @@ mod tests {
             }
         ));
         assert_eq!(server.join().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn pull_request_draft_false_strips_the_bracket_wip_prefix() {
+        let (address, server) = spawn_body_capture_server(vec![
+            ("200 OK", pull_response(42, "[WIP] Ready change", true)),
+            ("200 OK", pull_response(42, "Ready change", false)),
+        ]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let target = NumberedTarget::parse("rawholding/example#42").unwrap();
+        let update = UpdatePullRequestOptions::from_body(Some(r#"{"draft":false}"#)).unwrap();
+
+        let (pull, status) = client
+            .update_pull_request("token", &target, &update)
+            .await
+            .unwrap();
+
+        assert_eq!(status, 200);
+        assert_eq!(pull.title, "Ready change");
+        let requests = server.join().unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&requests[1].1).unwrap(),
+            serde_json::json!({"title": "Ready change"})
+        );
+    }
+
+    #[tokio::test]
+    async fn pull_request_draft_custom_prefix_handles_both_directions() {
+        let (address, server) = spawn_body_capture_server(vec![
+            ("200 OK", pull_response(42, "Draft: Ready change", true)),
+            ("200 OK", pull_response(42, "Ready change", false)),
+            ("200 OK", pull_response(42, "Ready change", false)),
+            ("200 OK", pull_response(42, "Draft: Ready change", true)),
+        ]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let target = NumberedTarget::parse("rawholding/example#42").unwrap();
+        let clear =
+            UpdatePullRequestOptions::from_body(Some(r#"{"draft":false,"draft_prefix":"Draft:"}"#))
+                .unwrap();
+        let mark =
+            UpdatePullRequestOptions::from_body(Some(r#"{"draft":true,"draft_prefix":"Draft:"}"#))
+                .unwrap();
+
+        let (cleared, clear_status) = client
+            .update_pull_request("token", &target, &clear)
+            .await
+            .unwrap();
+        let (marked, mark_status) = client
+            .update_pull_request("token", &target, &mark)
+            .await
+            .unwrap();
+
+        assert_eq!(clear_status, 200);
+        assert_eq!(cleared.title, "Ready change");
+        assert_eq!(cleared.draft, Some(false));
+        assert_eq!(mark_status, 200);
+        assert_eq!(marked.title, "Draft: Ready change");
+        assert_eq!(marked.draft, Some(true));
+        let requests = server.join().unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&requests[1].1).unwrap(),
+            serde_json::json!({"title": "Ready change"})
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&requests[3].1).unwrap(),
+            serde_json::json!({"title": "Draft: Ready change"})
+        );
+    }
+
+    #[tokio::test]
+    async fn pull_request_draft_false_uses_an_explicit_title_to_clear_state() {
+        let (address, server) = spawn_body_capture_server(vec![
+            ("200 OK", pull_response(42, "WIP: Old title", true)),
+            ("200 OK", pull_response(42, "New title", false)),
+        ]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let target = NumberedTarget::parse("rawholding/example#42").unwrap();
+        let update =
+            UpdatePullRequestOptions::from_body(Some(r#"{"title":"New title","draft":false}"#))
+                .unwrap();
+
+        let (pull, status) = client
+            .update_pull_request("token", &target, &update)
+            .await
+            .unwrap();
+
+        assert_eq!(status, 200);
+        assert_eq!(pull.title, "New title");
+        let requests = server.join().unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&requests[1].1).unwrap(),
+            serde_json::json!({"title": "New title"})
+        );
     }
 
     #[tokio::test]
