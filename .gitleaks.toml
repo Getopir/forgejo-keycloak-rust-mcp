@@ -1,0 +1,14 @@
+# Gitleaks configuration for the Forgejo source lock.
+#
+# Measured 2026-11-18: `gitleaks git --redact --no-banner .` reports two
+# `generic-api-key` findings in deploy/forgejo-mode-cas/source.lock.json at
+# f14b0025abe672d68c499fe62c1be9bbc3524dfd and
+# c46501cbd4ebda91ec4d05b70ceb7381becc0d45. That file carries only `version`,
+# `url` and 64-hex `sha256` fields; the flagged values are digests of the
+# upstream Forgejo source files, not credentials.
+#
+# The allowlist is scoped to that one generated file. A populated credential
+# anywhere else in this repository must still fail the scan.
+[allowlist]
+description = "source.lock.json carries upstream sha256 digests, not credentials"
+paths = ['''deploy/forgejo-mode-cas/source\.lock\.json''']
