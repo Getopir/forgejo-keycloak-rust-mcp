@@ -3746,17 +3746,17 @@ async fn merge_pull_request_response(
         None,
     );
     if let Err(err) = store.begin_attempt(&body, &principal, &access.mapping) {
-            audit_decision(
-                request_id,
-                &principal,
-                Some(&access.mapping),
-                &body,
-                &decision,
-                AuditDecision::Deny,
-                None,
-            );
-            return error_response(StatusCode::FORBIDDEN, request_id, &err.to_string());
-        }
+        audit_decision(
+            request_id,
+            &principal,
+            Some(&access.mapping),
+            &body,
+            &decision,
+            AuditDecision::Deny,
+            None,
+        );
+        return error_response(StatusCode::FORBIDDEN, request_id, &err.to_string());
+    }
     let (pre_merge_readback, _) = match access
         .forgejo
         .pull_request_readback(&access.token, &target)
@@ -3859,7 +3859,7 @@ async fn merge_pull_request_response(
             result.get("readback"),
         );
         return merge_success_response(
-                request_id,
+            request_id,
             &state,
             principal,
             body,

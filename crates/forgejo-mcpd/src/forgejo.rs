@@ -3077,10 +3077,12 @@ impl ForgejoClient {
         let response_body = read_bounded_body(response, Self::MAX_STATUS_RESPONSE_BYTES).await?;
         if !status.is_success() {
             let body = bounded_utf8(&response_body, 4096);
-            if matches!(status, StatusCode::UNPROCESSABLE_ENTITY | StatusCode::FORBIDDEN)
-                && body
-                    .to_ascii_lowercase()
-                    .contains("doer can't choose reviewer")
+            if matches!(
+                status,
+                StatusCode::UNPROCESSABLE_ENTITY | StatusCode::FORBIDDEN
+            ) && body
+                .to_ascii_lowercase()
+                .contains("doer can't choose reviewer")
             {
                 return Err(ForgejoError::ReviewerSelectionDenied {
                     repository: format!("{}/{}", target.repository.owner, target.repository.repo),
@@ -3156,10 +3158,12 @@ impl ForgejoClient {
             if !review_status.is_success() {
                 let body = review_response.text().await.unwrap_or_default();
                 reviewer_request_error = Some(
-                    if matches!(review_status, StatusCode::UNPROCESSABLE_ENTITY | StatusCode::FORBIDDEN)
-                        && body
-                            .to_ascii_lowercase()
-                            .contains("doer can't choose reviewer")
+                    if matches!(
+                        review_status,
+                        StatusCode::UNPROCESSABLE_ENTITY | StatusCode::FORBIDDEN
+                    ) && body
+                        .to_ascii_lowercase()
+                        .contains("doer can't choose reviewer")
                     {
                         format!(
                             "Forgejo refused reviewer selection on {}/{}: the mapped identity lacks the grant required to choose reviewers (PR poster, repository owner, collaborator, or a team with at least Read on the Pull Requests unit)",
