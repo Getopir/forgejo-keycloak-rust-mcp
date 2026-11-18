@@ -7,14 +7,17 @@ approval-backed source, PR, branch, and repository lifecycle writes.
 Merge readiness treats Forgejo `skipped` contexts as terminal and non-blocking. This permits event-specific workflows where, for example, a push-only job is intentionally skipped on a pull-request run, while pending, error, and failure contexts continue to block the merge.
 
 `submit_pull_request_review` records an evidence-backed `COMMENT`,
-`REQUEST_CHANGES`, or `APPROVED` review as the mapped reviewer identity.
-`COMMENT` and `REQUEST_CHANGES` use the already provisioned
-`forgejo:pr:write` scope. `APPROVED` retains the stronger
-`forgejo:approval:grant` scope. The operation never accepts a caller-supplied
-Forgejo token and returns a bounded review summary for authoritative readback.
-It is not approval-gated, so `create_approval` is neither required nor
-applicable. `dry_run=true` returns a non-executing preview and never submits a
-Forgejo review.
+`REQUEST_CHANGES`, or `APPROVED` review as the mapped reviewer identity. All
+three states require the dedicated `forgejo:pr:review` scope. The deprecated
+`forgejo:pr:write` scope is still accepted for `COMMENT` and
+`REQUEST_CHANGES`, and `forgejo:approval:grant` is still accepted for
+`APPROVED`. The caller must pass the exact 40-character head `commit_id`; the
+gateway sends `event` and `commit_id` in one create call and verifies both the
+stored state and the commit id on readback. The operation never accepts a
+caller-supplied Forgejo token and returns a bounded review summary for
+authoritative readback. It is not approval-gated, so `create_approval` is
+neither required nor applicable. `dry_run=true` returns a non-executing
+preview and never submits a Forgejo review.
 
 ## HTTP Surface
 
@@ -270,7 +273,7 @@ Resource summaries include `resource_uri` values. Current forms are:
 | `update_pull_request_branch` | `forgejo:pr:merge` | Write mutating | Yes | Rebases or merges the current base into one same-repository open PR head after exact-payload, different-principal approval binding `style`, `head_commit_id`, and `base_commit_id`. Refuses default-branch heads, cross-repository/fork heads, and revisions that moved after approval. |
 | `request_reviewers` | `forgejo:pr:write` | Write mutating | No | Requests at most 50 user/team reviewers. The doer must be the PR poster, the repository owner, a collaborator, or a member of an organization team with at least Read on the Pull Requests unit; the pull-request author is refused. |
 | `list_pull_request_reviews` | `forgejo:pr:read` | Read private | No | Lists bounded review summaries for `owner/repository#number`. |
-| `submit_pull_request_review` | State-specific: provisioned `forgejo:pr:write` for `COMMENT`/`REQUEST_CHANGES`; `forgejo:approval:grant` for `APPROVED` | Write mutating | No | Submits one evidence-backed review as the mapped Forgejo reviewer. Missing `state` defaults to `COMMENT`. |
+| `submit_pull_request_review` | `forgejo:pr:review` for `COMMENT`/`REQUEST_CHANGES`/`APPROVED`; legacy `forgejo:pr:write` (comment/request-changes) and `forgejo:approval:grant` (approved) | Write mutating | No | Submits one evidence-backed review as the mapped Forgejo reviewer. Requires an exact 40-character head `commit_id`; missing `state` defaults to `COMMENT`. |
 | `get_pull_request_diff` | `forgejo:pr:read` | Read private | No | Reads pull-request metadata, bounded changed-file summaries, and diff text for `owner/repository#number`. `limit` caps returned changed files at the server maximum; `FORGEJO_MCPD_MAX_DIFF_BYTES` caps diff text. |
 | `get_pr_checks` | `forgejo:pr:read` | Read private | No | Returns at most 50 bounded check summaries for the PR head SHA. |
 | `list_action_runs` | `forgejo:repo:read` | Read private | No | Lists at most 50 bounded action-run summaries with pagination and an optional status filter. |
@@ -441,6 +444,16 @@ Mode-aware batches require `FORGEJO_MCPD_STRICT_DIFFPATCH_CAS=true` and a fresh 
   "operation": "create_issue_comment",
   "target": "GetOpir/forgejo-keycloak-rust-mcp#1",
   "body": "Thanks, I verified this with the mapped agent."
+}
+```
+
+```json
+{
+  "operation": "submit_pull_request_review",
+  "target": "GetOpir/forgejo-keycloak-rust-mcp#12",
+  "state": "REQUEST_CHANGES",
+  "commit_id": "0123456789abcdef0123456789abcdef01234567",
+  "body": "The review body must name the exact head and carry the evidence."
 }
 ```
 

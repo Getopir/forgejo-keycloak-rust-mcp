@@ -259,6 +259,8 @@ struct McpProbeRequest {
     cursor: Option<String>,
     #[serde(default)]
     state: Option<String>,
+    #[serde(default)]
+    commit_id: Option<String>,
     #[serde(default, deserialize_with = "deserialize_optional_body")]
     body: Option<String>,
     #[serde(default)]
@@ -1071,7 +1073,8 @@ fn mcp_tool_descriptors(
         .filter(|operation| {
             scopes.contains(operation.scope)
                 || (operation.name == "submit_pull_request_review"
-                    && scopes.contains(policy::APPROVAL_GRANT_SCOPE))
+                    && (scopes.contains(policy::PULL_REQUEST_REVIEW_LEGACY_SCOPE)
+                        || scopes.contains(policy::APPROVAL_GRANT_SCOPE)))
         })
         .map(|operation| {
             let mut descriptor = serde_json::json!({
@@ -1088,7 +1091,12 @@ fn mcp_tool_descriptors(
                 descriptor["_meta"]["forgejo/reviewStateScopes"] = serde_json::json!({
                     "COMMENT": policy::PULL_REQUEST_REVIEW_SCOPE,
                     "REQUEST_CHANGES": policy::PULL_REQUEST_REVIEW_SCOPE,
-                    "APPROVED": policy::APPROVAL_GRANT_SCOPE
+                    "APPROVED": policy::PULL_REQUEST_REVIEW_SCOPE
+                });
+                descriptor["_meta"]["forgejo/reviewStateLegacyScopes"] = serde_json::json!({
+                    "COMMENT": [policy::PULL_REQUEST_REVIEW_LEGACY_SCOPE],
+                    "REQUEST_CHANGES": [policy::PULL_REQUEST_REVIEW_LEGACY_SCOPE],
+                    "APPROVED": [policy::APPROVAL_GRANT_SCOPE]
                 });
             }
             if matches!(
@@ -1548,6 +1556,18 @@ fn mcp_operation_input_schema(operation: &str) -> serde_json::Value {
         add(&mut properties, "body", body_schema);
         required.push("body");
     }
+    if operation == "submit_pull_request_review" {
+        add(
+            &mut properties,
+            "commit_id",
+            serde_json::json!({
+                "type": "string",
+                "pattern": "^[0-9a-fA-F]{40}$",
+                "description": "Exact 40-character pull-request head commit id the review must be pinned to."
+            }),
+        );
+        required.push("commit_id");
+    }
     let approval_operations = [
         "update_repository",
         "update_branch_protection",
@@ -1838,6 +1858,7 @@ async fn download_action_artifact(
         limit: None,
         cursor: None,
         state: None,
+        commit_id: None,
         body: None,
         approval_id: None,
         dry_run: false,
@@ -6465,6 +6486,21 @@ async fn submit_pull_request_review_response(
             return error_response(StatusCode::BAD_REQUEST, request_id, &err.to_string());
         }
     };
+    let commit_id = match body.commit_id.as_deref() {
+        Some(value) => match crate::forgejo::normalize_review_commit_id(value) {
+            Ok(value) => value,
+            Err(err) => {
+                return error_response(StatusCode::BAD_REQUEST, request_id, &err.to_string());
+            }
+        },
+        None => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                request_id,
+                &ForgejoError::MissingPullRequestReviewCommitId.to_string(),
+            );
+        }
+    };
     if body.dry_run {
         let mapping = state
             .principal_mapper
@@ -6501,7 +6537,11 @@ async fn submit_pull_request_review_response(
                 approval_required: false,
                 target: body.target,
                 repository: None,
-                result: Some(pull_request_review_preview(&target, review_state)),
+                result: Some(pull_request_review_preview(
+                    &target,
+                    review_state,
+                    &commit_id,
+                )),
                 limit: None,
                 next_cursor: None,
             }),
@@ -6514,7 +6554,13 @@ async fn submit_pull_request_review_response(
     };
     let (review, forgejo_status) = match access
         .forgejo
-        .submit_pull_request_review(&access.token, &target, review_body, review_state)
+        .submit_pull_request_review(
+            &access.token,
+            &target,
+            review_body,
+            review_state,
+            &commit_id,
+        )
         .await
     {
         Ok(result) => result,
@@ -6555,11 +6601,16 @@ async fn submit_pull_request_review_response(
         .into_response()
 }
 
-fn pull_request_review_preview(target: &NumberedTarget, review_state: &str) -> serde_json::Value {
+fn pull_request_review_preview(
+    target: &NumberedTarget,
+    review_state: &str,
+    commit_id: &str,
+) -> serde_json::Value {
     serde_json::json!({
         "dry_run": true,
         "would_execute": false,
         "review_state": review_state,
+        "commit_id": commit_id,
         "resource_uri": format!(
             "forgejo://pull/{}/{}/{}",
             target.repository.owner,
@@ -7357,6 +7408,7 @@ mod tests {
 
     pub(super) const TEST_ISSUER: &str = "https://issuer.example/realms/agents";
     pub(super) const TEST_SUBJECT: &str = "review-agent";
+    pub(super) const REVIEW_HEAD_SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 
     struct ActionDispatcherFixture {
         state: AppState,
@@ -8100,6 +8152,7 @@ mod tests {
                     "target": "Rawholding/smoothie#4",
                     "body": "independent review evidence",
                     "state": review_state,
+                    "commit_id": REVIEW_HEAD_SHA,
                     "dry_run": true
                 }
             }))
@@ -8519,9 +8572,10 @@ mod tests {
     }
 
     #[test]
-    fn pull_request_review_tool_is_visible_to_reviewers_and_approval_authorities() {
+    fn pull_request_review_tool_is_visible_to_reviewers_and_legacy_authorities() {
         for scope in [
             policy::PULL_REQUEST_REVIEW_SCOPE,
+            policy::PULL_REQUEST_REVIEW_LEGACY_SCOPE,
             policy::APPROVAL_GRANT_SCOPE,
         ] {
             let tools = mcp_tool_descriptors(
@@ -8532,48 +8586,139 @@ mod tests {
                 .iter()
                 .find(|tool| tool["name"] == "submit_pull_request_review")
                 .expect("review tool should be visible");
+            for state in ["COMMENT", "REQUEST_CHANGES", "APPROVED"] {
+                assert_eq!(
+                    review["_meta"]["forgejo/reviewStateScopes"][state],
+                    policy::PULL_REQUEST_REVIEW_SCOPE
+                );
+            }
             assert_eq!(
-                review["_meta"]["forgejo/reviewStateScopes"]["REQUEST_CHANGES"],
-                policy::PULL_REQUEST_REVIEW_SCOPE
+                review["_meta"]["forgejo/reviewStateLegacyScopes"]["COMMENT"][0],
+                policy::PULL_REQUEST_REVIEW_LEGACY_SCOPE
             );
             assert_eq!(
-                review["_meta"]["forgejo/reviewStateScopes"]["APPROVED"],
+                review["_meta"]["forgejo/reviewStateLegacyScopes"]["APPROVED"][0],
                 policy::APPROVAL_GRANT_SCOPE
             );
         }
     }
 
     #[test]
-    fn pull_request_review_request_policy_routes_by_verdict() {
+    fn pull_request_review_request_policy_routes_by_verdict_and_legacy_scope() {
         let registry = OperationRegistry::current();
         let review_scopes = BTreeSet::from([policy::PULL_REQUEST_REVIEW_SCOPE.to_string()]);
+        let legacy_pr_write =
+            BTreeSet::from([policy::PULL_REQUEST_REVIEW_LEGACY_SCOPE.to_string()]);
         let approval_scopes = BTreeSet::from([policy::APPROVAL_GRANT_SCOPE.to_string()]);
         let request = |state: Option<&str>| {
             serde_json::from_value::<McpProbeRequest>(serde_json::json!({
                 "operation": "submit_pull_request_review",
                 "target": "Rawholding/smoothie#3",
                 "state": state,
+                "commit_id": REVIEW_HEAD_SHA,
                 "body": "independent review evidence"
             }))
             .unwrap()
         };
 
-        for state in [None, Some("COMMENT"), Some("REQUEST_CHANGES")] {
+        for state in [
+            None,
+            Some("COMMENT"),
+            Some("REQUEST_CHANGES"),
+            Some("APPROVED"),
+        ] {
             let decision =
                 policy_decision_for_request(&registry, &request(state), &review_scopes).unwrap();
             assert!(decision.allowed);
             assert_eq!(decision.required_scope, policy::PULL_REQUEST_REVIEW_SCOPE);
         }
-        let denied_approval =
-            policy_decision_for_request(&registry, &request(Some("APPROVED")), &review_scopes)
+        for state in [None, Some("COMMENT"), Some("REQUEST_CHANGES")] {
+            let decision =
+                policy_decision_for_request(&registry, &request(state), &legacy_pr_write).unwrap();
+            assert!(decision.allowed);
+            assert_eq!(
+                decision.required_scope,
+                policy::PULL_REQUEST_REVIEW_LEGACY_SCOPE
+            );
+        }
+        let legacy_approve =
+            policy_decision_for_request(&registry, &request(Some("APPROVED")), &legacy_pr_write)
                 .unwrap();
-        assert!(!denied_approval.allowed);
-        assert_eq!(denied_approval.required_scope, policy::APPROVAL_GRANT_SCOPE);
+        assert!(!legacy_approve.allowed);
+        assert_eq!(
+            legacy_approve.required_scope,
+            policy::PULL_REQUEST_REVIEW_SCOPE
+        );
         assert!(
             policy_decision_for_request(&registry, &request(Some("APPROVED")), &approval_scopes)
                 .unwrap()
                 .allowed
         );
+        for state in [Some("COMMENT"), Some("REQUEST_CHANGES")] {
+            assert!(
+                !policy_decision_for_request(&registry, &request(state), &approval_scopes)
+                    .unwrap()
+                    .allowed
+            );
+        }
+    }
+
+    #[test]
+    fn review_tool_schema_requires_exact_commit_id() {
+        let schema = crate::mcp_operation_input_schema("submit_pull_request_review");
+        let required = schema["required"].as_array().expect("required array");
+        assert!(required.iter().any(|value| value == "commit_id"));
+        assert_eq!(
+            schema["properties"]["commit_id"]["pattern"],
+            "^[0-9a-fA-F]{40}$"
+        );
+        let comment = crate::mcp_operation_input_schema("create_issue_comment");
+        assert!(
+            !comment["required"]
+                .as_array()
+                .expect("required array")
+                .iter()
+                .any(|value| value == "commit_id")
+        );
+    }
+
+    #[tokio::test]
+    async fn review_rejects_missing_or_invalid_commit_id_before_forgejo() {
+        for invalid in [None, Some("abc".to_string()), Some("z".repeat(40))] {
+            let boundary = RecordingForgejoBoundary::bind();
+            let mut arguments = serde_json::json!({
+                "target": "Rawholding/smoothie#4",
+                "body": "independent review evidence",
+                "state": "COMMENT"
+            });
+            if let Some(value) = invalid {
+                arguments["commit_id"] = serde_json::Value::String(value);
+            }
+            let request = mcp_operation_from_tool_call(
+                serde_json::from_value::<ToolsCallParams>(serde_json::json!({
+                    "name": "submit_pull_request_review",
+                    "arguments": arguments
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let principal = Principal {
+                issuer: TEST_ISSUER.to_string(),
+                subject: TEST_SUBJECT.to_string(),
+                oauth_client: Some("review-test".to_string()),
+                scopes: BTreeSet::from([policy::PULL_REQUEST_REVIEW_SCOPE.to_string()]),
+                preferred_username: Some("review-agent".to_string()),
+            };
+            let response = execute_mcp_operation_for_principal(
+                Uuid::now_v7(),
+                review_test_state(&boundary),
+                principal,
+                request,
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(boundary.recorded_request_count(), 0);
+        }
     }
 
     #[tokio::test]
@@ -8588,6 +8733,7 @@ mod tests {
             limit: None,
             cursor: None,
             state: Some("approved".to_string()),
+            commit_id: None,
             body: Some(r#"{"head_commit_id":"0123456789abcdef"}"#.to_string()),
             approval_id: None,
             dry_run: false,
@@ -8661,6 +8807,7 @@ mod tests {
                 limit: None,
                 cursor: None,
                 state: None,
+                commit_id: None,
                 body: Some(exact_body.to_string()),
                 approval_id: None,
                 dry_run: false,
@@ -8686,6 +8833,7 @@ mod tests {
             limit: None,
             cursor: None,
             state: None,
+            commit_id: None,
             body: Some(exact_body.to_string()),
             approval_id: Some(approval_id),
             dry_run: false,
@@ -8843,6 +8991,7 @@ mod tests {
             limit: None,
             cursor: None,
             state: None,
+            commit_id: None,
             body: Some(body.to_string()),
             approval_id: approval_id.map(str::to_string),
             dry_run: false,
@@ -9006,25 +9155,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn approved_review_dry_run_preserves_state_specific_authorization() {
-        let (denied_status, denied, denied_forgejo) =
+    async fn approved_review_dry_run_uses_review_scope_and_keeps_legacy_authorization() {
+        let (review_status, review, review_forgejo) =
             call_review_preview(policy::PULL_REQUEST_REVIEW_SCOPE, "APPROVED").await;
+        assert_eq!(review_status, StatusCode::OK);
+        assert_eq!(review["allowed"], true);
+        assert_eq!(review["required_scope"], policy::PULL_REQUEST_REVIEW_SCOPE);
+        assert_eq!(review["result"]["review_state"], "APPROVED");
+        assert_eq!(review["result"]["commit_id"], REVIEW_HEAD_SHA);
+        assert_eq!(review_forgejo.recorded_request_count(), 0);
+
+        let (denied_status, denied, denied_forgejo) =
+            call_review_preview(policy::PULL_REQUEST_REVIEW_LEGACY_SCOPE, "APPROVED").await;
         assert_eq!(denied_status, StatusCode::FORBIDDEN);
         assert_eq!(denied["allowed"], false);
-        assert_eq!(denied["required_scope"], policy::APPROVAL_GRANT_SCOPE);
+        assert_eq!(denied["required_scope"], policy::PULL_REQUEST_REVIEW_SCOPE);
         assert!(denied["result"].is_null());
         assert_eq!(denied_forgejo.recorded_request_count(), 0);
 
-        let (allowed_status, allowed, allowed_forgejo) =
+        let (legacy_status, legacy, legacy_forgejo) =
             call_review_preview(policy::APPROVAL_GRANT_SCOPE, "APPROVED").await;
-        assert_eq!(allowed_status, StatusCode::OK);
-        assert_eq!(allowed["allowed"], true);
-        assert_eq!(allowed["required_scope"], policy::APPROVAL_GRANT_SCOPE);
-        assert_eq!(allowed["forgejo_login"], "review-agent");
-        assert_eq!(allowed["result"]["dry_run"], true);
-        assert_eq!(allowed["result"]["would_execute"], false);
-        assert_eq!(allowed["result"]["review_state"], "APPROVED");
-        assert_eq!(allowed_forgejo.recorded_request_count(), 0);
+        assert_eq!(legacy_status, StatusCode::OK);
+        assert_eq!(legacy["allowed"], true);
+        assert_eq!(legacy["required_scope"], policy::APPROVAL_GRANT_SCOPE);
+        assert_eq!(legacy["result"]["review_state"], "APPROVED");
+        assert_eq!(legacy_forgejo.recorded_request_count(), 0);
     }
 
     #[tokio::test]
@@ -9224,6 +9379,7 @@ mod tests {
             limit: None,
             cursor: None,
             state: None,
+            commit_id: None,
             body: Some(approved_body.to_string()),
             approval_id: None,
             dry_run: false,
@@ -9480,6 +9636,7 @@ mod tests {
             limit: None,
             cursor: None,
             state: None,
+            commit_id: None,
             body: Some(
                 r#"{"branch":"main","sha":"abc123","staging_id":"01932f4a-7b6e-7000-8000-000000000099","content_sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","message":"update"}"#.to_string(),
             ),
@@ -9839,6 +9996,7 @@ mod tests {
             limit: None,
             cursor: None,
             state: None,
+            commit_id: None,
             body: Some(body.to_string()),
             approval_id: None,
             dry_run: false,
@@ -9876,6 +10034,7 @@ mod tests {
             limit: None,
             cursor: None,
             state: None,
+            commit_id: None,
             body: Some(body.to_string()),
             approval_id: Some(approval_id.to_string()),
             dry_run: false,

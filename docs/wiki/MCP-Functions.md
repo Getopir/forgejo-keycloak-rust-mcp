@@ -146,7 +146,7 @@ Phase 2 baseline tools:
 - `create_pull_request`: PR creation from a pushed branch through mapped identity, with optional assignee and reviewer request inputs. Successful responses return the normalized PR at `result.pull_request`. Configured repository queues reserve capacity atomically across shared-store writers and return `result.queue_admission`; reopen through `update_pull_request` uses the same gate. Dry runs explicitly do not reserve capacity.
 - `update_pull_request`: updates supported PR fields. `draft` sets draft state through the configured work-in-progress title prefix and is verified on readback; pass `draft_prefix` when the instance overrides the default `WIP:` / `[WIP]` pair.
 - `list_pull_request_reviews`: bounded review summaries for `owner/repository#number`.
-- `submit_pull_request_review`: submit an evidence-backed `COMMENT`, `REQUEST_CHANGES`, or `APPROVED` review as the mapped reviewer identity; pass the review text in `body` and the verdict in `state`. `COMMENT` and `REQUEST_CHANGES` require the provisioned `forgejo:pr:write`; `APPROVED` requires `forgejo:approval:grant`. Missing `state` defaults to `COMMENT`. `dry_run=true` returns a non-executing preview.
+- `submit_pull_request_review`: submit an evidence-backed `COMMENT`, `REQUEST_CHANGES`, or `APPROVED` review as the mapped reviewer identity; pass the review text in `body`, the verdict in `state`, and the exact 40-character head in `commit_id`. `forgejo:pr:review` covers all three states; the deprecated `forgejo:pr:write` and `forgejo:approval:grant` remain accepted for compatibility. The gateway sends `event` and `commit_id` in one create call and verifies state and commit id on readback. Missing `state` defaults to `COMMENT`. `dry_run=true` returns a non-executing preview.
 - `get_pull_request_diff`: bounded pull-request metadata, changed-file summaries, and diff text for `owner/repository#number`.
 - `list_releases`: bounded release summaries.
 - `list_notifications`: bounded notification summaries for the mapped Forgejo principal.
@@ -193,11 +193,13 @@ For pull-request merge readiness, the gateway enforces only contexts configured 
 
 `create_approval` creates a short-lived record for one exact approval-gated operation payload. The gateway binds that record to the requested operation, target, supported state, SHA-256 body hash, and approving principal. A supplied `state` must also exist in the requested operation's executable MCP schema; merge approvals omit `state` and bind the expected head through `head_commit_id` in the exact body. Execution requires a different mapped principal. For operations other than a merge, the approval is consumed before the Forgejo call and replay is denied. A merge claims the record before dispatch and consumes it only after Forgejo confirms the merge; a refusal or an already-merged pull request releases the same record for a retry, an empty Forgejo error body is resolved by reading the pull-request state, and an unresolved outcome allows one retry before a new record is required. Protected-branch merge and destructive repository administration retain this gate. Ordinary feature-branch, pull-request, wiki, and release operations do not. `upload_release_asset` accepts `owner/repository#release-id` plus a filename, staging ID, SHA-256 hash, and optional content type; it consumes staged content after a successful multipart upload.
 
-`submit_pull_request_review` is state-scoped but not approval-gated.
-`create_approval` therefore correctly rejects it as a requested operation;
-ordinary reviewers use the already provisioned `forgejo:pr:write`, not broad
-`forgejo:approval:grant`. A future dedicated review scope may replace this
-compatibility mapping after governed Keycloak client-scope assignment exists.
+`submit_pull_request_review` is review-scoped but not approval-gated.
+`create_approval` therefore correctly rejects it as a requested operation.
+Reviewers use `forgejo:pr:review`, which authorizes only
+`submit_pull_request_review`; it does not authorize approval-record creation,
+merge, branch, PR-write, or repository administration. The deprecated
+`forgejo:pr:write` and `forgejo:approval:grant` scopes remain accepted for
+compatibility. The exact 40-character head `commit_id` is required.
 
 PR creation body fields:
 

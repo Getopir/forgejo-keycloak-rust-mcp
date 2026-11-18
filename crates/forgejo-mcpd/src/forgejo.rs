@@ -1385,6 +1385,18 @@ fn normalize_commit_id(value: &str) -> Option<String> {
     Some(value.to_ascii_lowercase())
 }
 
+/// Normalize a pull-request review head commit id. Reviews are pinned to one
+/// exact 40-character commit; SHA-256 object ids are not accepted here because
+/// the review contract and the Forgejo review API both use the 40-character
+/// repository head id.
+pub fn normalize_review_commit_id(value: &str) -> Result<String, ForgejoError> {
+    let value = value.trim();
+    if value.len() != 40 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(ForgejoError::InvalidPullRequestReviewCommitId);
+    }
+    Ok(value.to_ascii_lowercase())
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ForgejoError {
     #[error("repository target must be owner/repository")]
@@ -1405,6 +1417,12 @@ pub enum ForgejoError {
     MissingPullRequestReviewBody,
     #[error("pull request review state must be COMMENT, REQUEST_CHANGES, or APPROVED")]
     InvalidPullRequestReviewState,
+    #[error("pull request review commit_id is required")]
+    MissingPullRequestReviewCommitId,
+    #[error("pull request review commit_id must be a full 40-character hexadecimal commit sha")]
+    InvalidPullRequestReviewCommitId,
+    #[error("pull request review readback commit_id mismatch: expected {expected}, got {actual}")]
+    PullRequestReviewCommitIdMismatch { expected: String, actual: String },
     #[error("pull request review readback state mismatch: expected {expected}, got {actual}")]
     PullRequestReviewStateMismatch { expected: String, actual: String },
     #[error("issue options body must be JSON when supplied")]
@@ -3509,11 +3527,13 @@ impl ForgejoClient {
         target: &NumberedTarget,
         body: &str,
         state: &str,
+        commit_id: &str,
     ) -> Result<(SubmitPullRequestReviewResult, u16), ForgejoError> {
         if body.trim().is_empty() {
             return Err(ForgejoError::MissingPullRequestReviewBody);
         }
         let event = normalized_pull_request_review_state(state)?;
+        let commit_id = normalize_review_commit_id(commit_id)?;
         let reviews_url = format!(
             "{}/api/v1/repos/{}/{}/pulls/{}/reviews",
             self.base_url, target.repository.owner, target.repository.repo, target.number
@@ -3522,7 +3542,11 @@ impl ForgejoClient {
             .http
             .post(&reviews_url)
             .header(reqwest::header::AUTHORIZATION, format!("token {token}"))
-            .json(&serde_json::json!({ "body": body }))
+            .json(&serde_json::json!({
+                "body": body,
+                "event": event,
+                "commit_id": &commit_id,
+            }))
             .send()
             .await
             .map_err(|err| ForgejoError::Request(err.to_string()))?;
@@ -3548,7 +3572,11 @@ impl ForgejoClient {
                 .http
                 .post(submit_url)
                 .header(reqwest::header::AUTHORIZATION, format!("token {token}"))
-                .json(&serde_json::json!({ "body": body, "event": event }))
+                .json(&serde_json::json!({
+                    "body": body,
+                    "event": event,
+                    "commit_id": &commit_id,
+                }))
                 .send()
                 .await
                 .map_err(|err| ForgejoError::Request(err.to_string()))?;
@@ -3570,6 +3598,13 @@ impl ForgejoClient {
             return Err(ForgejoError::PullRequestReviewStateMismatch {
                 expected: event.to_string(),
                 actual: actual_state.to_string(),
+            });
+        }
+        let actual_commit_id = review.commit_id.as_deref().unwrap_or("<missing>");
+        if !actual_commit_id.eq_ignore_ascii_case(&commit_id) {
+            return Err(ForgejoError::PullRequestReviewCommitIdMismatch {
+                expected: commit_id,
+                actual: actual_commit_id.to_string(),
             });
         }
         let review = PullRequestReviewSummary::from_review(review, target);
@@ -10041,6 +10076,171 @@ mod tests {
             captured
         });
         (address, server)
+    }
+
+    fn review_response(id: i64, state: &str, commit_id: &str, official: bool) -> String {
+        serde_json::json!({
+            "id": id,
+            "commit_id": commit_id,
+            "state": state,
+            "body": "complete exact-head evidence",
+            "user": {"login": "review-agent"},
+            "official": official,
+            "stale": false,
+            "submitted_at": "2026-11-18T21:00:00Z",
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn submit_pull_request_review_posts_event_and_commit_id_in_one_call() {
+        let head = "0123456789abcdef0123456789abcdef01234567";
+        let (address, server) = spawn_body_capture_server(vec![(
+            "200 OK",
+            review_response(17, "APPROVED", head, true),
+        )]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let target = NumberedTarget::parse("rawholding/example#4").unwrap();
+        let (result, status) = client
+            .submit_pull_request_review(
+                "token",
+                &target,
+                "complete exact-head evidence",
+                "APPROVED",
+                head,
+            )
+            .await
+            .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(result.create_status, 200);
+        assert_eq!(result.submit_status, None);
+        assert_eq!(result.review.commit_id.as_deref(), Some(head));
+        assert_eq!(result.review.state.as_deref(), Some("APPROVED"));
+        assert_eq!(result.review.official, Some(true));
+        assert_eq!(result.review.stale, Some(false));
+
+        let captured = server.join().unwrap();
+        assert_eq!(
+            captured[0].0,
+            "POST /api/v1/repos/rawholding/example/pulls/4/reviews HTTP/1.1\r\n"
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&captured[0].1).unwrap(),
+            serde_json::json!({
+                "body": "complete exact-head evidence",
+                "event": "APPROVED",
+                "commit_id": head
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn submit_pull_request_review_rejects_commit_id_mismatch() {
+        let head = "0123456789abcdef0123456789abcdef01234567";
+        let other = "89abcdef0123456789abcdef0123456789abcdef";
+        let (address, server) = spawn_body_capture_server(vec![(
+            "200 OK",
+            review_response(18, "COMMENT", other, true),
+        )]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let target = NumberedTarget::parse("rawholding/example#4").unwrap();
+        let error = client
+            .submit_pull_request_review(
+                "token",
+                &target,
+                "complete exact-head evidence",
+                "COMMENT",
+                head,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            ForgejoError::PullRequestReviewCommitIdMismatch { .. }
+        ));
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn submit_pull_request_review_rejects_missing_or_invalid_commit_id_before_http() {
+        let client = ForgejoClient::with_timeouts(
+            "http://127.0.0.1:1".to_string(),
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+        )
+        .unwrap();
+        let target = NumberedTarget::parse("rawholding/example#4").unwrap();
+        for invalid in ["", "abc", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"] {
+            let error = client
+                .submit_pull_request_review(
+                    "token",
+                    &target,
+                    "complete exact-head evidence",
+                    "COMMENT",
+                    invalid,
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                error,
+                ForgejoError::InvalidPullRequestReviewCommitId
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn submit_pull_request_review_pending_fallback_keeps_event_and_commit_id() {
+        let head = "0123456789abcdef0123456789abcdef01234567";
+        let (address, server) = spawn_body_capture_server(vec![
+            ("200 OK", review_response(19, "PENDING", head, false)),
+            ("200 OK", review_response(19, "REQUEST_CHANGES", head, true)),
+        ]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let target = NumberedTarget::parse("rawholding/example#4").unwrap();
+        let (result, status) = client
+            .submit_pull_request_review(
+                "token",
+                &target,
+                "complete exact-head evidence",
+                "REQUEST_CHANGES",
+                head,
+            )
+            .await
+            .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(result.submit_status, Some(200));
+        assert_eq!(result.review.state.as_deref(), Some("REQUEST_CHANGES"));
+
+        let captured = server.join().unwrap();
+        assert_eq!(captured.len(), 2);
+        assert_eq!(
+            captured[0].0,
+            "POST /api/v1/repos/rawholding/example/pulls/4/reviews HTTP/1.1\r\n"
+        );
+        assert_eq!(
+            captured[1].0,
+            "POST /api/v1/repos/rawholding/example/pulls/4/reviews/19 HTTP/1.1\r\n"
+        );
+        for (_, body) in captured {
+            let payload = serde_json::from_str::<serde_json::Value>(&body).unwrap();
+            assert_eq!(payload["event"], "REQUEST_CHANGES");
+            assert_eq!(payload["commit_id"], head);
+        }
     }
 
     fn issue_edit_response(number: u64, state: &str, title: &str) -> String {
