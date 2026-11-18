@@ -10207,7 +10207,6 @@ mod tests {
         );
     }
 
-
     #[test]
     fn closes_issue_only_is_true_only_for_the_exact_close_payload() {
         let close = UpdateIssueStateOptions::from_body(Some(r#"{"state":"closed"}"#)).unwrap();
