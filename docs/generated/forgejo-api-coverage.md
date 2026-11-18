@@ -7,10 +7,8 @@ Generated from the pinned Forgejo Swagger document.
 - SHA-256: `dc84d216e852f0eed59b29db80e0bcebd91e7b127d62ba31ebd0ed9432a60bc3`
 - Refresh review: `docs/generated/forgejo-api-coverage-review-17.0.1.md`
 - Total operations: `512`
-- Semantic overlay operations: `47`
-- Disabled metadata-only operations: `465`
-- Semantic overlay operations: `48`
-- Disabled metadata-only operations: `464`
+- Semantic overlay operations: `49`
+- Disabled metadata-only operations: `463`
 - Approval-required operations: `284`
 - Destructive operations: `75`
 - Admin operations: `51`

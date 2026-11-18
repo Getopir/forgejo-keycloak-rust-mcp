@@ -4815,6 +4815,7 @@ impl UpdateIssueStateOptions {
         self.normalized_state().ok() == Some("closed")
             && self.title.is_none()
             && self.labels.is_none()
+            && self.assignees.is_none()
     }
 
     /// Only `open` and `closed` are reviewed transitions.
@@ -10217,6 +10218,7 @@ mod tests {
             r#"{"state":"closed","title":"Retire"}"#,
             r#"{"state":"closed","labels":[3]}"#,
             r#"{"state":"closed","labels":[]}"#,
+            r#"{"state":"closed","assignees":["sa1"]}"#,
         ] {
             let options = UpdateIssueStateOptions::from_body(Some(body)).unwrap();
             assert!(
