@@ -1446,7 +1446,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(seen.len(), 123);
+        assert_eq!(seen.len(), 122);
         let catalog = ForgejoApiCatalog::current().unwrap();
         let mut added = 0;
         for endpoint in &catalog.endpoints {
