@@ -25,6 +25,13 @@ authenticated dispatcher tests.
 | PUT | `/repos/{owner}/{repo}/issues/{index}/lock` | `lockIssue` | disabled |
 | GET | `/user/actions/secrets` | `userListActionsSecrets` | disabled |
 
+Release 4.10.0 adds a semantic overlay on the existing
+`POST /repos/{owner}/{repo}/pulls/{index}/update` endpoint
+(`repoUpdatePullRequest`); it is an existing 16.0.0 route, so it is not one of
+the added endpoints above. The overlay requires `forgejo:pr:merge` and
+exact-payload approval and is limited to same-repository pull-request heads,
+never the repository default branch. No new endpoint becomes reachable.
+
 The same-run and guarded failed-PR job rerun overlays use repository-write with
 no additional approval. Failed-job retry requires explicit authorization for ALL
 parent-run artifacts to be invalidated and dependent jobs to rerun. The declared API accepts finished runs and acknowledges with HTTP 204.

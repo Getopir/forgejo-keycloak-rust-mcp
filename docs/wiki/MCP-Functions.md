@@ -86,6 +86,7 @@ The endpoint validates the token and evaluates policy for these registered opera
 - `create_release`
 - `upload_release_asset`
 - `merge_pull_request`
+- `update_pull_request_branch`
 - `delete_repository`
 
 `gateway_probe` returns identity and policy metadata. `list_repository_metadata` executes a read-only Forgejo API lookup when principal mapping and Forgejo URL settings are configured.
@@ -261,3 +262,29 @@ Stable Forgejo 17.0.x from 17.0.1 is required. Both rerun entrypoints serialize 
 ```sh
 forgejo-mcpctl rerun-failed-action-job example/project#733 --expected-head-sha 0123456789abcdef0123456789abcdef01234567 --expected-attempt 2 --job-id 91 --allow-run-artifact-reset --dry-run
 ```
+
+## Governed pull-request branch update
+
+`update_pull_request_branch` rebases or merges the current base into one
+same-repository open pull-request head through the mapped Forgejo identity. It
+requires `forgejo:pr:merge` and a single-use approval from a different mapped
+principal, bound to the exact operation, target and body.
+
+Its target is `owner/repository#number`. The required body is `style`
+(`rebase` or `merge`), the full `head_commit_id`, and the full
+`base_commit_id` that the approver reviewed. The gateway refuses a closed or
+merged pull request, a fork or otherwise cross-repository head, a head that is
+the repository default branch, and head or base commits that moved after
+approval. It never rewrites `main` and never uses a credential outside the
+mapped identity.
+
+Forgejo computes the rebased or merge commit; the caller cannot supply an
+arbitrary target commit because Forgejo exposes no ref-update endpoint. A
+`409` conflict or stale-base response is returned after the approval is
+consumed, so a fresh approval and review are required for the new revisions.
+On success the receipt reports whether the head moved, whether the update was
+already up to date, the pre-update head/base, and the post-update readback.
+`dry_run=true` previews without an approval or Forgejo call. Agents must use
+this operation rather than pushing a reviewed head with their own credential;
+the gateway cannot block an out-of-band `git push` at the network layer. See
+the [full reference](../mcp-functions.md#governed-pull-request-branch-update).

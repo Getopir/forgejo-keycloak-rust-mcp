@@ -299,6 +299,13 @@ impl OperationRegistry {
                 description: "Update supported pull-request fields, including draft state translated to the title work-in-progress prefix, through mapped Forgejo identity.",
             },
             Operation {
+                name: "update_pull_request_branch",
+                scope: "forgejo:pr:merge",
+                risk: RiskClass::WriteMutating,
+                approval_required: true,
+                description: "Rebase or merge the current base into one same-repository pull-request head after exact-payload approval that binds the approved head and base commits.",
+            },
+            Operation {
                 name: "request_reviewers",
                 scope: "forgejo:pr:write",
                 risk: RiskClass::WriteMutating,
@@ -831,6 +838,9 @@ fn semantic_operation(method: &str, path: &str) -> Option<&'static str> {
         ("GET", "/repos/{owner}/{repo}/pulls") => Some("list_pull_requests"),
         ("POST", "/repos/{owner}/{repo}/pulls") => Some("create_pull_request"),
         ("PATCH", "/repos/{owner}/{repo}/pulls/{index}") => Some("update_pull_request"),
+        ("POST", "/repos/{owner}/{repo}/pulls/{index}/update") => {
+            Some("update_pull_request_branch")
+        }
         ("POST", "/repos/{owner}/{repo}/pulls/{index}/requested_reviewers") => {
             Some("request_reviewers")
         }
@@ -1173,7 +1183,7 @@ mod tests {
             .iter()
             .filter(|endpoint| endpoint.exposure == EndpointExposure::SemanticOverlay)
             .count();
-        assert_eq!(semantic, 47);
+        assert_eq!(semantic, 48);
         assert!(
             catalog
                 .endpoints
@@ -1235,6 +1245,7 @@ mod tests {
             "update_repository",
             "update_branch_protection",
             "delete_repository",
+            "update_pull_request_branch",
         ] {
             assert!(registry.operation(operation).unwrap().approval_required);
         }
@@ -1302,6 +1313,7 @@ mod tests {
             "request_reviewers",
             "submit_pull_request_review",
             "update_pull_request",
+            "update_pull_request_branch",
             "update_issue_state",
             "update_branch_protection",
             "update_repository",
