@@ -61,7 +61,6 @@ The endpoint validates the token and evaluates policy for these registered opera
 - `update_repository`
 - `create_organization_team`
 - `list_repository_issues`
-- `list_repository_assignees`
 - `list_issue_comments`
 - `create_issue`
 - `create_issue_comment`
@@ -137,8 +136,6 @@ The staging body may set `content_encoding` to `gzip`; in that case `content` is
 
 Phase 2 baseline tools:
 
-- `list_repository_issues`: bounded issue summaries for `owner/repository`, including current assignee logins.
-- `list_repository_assignees`: bounded `owner/repository` read of at most 50 Forgejo logins that can be assigned to issues; reports whether the upstream list was truncated.
 - `list_repository_issues`: bounded issue summaries for `owner/repository`.
 - `list_issue_comments`: one bounded conversation page for an issue or pull request (`owner/repository#number`), returning author, body, `created_at`, `updated_at`, and an explicit body-truncation marker; `next_cursor` means more comments remain.
 - `create_issue`: additive issue creation for `owner/repository`.
@@ -192,7 +189,7 @@ non-reviewed generated endpoints disabled.
 
 For pull-request merge readiness, the gateway enforces only contexts configured as required on the pull request's base branch. Within that required set, `skipped` Forgejo contexts are terminal and non-blocking; pending, missing, error, and failure contexts remain blocking. Advisory checks do not become an additional merge policy.
 
-`create_approval` creates a short-lived record for one exact approval-gated operation payload. The gateway binds that record to the requested operation, target, supported state, SHA-256 body hash, and approving principal. A supplied `state` must also exist in the requested operation's executable MCP schema; merge approvals omit `state` and bind the expected head through `head_commit_id` in the exact body. Execution requires a different mapped principal, consumes the approval before the Forgejo call, and denies replay. Protected-branch merge and destructive repository administration retain this gate. Ordinary feature-branch, pull-request, wiki, and release operations do not. `upload_release_asset` accepts `owner/repository#release-id` plus a filename, staging ID, SHA-256 hash, and optional content type; it consumes staged content after a successful multipart upload.
+`create_approval` creates a short-lived record for one exact approval-gated operation payload. The gateway binds that record to the requested operation, target, supported state, SHA-256 body hash, and approving principal. A supplied `state` must also exist in the requested operation's executable MCP schema; merge approvals omit `state` and bind the expected head through `head_commit_id` in the exact body. Execution requires a different mapped principal. For operations other than a merge, the approval is consumed before the Forgejo call and replay is denied. A merge claims the record before dispatch and consumes it only after Forgejo confirms the merge; a refusal or an already-merged pull request releases the same record for a retry, an empty Forgejo error body is resolved by reading the pull-request state, and an unresolved outcome allows one retry before a new record is required. Protected-branch merge and destructive repository administration retain this gate. Ordinary feature-branch, pull-request, wiki, and release operations do not. `upload_release_asset` accepts `owner/repository#release-id` plus a filename, staging ID, SHA-256 hash, and optional content type; it consumes staged content after a successful multipart upload.
 
 `submit_pull_request_review` is state-scoped but not approval-gated.
 `create_approval` therefore correctly rejects it as a requested operation;
