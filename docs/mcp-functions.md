@@ -262,7 +262,7 @@ Resource summaries include `resource_uri` values. Current forms are:
 | `list_issue_comments` | `forgejo:issue:read` | Read private | No | Lists one bounded conversation page for an issue or pull request, with author, timestamps, and an explicit body-truncation marker. |
 | `create_issue` | `forgejo:issue:write` | Write additive | No | Creates a bounded Forgejo issue for `owner/repository`. |
 | `create_issue_comment` | `forgejo:issue:write` | Write additive | No | Creates an issue or pull-request conversation comment for `owner/repository#number`. |
-| `update_issue_state` | `forgejo:issue:write` | Write mutating | Yes | Opens or closes one issue for `owner/repository#number` with optional `title`/`labels` after single-use, different-principal approval. `dry_run=true` previews without an approval. |
+| `update_issue_state` | `forgejo:issue:write` | Write mutating | Yes | Opens or closes one issue for `owner/repository#number` with optional `title`/`labels` after single-use, different-principal approval. Closing an issue authored by the caller with exactly `{"state":"closed"}` is the one exemption. `dry_run=true` previews without an approval. |
 | `list_pull_requests` | `forgejo:pr:read` | Read private | No | Lists bounded pull-request summaries for `owner/repository`. |
 | `create_pull_request` | `forgejo:pr:write` | Write mutating | No | Creates a pull request for `owner/repository`. Configured repository queues require atomic admission and return a receipt. Optional reviewer requests run after PR creation and are reported separately. |
 | `update_pull_request` | `forgejo:pr:write` | Write mutating | No | Updates supported PR fields through mapped identity and Forgejo ACLs. `draft` sets draft state through the configured work-in-progress title prefix and is verified on readback. |
@@ -575,6 +575,22 @@ The body accepts only:
 Every other generated `EditIssueOption` field stays disabled. `dry_run: true`
 returns the parsed target and the normalized state without an approval and
 without calling Forgejo.
+
+### Closing an issue you authored
+
+One narrow ownership exemption exists: a mapped principal may close an issue it
+authored with exactly `{"state":"closed"}` and no `approval_id`. The gateway
+reads the issue author from Forgejo (`GET /repos/{owner}/{repo}/issues/{index}`)
+before the approval gate and compares it to the caller's mapped Forgejo login.
+The edit is still subject to Forgejo's own repository ACL, and the returned
+state is still verified.
+
+The exemption never broadens. A reopen, a title, a label, an issue with a
+different author, and an unreadable or failed author read all keep the
+single-use, different-principal approval. The author read is bounded and
+non-mutating; a failure keeps the gate instead of assuming ownership.
+`merge_pull_request` is unchanged. `dry_run: true` does not call Forgejo, so it
+reports the static approval flag and not the ownership outcome.
 
 ```json
 {

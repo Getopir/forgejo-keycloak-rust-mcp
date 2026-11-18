@@ -72,6 +72,12 @@ Approval records are file-backed, short-lived, exact-payload-bound, single-use,
 and require different mapped principals for approval and execution.
 An omitted or empty body is the canonical empty JSON object `{}`; every non-empty body remains byte-exact.
 
+One issue-state exemption exists: a mapped principal may close an issue it
+authored with exactly `{"state":"closed"}` and no `approval_id`. The gateway
+reads the author from Forgejo and fails closed to the approval gate when the
+author is unreadable. Reopen, retitle, relabel, another author's issue, and
+`merge_pull_request` keep independent exact-payload approval.
+
 Executable high-risk tools in `1.2.1`:
 
 - `create_pull_request`

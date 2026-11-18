@@ -6320,7 +6320,7 @@ async fn update_issue_state_response(
     state: AppState,
     principal: identity::Principal,
     body: McpProbeRequest,
-    decision: policy::PolicyDecision,
+    mut decision: policy::PolicyDecision,
 ) -> axum::response::Response {
     let target = match parse_numbered_target(&body, request_id) {
         Ok(target) => target,
@@ -6339,6 +6339,41 @@ async fn update_issue_state_response(
         Ok(access) => access,
         Err(response) => return response,
     };
+    // An author may close the exact issue it wrote. Ownership is read from
+    // Forgejo, never inferred from the request body; an unreadable author or any
+    // edit beyond `{"state":"closed"}` keeps the independent approval gate.
+    if decision.approval_required && body.approval_id.is_none() && options.closes_issue_only() {
+        match access
+            .forgejo
+            .issue_author_login(&access.token, &target)
+            .await
+        {
+            Ok(author)
+                if issue_close_is_author_exempt(
+                    &options,
+                    author.as_deref(),
+                    &access.mapping.forgejo_login,
+                ) =>
+            {
+                decision.approval_required = false;
+                info!(
+                    request_id = %request_id,
+                    issue = %target.number,
+                    author = author.as_deref().unwrap_or_default(),
+                    "issue author closes own issue without a second principal"
+                );
+            }
+            Ok(_) => {}
+            Err(err) => {
+                warn!(
+                    request_id = %request_id,
+                    issue = %target.number,
+                    error = %err,
+                    "issue author lookup failed; keeping the approval gate"
+                );
+            }
+        }
+    }
     audit_decision(
         request_id,
         &principal,
@@ -6421,9 +6456,14 @@ async fn update_issue_state_response(
             trusted_delegation_headers: state.trusted_headers.delegated_headers(&access.mapping),
             operation: body.operation,
             allowed: true,
-            reason: "approval consumed and issue state changed by Forgejo".to_string(),
+            reason: if decision.approval_required {
+                "approval consumed and issue state changed by Forgejo"
+            } else {
+                "issue author closed its own issue; issue state changed by Forgejo"
+            }
+            .to_string(),
             required_scope: decision.required_scope.to_string(),
-            approval_required: true,
+            approval_required: decision.approval_required,
             target: body.target,
             repository: None,
             result: Some(result),
@@ -6432,6 +6472,21 @@ async fn update_issue_state_response(
         }),
     )
         .into_response()
+}
+
+/// The narrow ownership exemption for closing an issue.
+///
+/// Forgejo's issue author must equal the mapped caller login and the payload
+/// must be the exact close-only transition. Nothing else is exempt: a reopen,
+/// title, or label edit still needs an independent exact-payload approval, and
+/// the merge gate is untouched.
+fn issue_close_is_author_exempt(
+    options: &UpdateIssueStateOptions,
+    author_login: Option<&str>,
+    principal_login: &str,
+) -> bool {
+    options.closes_issue_only()
+        && author_login.is_some_and(|author| author.eq_ignore_ascii_case(principal_login))
 }
 
 fn update_issue_state_preview_response(
@@ -8345,6 +8400,264 @@ mod tests {
         let mut lock_path = approval_path.as_os_str().to_os_string();
         lock_path.push(".lock");
         let _ = std::fs::remove_file(lock_path);
+    }
+
+    /// Scripted Forgejo boundary for issue ownership reads: each queued
+    /// response is served once, in order, and both method+path and body are
+    /// captured so a test can prove exactly which calls the gateway made.
+    struct IssueStateForgejo {
+        address: std::net::SocketAddr,
+        captured: Arc<Mutex<Vec<(String, String)>>>,
+        server: std::thread::JoinHandle<()>,
+    }
+
+    impl IssueStateForgejo {
+        fn start(responses: Vec<(&'static str, String)>) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let address = listener.local_addr().unwrap();
+            let captured = Arc::new(Mutex::new(Vec::new()));
+            let sink = Arc::clone(&captured);
+            let server = std::thread::spawn(move || {
+                for (status, body) in responses {
+                    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                    let mut stream = loop {
+                        match listener.accept() {
+                            Ok((stream, _)) => break stream,
+                            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                                assert!(
+                                    std::time::Instant::now() < deadline,
+                                    "missing upstream request"
+                                );
+                                std::thread::sleep(Duration::from_millis(1));
+                            }
+                            Err(error) => panic!("upstream accept failed: {error}"),
+                        }
+                    };
+                    stream.set_nonblocking(false).unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut request_line = String::new();
+                    reader.read_line(&mut request_line).unwrap();
+                    let mut content_length = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        reader.read_line(&mut line).unwrap();
+                        if line == "\r\n" || line.is_empty() {
+                            break;
+                        }
+                        if let Some(value) =
+                            line.to_ascii_lowercase().strip_prefix("content-length:")
+                        {
+                            content_length = value.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    let mut payload = vec![0u8; content_length];
+                    if content_length > 0 {
+                        use std::io::Read;
+                        reader.read_exact(&mut payload).unwrap();
+                    }
+                    sink.lock().unwrap().push((
+                        request_line.trim().to_string(),
+                        String::from_utf8(payload).unwrap_or_default(),
+                    ));
+                    write!(
+                        stream,
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .unwrap();
+                }
+            });
+            Self {
+                address,
+                captured,
+                server,
+            }
+        }
+
+        fn client(&self) -> ForgejoClient {
+            ForgejoClient::with_timeouts(
+                format!("http://{}", self.address),
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+            )
+            .unwrap()
+        }
+
+        fn finish(self) -> Vec<(String, String)> {
+            self.server.join().unwrap();
+            Arc::try_unwrap(self.captured)
+                .unwrap()
+                .into_inner()
+                .unwrap()
+        }
+    }
+
+    fn issue_state_state(fixture: &IssueStateForgejo) -> (AppState, std::path::PathBuf) {
+        let mut state = review_test_state(&RecordingForgejoBoundary::bind());
+        state.forgejo = Some(fixture.client());
+        let approval_path =
+            std::env::temp_dir().join(format!("approval-issue-state-{}.jsonl", Uuid::now_v7()));
+        state.approval_store = Some(ApprovalStore::new(approval_path.clone(), 60));
+        (state, approval_path)
+    }
+
+    async fn call_update_issue_state(
+        state: AppState,
+        body: &str,
+        approval_id: Option<&str>,
+    ) -> (StatusCode, serde_json::Value) {
+        let request = McpProbeRequest {
+            operation: "update_issue_state".to_string(),
+            requested_operation: None,
+            target: Some("rawholding/example#44".to_string()),
+            query: None,
+            limit: None,
+            cursor: None,
+            state: None,
+            body: Some(body.to_string()),
+            approval_id: approval_id.map(str::to_string),
+            dry_run: false,
+            unknown_fields: Default::default(),
+        };
+        let principal = Principal {
+            issuer: TEST_ISSUER.to_string(),
+            subject: TEST_SUBJECT.to_string(),
+            oauth_client: Some("issue-state-test".to_string()),
+            scopes: BTreeSet::from(["forgejo:issue:write".to_string()]),
+            preferred_username: Some("review-agent".to_string()),
+        };
+        let response =
+            execute_mcp_operation_for_principal(Uuid::now_v7(), state, principal, request).await;
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 1_048_576).await.unwrap();
+        let payload = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap();
+        (status, payload)
+    }
+
+    fn issue_author_response(number: u64, author: &str) -> String {
+        serde_json::json!({
+            "number": number,
+            "title": "Task",
+            "state": "open",
+            "user": {"login": author},
+        })
+        .to_string()
+    }
+
+    fn issue_state_response(number: u64, state: &str) -> String {
+        serde_json::json!({
+            "number": number,
+            "title": "Task",
+            "state": state,
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn update_issue_state_author_close_needs_no_second_principal() {
+        let fixture = IssueStateForgejo::start(vec![
+            ("200 OK", issue_author_response(44, "review-agent")),
+            ("200 OK", issue_state_response(44, "closed")),
+        ]);
+        let (state, approval_path) = issue_state_state(&fixture);
+        let (status, payload) = call_update_issue_state(state, r#"{"state":"closed"}"#, None).await;
+        assert_eq!(status, StatusCode::OK, "{payload}");
+        assert_eq!(payload["allowed"], serde_json::json!(true));
+        assert_eq!(payload["approval_required"], serde_json::json!(false));
+        assert!(payload["approval"].is_null());
+        assert_eq!(payload["result"]["update"]["issue"]["state"], "closed");
+        let captured = fixture.finish();
+        assert_eq!(
+            captured[0].0,
+            "GET /api/v1/repos/rawholding/example/issues/44 HTTP/1.1"
+        );
+        assert_eq!(
+            captured[1].0,
+            "PATCH /api/v1/repos/rawholding/example/issues/44 HTTP/1.1"
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&captured[1].1).unwrap(),
+            serde_json::json!({"state": "closed"})
+        );
+        assert!(
+            !approval_path.exists(),
+            "an owner close must not write an approval record"
+        );
+    }
+
+    #[tokio::test]
+    async fn update_issue_state_other_author_close_still_requires_approval() {
+        let fixture =
+            IssueStateForgejo::start(vec![("200 OK", issue_author_response(44, "someone-else"))]);
+        let (state, approval_path) = issue_state_state(&fixture);
+        let (status, payload) = call_update_issue_state(state, r#"{"state":"closed"}"#, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{payload}");
+        assert_eq!(
+            payload["error"],
+            "approval_id is required before this operation can execute"
+        );
+        let captured = fixture.finish();
+        assert_eq!(captured.len(), 1, "the close edit must not be attempted");
+        assert!(captured[0].0.starts_with("GET "));
+        let _ = std::fs::remove_file(approval_path);
+    }
+
+    #[tokio::test]
+    async fn update_issue_state_author_reopen_still_requires_approval() {
+        let boundary = RecordingForgejoBoundary::bind();
+        let mut state = review_test_state(&boundary);
+        let approval_path =
+            std::env::temp_dir().join(format!("approval-issue-state-{}.jsonl", Uuid::now_v7()));
+        state.approval_store = Some(ApprovalStore::new(approval_path.clone(), 60));
+        let (status, payload) = call_update_issue_state(state, r#"{"state":"open"}"#, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{payload}");
+        assert_eq!(
+            payload["error"],
+            "approval_id is required before this operation can execute"
+        );
+        assert_eq!(boundary.recorded_request_count(), 0);
+        let _ = std::fs::remove_file(approval_path);
+    }
+
+    #[tokio::test]
+    async fn update_issue_state_author_retitle_still_requires_approval() {
+        let boundary = RecordingForgejoBoundary::bind();
+        let mut state = review_test_state(&boundary);
+        let approval_path =
+            std::env::temp_dir().join(format!("approval-issue-state-{}.jsonl", Uuid::now_v7()));
+        state.approval_store = Some(ApprovalStore::new(approval_path.clone(), 60));
+        let (status, payload) =
+            call_update_issue_state(state, r#"{"state":"closed","title":"Retire"}"#, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{payload}");
+        assert_eq!(
+            payload["error"],
+            "approval_id is required before this operation can execute"
+        );
+        assert_eq!(boundary.recorded_request_count(), 0);
+        let _ = std::fs::remove_file(approval_path);
+    }
+
+    #[tokio::test]
+    async fn update_issue_state_unreadable_author_fails_closed() {
+        let fixture = IssueStateForgejo::start(vec![(
+            "500 Internal Server Error",
+            serde_json::json!({"message": "upstream failure"}).to_string(),
+        )]);
+        let (state, approval_path) = issue_state_state(&fixture);
+        let (status, payload) = call_update_issue_state(state, r#"{"state":"closed"}"#, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{payload}");
+        assert_eq!(
+            payload["error"],
+            "approval_id is required before this operation can execute"
+        );
+        let captured = fixture.finish();
+        assert_eq!(captured.len(), 1, "the close edit must not be attempted");
+        assert!(captured[0].0.starts_with("GET "));
+        let _ = std::fs::remove_file(approval_path);
     }
 
     #[tokio::test]
