@@ -31,7 +31,7 @@ func TestActionsReleaseAttachment(t *testing.T) {
     for _, tc := range []struct {
         name string
         taskRepoID int64
-        fork, draft, anonymous, missingTask bool
+        fork, draft, anonymous, missingTask, completed bool
         status int
     }{
         {name: "same private repository", taskRepoID: 1, status: http.StatusSeeOther},
@@ -40,6 +40,7 @@ func TestActionsReleaseAttachment(t *testing.T) {
         {name: "fork cannot read draft", taskRepoID: 1, fork: true, draft: true, status: http.StatusNotFound},
         {name: "nonfork reads draft", taskRepoID: 1, draft: true, status: http.StatusSeeOther},
         {name: "anonymous cannot read private release", taskRepoID: 1, anonymous: true, status: http.StatusNotFound},
+        {name: "completed task cannot reuse authenticated context", taskRepoID: 1, completed: true, status: http.StatusNotFound},
         {name: "missing task fails closed", taskRepoID: 1, missingTask: true, status: http.StatusInternalServerError},
     } {
         t.Run(tc.name, func(t *testing.T) {
@@ -51,7 +52,8 @@ func TestActionsReleaseAttachment(t *testing.T) {
             require.NoError(t, err)
             task := unittest.AssertExistsAndLoadBean(t, &actions_model.ActionTask{ID: 47})
             task.RepoID, task.IsForkPullRequest = tc.taskRepoID, tc.fork
-            _, err = db.GetEngine(ctx).ID(task.ID).Cols("repo_id", "is_fork_pull_request").Update(task)
+            if tc.completed { task.Status = actions_model.StatusSuccess }
+            _, err = db.GetEngine(ctx).ID(task.ID).Cols("repo_id", "is_fork_pull_request", "status").Update(task)
             require.NoError(t, err)
             release := &repo_model.Release{RepoID: repository.ID, TagName: "attachment-test", IsDraft: tc.draft}
             require.NoError(t, db.Insert(ctx, release))

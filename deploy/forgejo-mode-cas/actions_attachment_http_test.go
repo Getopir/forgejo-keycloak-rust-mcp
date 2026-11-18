@@ -30,7 +30,7 @@ func TestActionsReleaseAttachmentHTTP(t *testing.T) {
         {name: "fork cannot read draft bytes", fork: true, draft: true, status: http.StatusNotFound},
         {name: "invalid token", invalid: true, status: http.StatusUnauthorized},
         {name: "completed task token", expired: true, status: http.StatusUnauthorized},
-        {name: "cached token revoked on task completion", finishAfterRead: true, status: http.StatusOK},
+        {name: "reused token rejected on task completion", finishAfterRead: true, status: http.StatusOK},
     } {
         t.Run(tc.name, func(t *testing.T) {
             defer tests.PrepareTestEnv(t)()
@@ -60,7 +60,7 @@ func TestActionsReleaseAttachmentHTTP(t *testing.T) {
             if tc.finishAfterRead {
                 task.Status = actions_model.StatusSuccess
                 require.NoError(t, actions_model.UpdateTask(t.Context(), task, "status"))
-                MakeRequest(t, NewRequest(t, "GET", "/attachments/"+attach.UUID).SetHeader("Authorization", "token "+token), http.StatusNotFound)
+                MakeRequest(t, NewRequest(t, "GET", "/attachments/"+attach.UUID).SetHeader("Authorization", "token "+token), http.StatusUnauthorized)
             }
         })
     }
