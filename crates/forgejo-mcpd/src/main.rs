@@ -2479,6 +2479,28 @@ async fn create_pull_request_response(
         Ok(access) => access,
         Err(response) => return response,
     };
+    if let Some(reviewer) = options
+        .reviewers
+        .iter()
+        .find(|reviewer| reviewer.eq_ignore_ascii_case(&access.mapping.forgejo_login))
+    {
+        audit_decision(
+            request_id,
+            &principal,
+            Some(&access.mapping),
+            &body,
+            &decision,
+            AuditDecision::Deny,
+            None,
+        );
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            request_id,
+            &format!(
+                "create_pull_request cannot request the mapped principal {reviewer} as the new pull request's own reviewer; choose an independent reviewer"
+            ),
+        );
+    }
     audit_decision(
         request_id,
         &principal,
@@ -3420,6 +3442,23 @@ async fn pull_request_mutation_response(
                 AuditDecision::DownstreamFailure,
                 forgejo_status_from_error(&err),
             );
+            if let ForgejoError::ReviewerSelectionDenied { repository } = &err {
+                return error_response(
+                    StatusCode::FORBIDDEN,
+                    request_id,
+                    &reviewer_selection_denied_message(&access.mapping.forgejo_login, repository),
+                );
+            }
+            if matches!(
+                &err,
+                ForgejoError::ReviewerIsAuthor { .. } | ForgejoError::ReviewerAuthorUnknown { .. }
+            ) {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    request_id,
+                    &format!("Forgejo pull-request mutation failed: {err}"),
+                );
+            }
             return forgejo_error_response(request_id, "Forgejo pull-request mutation failed", err);
         }
     };
@@ -7166,6 +7205,13 @@ fn forgejo_error_response(
     }
 }
 
+/// Name the missing Forgejo role when a mapped identity may not choose reviewers.
+fn reviewer_selection_denied_message(mapped_login: &str, repository: &str) -> String {
+    format!(
+        "Forgejo pull-request mutation failed: mapped principal {mapped_login} lacks the grant required to choose reviewers on {repository}; the doer must be the pull-request poster, the repository owner, a collaborator, or a member of an organization team with at least Read on the Pull Requests unit (or request reviewers from an identity that holds that grant)"
+    )
+}
+
 fn audit_success(
     request_id: Uuid,
     principal: &identity::Principal,
@@ -9536,6 +9582,16 @@ mod tests {
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].decision, audit::AuditDecision::DownstreamFailure);
         assert_eq!(records[0].response_bytes, 0);
+    }
+
+    #[test]
+    fn reviewer_selection_denial_names_the_missing_role_and_identity() {
+        let message =
+            super::reviewer_selection_denied_message("punch-ceo-agent", "Rawholding/Punch");
+        assert!(message.contains("Forgejo pull-request mutation failed"));
+        assert!(message.contains("punch-ceo-agent"));
+        assert!(message.contains("Rawholding/Punch"));
+        assert!(message.contains("Pull Requests unit"));
     }
 
     #[derive(Clone, Copy)]
