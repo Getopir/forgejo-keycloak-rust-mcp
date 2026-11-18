@@ -9592,6 +9592,8 @@ mod tests {
         assert!(message.contains("punch-ceo-agent"));
         assert!(message.contains("Rawholding/Punch"));
         assert!(message.contains("Pull Requests unit"));
+    }
+
     #[derive(Clone, Copy)]
     enum MergeResponse {
         RefuseFirst,
