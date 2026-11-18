@@ -79,6 +79,24 @@ func ApplyDiffPatchCAS(ctx *context.APIContext) {
     name = "modules/git/commit.go"
     sources[name] = replace_once(sources[name], "\t\tcase 'M':", "\t\tcase 'M', 'T':")
 
+    name = "routers/web/repo/attachment.go"
+    sources[name] = replace_once(sources[name], '\t"forgejo.org/models/auth"', '\tactions_model "forgejo.org/models/actions"\n\t"forgejo.org/models/auth"')
+    sources[name] = replace_once(sources[name], '\t"forgejo.org/models/unit"', '\t"forgejo.org/models/unit"\n\tuser_model "forgejo.org/models/user"')
+    sources[name] = replace_once(sources[name], '\t\tif reducer != nil {', '''\t\tif ctx.Doer != nil && ctx.Doer.ID == user_model.ActionsUserID && ctx.Authentication.ActionsTaskID().Has() {
+            _, taskID := ctx.Authentication.ActionsTaskID().Get()
+            task, taskErr := actions_model.GetTaskByID(ctx, taskID)
+            if taskErr != nil {
+                ctx.ServerError("GetTaskByID", taskErr)
+                return
+            }
+            // A job token is confined to the repository that owns the task.
+            if task.RepoID != repository.ID || task.Status != actions_model.StatusRunning {
+                ctx.Error(http.StatusNotFound)
+                return
+            }
+            perm, err = access_model.GetActionRepoPermission(ctx, repository, task)
+        } else if reducer != nil {''')
+
     for name, source in sources.items():
         (root / name).write_text(source, encoding="utf-8", newline="\n")
     return {name: hashlib.sha256(source.encode()).hexdigest() for name, source in sources.items()}
@@ -98,6 +116,14 @@ def prepare(archive: Path, destination: Path, lock: dict) -> dict:
         if test.exists():
             raise ValueError("upstream already owns the adapter regression test path")
         shutil.copyfile(Path(__file__).with_name(name), test)
+    test = root / "routers/web/repo/actions_attachment_test.go"
+    if test.exists():
+        raise ValueError("upstream already owns the attachment regression test path")
+    shutil.copyfile(Path(__file__).with_name("actions_attachment_test.go"), test)
+    test = root / "tests/integration/actions_attachment_test.go"
+    if test.exists():
+        raise ValueError("upstream already owns the attachment HTTP regression test path")
+    shutil.copyfile(Path(__file__).with_name("actions_attachment_http_test.go"), test)
     return {"version": lock["version"], "archiveSha256": lock["sha256"], "files": files}
 
 
