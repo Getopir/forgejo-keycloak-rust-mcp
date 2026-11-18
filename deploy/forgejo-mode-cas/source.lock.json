@@ -10,6 +10,7 @@
     "services/repository/files/temp_repo.go": "fdc8eebcbc25f05905beebf031433978652c9322f8c1fdaa6d38c0130fcccb5c",
     "modules/git/repo.go": "837267a848be06321f2d2a2c9809314f464703b2bb5acc9a71442328d413106d",
     "services/repository/files/tree.go": "900cee240e7c7e47f84162bcf5258cdec289be889712542b96b1292d4013a014",
-    "modules/git/commit.go": "7fd15516d7081a81c11b621456033cfee6f1824f990ca8824db9d691e4cabfa7"
+    "modules/git/commit.go": "7fd15516d7081a81c11b621456033cfee6f1824f990ca8824db9d691e4cabfa7",
+    "routers/web/repo/attachment.go": "aaf78118499c902562e6e1ce8749e2af0a2d73092a0786d0a0f160f5a4cc3eda"
   }
 }
