@@ -47,8 +47,11 @@ review submission path until every row below passes.
    final.
 5. A review whose returned `commit_id` differs from the requested head is a
    failure.
-6. The audit record contains the request id, mapped Forgejo login, review
-   state, and commit id, without a token or secret.
+6. The review response and readback expose the request id, mapped Forgejo
+   login, stored state, and commit id. The audit record carries the request
+   id, mapped login, tool, target, risk, and decision, but not the review
+   state or commit id; state and commit id are verified from the review
+   response/readback. No token or secret appears in either.
 
 ## Evidence and promotion
 

@@ -6478,6 +6478,13 @@ async fn submit_pull_request_review_response(
             &ForgejoError::MissingPullRequestReviewBody.to_string(),
         );
     };
+    if review_body.trim().is_empty() {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            request_id,
+            &ForgejoError::MissingPullRequestReviewBody.to_string(),
+        );
+    }
     let review_state = match policy::normalize_pull_request_review_state(
         body.state.as_deref().unwrap_or("COMMENT"),
     ) {
@@ -8719,6 +8726,41 @@ mod tests {
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
             assert_eq!(boundary.recorded_request_count(), 0);
         }
+    }
+
+    #[tokio::test]
+    async fn review_dry_run_rejects_empty_body_before_forgejo() {
+        let boundary = RecordingForgejoBoundary::bind();
+        let request = mcp_operation_from_tool_call(
+            serde_json::from_value::<ToolsCallParams>(serde_json::json!({
+                "name": "submit_pull_request_review",
+                "arguments": {
+                    "target": "Rawholding/smoothie#4",
+                    "body": "   ",
+                    "state": "COMMENT",
+                    "commit_id": REVIEW_HEAD_SHA,
+                    "dry_run": true
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let principal = Principal {
+            issuer: TEST_ISSUER.to_string(),
+            subject: TEST_SUBJECT.to_string(),
+            oauth_client: Some("review-test".to_string()),
+            scopes: BTreeSet::from([policy::PULL_REQUEST_REVIEW_SCOPE.to_string()]),
+            preferred_username: Some("review-agent".to_string()),
+        };
+        let response = execute_mcp_operation_for_principal(
+            Uuid::now_v7(),
+            review_test_state(&boundary),
+            principal,
+            request,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(boundary.recorded_request_count(), 0);
     }
 
     #[tokio::test]

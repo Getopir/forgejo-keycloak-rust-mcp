@@ -347,30 +347,35 @@ The gateway SHALL provide a curated set of named Forgejo tools instead of arbitr
 - **THEN** the gateway SHALL create the issue or pull-request conversation comment using the mapped Forgejo principal
 - **AND** SHALL audit the operation.
 
-#### Scenario: Provisioned pull-request review verdicts
+#### Scenario: Dedicated pull-request review verdicts
 
-- **WHEN** a mapped repository reviewer submits `COMMENT` or `REQUEST_CHANGES`
-- **THEN** the gateway SHALL require the provisioned `forgejo:pr:write` capability
-- **AND** SHALL submit the review through that mapped Forgejo principal without requiring an approval record.
-- **WHEN** the review state is `APPROVED`
-- **THEN** the gateway SHALL require `forgejo:approval:grant`
-- **AND** SHALL NOT allow `forgejo:pr:write` alone to grant approval.
+- **WHEN** a mapped repository reviewer submits `COMMENT`, `REQUEST_CHANGES`, or `APPROVED` with an exact 40-character head `commit_id`
+- **THEN** the gateway SHALL require the dedicated `forgejo:pr:review` capability for every state
+- **AND** SHALL submit the review through that mapped Forgejo principal without requiring an approval record
+- **AND** SHALL send `event` and `commit_id` in one create call
+- **AND** SHALL verify the stored `state` and `commit_id` on readback before reporting success.
+- **WHEN** the caller has the deprecated `forgejo:pr:write` capability
+- **THEN** the gateway SHALL still allow `COMMENT` and `REQUEST_CHANGES` for compatibility
+- **AND** SHALL NOT allow `APPROVED` with `forgejo:pr:write` alone.
+- **WHEN** the caller has the deprecated `forgejo:approval:grant` capability
+- **THEN** the gateway SHALL still allow `APPROVED` for compatibility
+- **AND** `create_approval` SHALL continue to require `forgejo:approval:grant`, which `forgejo:pr:review` SHALL NOT grant.
 - **WHEN** `state` is omitted
 - **THEN** the gateway SHALL default to `COMMENT`, not `APPROVED`.
-- **AND** a future dedicated review scope MAY replace this compatibility mapping only after governed Keycloak client-scope assignment is available.
+- **WHEN** `commit_id` is missing, is not 40 hexadecimal characters, or does not match the stored review commit id
+- **THEN** the gateway SHALL reject the request without reporting a successful review.
 
 #### Scenario: Pull-request review dry-run is authorized and non-mutating
 
-- **WHEN** a mapped repository reviewer submits `COMMENT` or `REQUEST_CHANGES` with `dry_run: true`
-- **THEN** the gateway SHALL require `forgejo:pr:write`
-- **AND** SHALL return an allowed preview with `would_execute: false` and the canonical review state
+- **WHEN** a mapped repository reviewer submits any review state with `dry_run: true` and an exact `commit_id`
+- **THEN** the gateway SHALL require `forgejo:pr:review` or the state-appropriate legacy capability
+- **AND** SHALL return an allowed preview with `would_execute: false`, the canonical review state, and the supplied `commit_id`
 - **AND** SHALL NOT send a review request or any other mutation to Forgejo.
 - **WHEN** a mapped caller with only `forgejo:pr:write` submits `APPROVED` with `dry_run: true`
 - **THEN** the gateway SHALL deny the request because preview mode does not bypass state-specific authorization
 - **AND** SHALL NOT send a review request or any other mutation to Forgejo.
-- **WHEN** a mapped caller with `forgejo:approval:grant` submits `APPROVED` with `dry_run: true`
-- **THEN** the gateway SHALL return an allowed non-executing preview with `would_execute: false` and canonical review state `APPROVED`
-- **AND** SHALL NOT send a review request or any other mutation to Forgejo.
+- **WHEN** `commit_id` is missing or invalid with `dry_run: true`
+- **THEN** the gateway SHALL reject the request before any Forgejo call.
 
 #### Scenario: Approval-required mutation attempt
 
