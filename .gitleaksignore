@@ -5,3 +5,7 @@
 # Verified against the pinned Forgejo v17.0.1 source archive; no credential is present.
 # Scope is exactly this historical commit, file, rule and line; future findings remain scanned.
 ac6c3ebaee5b9dd4f933076018296d9b5e3d8352:deploy/forgejo-mode-cas/source.lock.json:generic-api-key:6
+
+# The same public upstream source pin reappeared in a CRLF-only lockfile rewrite.
+# Source preparation independently verifies this hash against the pinned archive.
+f14b0025abe672d68c499fe62c1be9bbc3524dfd:deploy/forgejo-mode-cas/source.lock.json:generic-api-key:6
