@@ -4,6 +4,7 @@ use base64::Engine as _;
 use reqwest::StatusCode;
 use semver::Version;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 #[path = "action_logs.rs"]
@@ -600,6 +601,8 @@ struct ForgejoIssue {
     created_at: Option<String>,
     updated_at: Option<String>,
     pull_request: Option<serde_json::Value>,
+    #[serde(default)]
+    assignees: Option<Vec<ForgejoUser>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -612,6 +615,7 @@ pub struct IssueSummary {
     pub comments: Option<u64>,
     pub created_at: Option<String>,
     pub updated_at: Option<String>,
+    pub assignees: Vec<String>,
     pub is_pull_request: bool,
 }
 
@@ -642,9 +646,12 @@ pub struct CreateIssueResult {
 
 /// Reviewed `PATCH /repos/{owner}/{repo}/issues/{index}` overlay payload.
 ///
-/// Only the issue state transition and a bounded title/label update are
-/// accepted. Every other field of the generated `EditIssueOption` payload
+/// Only the issue state transition and a bounded title/label/assignee update
+/// are accepted. Every other field of the generated `EditIssueOption` payload
 /// stays disabled until it receives its own semantic review.
+///
+/// An assignee array replaces the complete assignee set; an empty array clears
+/// it. `Some([])` is therefore preserved instead of being skipped.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateIssueStateOptions {
@@ -653,6 +660,8 @@ pub struct UpdateIssueStateOptions {
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub labels: Option<Vec<u64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignees: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -660,6 +669,14 @@ pub struct UpdateIssueStateResult {
     pub resource_uri: String,
     pub requested_state: String,
     pub issue: IssueSummary,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AssigneeListSummary {
+    pub resource_uri: String,
+    pub returned: usize,
+    pub truncated: bool,
+    pub assignees: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -692,6 +709,8 @@ struct ForgejoPullRequest {
     created_at: Option<String>,
     #[serde(default)]
     updated_at: Option<String>,
+    #[serde(default)]
+    assignees: Option<Vec<ForgejoUser>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -759,6 +778,7 @@ pub struct PullRequestSummary {
     pub base: Option<PullRequestBranchSummary>,
     pub created_at: Option<String>,
     pub updated_at: Option<String>,
+    pub assignees: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1395,8 +1415,15 @@ pub enum ForgejoError {
     InvalidIssueState,
     #[error("issue state options body must be JSON with a supported state")]
     InvalidIssueStateOptions,
+    #[error("issue state assignees must be at most 50 distinct, valid Forgejo logins")]
+    InvalidIssueStateAssignees,
     #[error("issue state readback mismatch: expected {expected}, got {actual}")]
     IssueStateMismatch { expected: String, actual: String },
+    #[error("issue assignee readback mismatch: expected {expected:?}, got {actual:?}")]
+    IssueAssigneesMismatch {
+        expected: Vec<String>,
+        actual: Vec<String>,
+    },
     #[error("wiki page options body must be JSON when supplied")]
     InvalidWikiPageOptions,
     #[error("wiki page title is required")]
@@ -1584,6 +1611,8 @@ impl ForgejoClient {
     pub const MAX_STATUS_RESPONSE_BYTES: usize = 256 * 1024;
     pub const MAX_BRANCH_OUTPUT_BYTES: usize = 320 * 1024;
     pub const MAX_FILE_RESPONSE_BYTES: usize = 1536 * 1024;
+    pub const MAX_ASSIGNEE_RESPONSE_BYTES: usize = 256 * 1024;
+    pub const MAX_ASSIGNEES: usize = 50;
     /// Maximum rolling parse window retained while successful repository-file
     /// write responses are streamed. Forgejo may echo the complete base64 file
     /// before the compact `commit` object, so total response size must not be
@@ -2337,6 +2366,45 @@ impl ForgejoClient {
         ))
     }
 
+    /// List users with write access that Forgejo accepts as issue assignees.
+    ///
+    /// The generated endpoint has no pagination. The reply is parsed from a
+    /// bounded body and reduced to at most `MAX_ASSIGNEES` login strings so a
+    /// large collaborator set cannot become an unbounded model-visible result.
+    pub async fn list_assignees(
+        &self,
+        token: &str,
+        target: &RepositoryTarget,
+    ) -> Result<(AssigneeListSummary, u16), ForgejoError> {
+        let url = format!(
+            "{}/api/v1/repos/{}/{}/assignees",
+            self.base_url, target.owner, target.repo
+        );
+        let (users, status) = self
+            .get_json_bounded::<Vec<ForgejoUser>>(
+                token,
+                url,
+                &[],
+                Self::MAX_ASSIGNEE_RESPONSE_BYTES,
+            )
+            .await?;
+        let mut assignees = users
+            .into_iter()
+            .filter_map(|user| non_empty(user.login))
+            .collect::<Vec<_>>();
+        let truncated = assignees.len() > Self::MAX_ASSIGNEES;
+        assignees.truncate(Self::MAX_ASSIGNEES);
+        Ok((
+            AssigneeListSummary {
+                resource_uri: target.resource_uri(),
+                returned: assignees.len(),
+                truncated,
+                assignees,
+            },
+            status,
+        ))
+    }
+
     pub async fn list_action_runs(
         &self,
         token: &str,
@@ -2551,11 +2619,12 @@ impl ForgejoClient {
         ))
     }
 
-    /// Reviewed issue-state transition.
+    /// Reviewed issue-state transition and assignee replacement.
     ///
     /// Forgejo remains the authority for repository access. The response must
-    /// read back the exact requested state; anything else is a visible failure
-    /// instead of a silent partial update.
+    /// read back the exact requested state and, when requested, the exact
+    /// assignee set; anything else is a visible failure instead of a silent
+    /// dropped field.
     pub async fn update_issue_state(
         &self,
         token: &str,
@@ -2593,6 +2662,20 @@ impl ForgejoClient {
                 expected: requested_state.to_string(),
                 actual: actual_state,
             });
+        }
+        if let Some(expected) = &options.assignees {
+            let expected_set = expected.iter().map(String::as_str).collect::<BTreeSet<_>>();
+            let actual_set = issue
+                .assignees
+                .iter()
+                .map(String::as_str)
+                .collect::<BTreeSet<_>>();
+            if expected_set != actual_set {
+                return Err(ForgejoError::IssueAssigneesMismatch {
+                    expected: expected.clone(),
+                    actual: issue.assignees.clone(),
+                });
+            }
         }
         Ok((
             UpdateIssueStateResult {
@@ -4774,6 +4857,17 @@ impl UpdateIssueStateOptions {
         {
             return Err(ForgejoError::MissingIssueTitle);
         }
+        if let Some(assignees) = &self.assignees {
+            let unique = assignees.iter().collect::<BTreeSet<_>>().len();
+            if assignees.len() > ForgejoClient::MAX_ASSIGNEES
+                || unique != assignees.len()
+                || assignees
+                    .iter()
+                    .any(|login| login.trim() != login || !valid_reviewer_name(login))
+            {
+                return Err(ForgejoError::InvalidIssueStateAssignees);
+            }
+        }
         Ok(())
     }
 
@@ -4786,6 +4880,7 @@ impl UpdateIssueStateOptions {
         self.normalized_state().ok() == Some("closed")
             && self.title.is_none()
             && self.labels.is_none()
+            && self.assignees.is_none()
     }
 
     /// Only `open` and `closed` are reviewed transitions.
@@ -4809,6 +4904,9 @@ impl UpdateIssueStateOptions {
         }
         if let Some(labels) = &self.labels {
             value["labels"] = serde_json::json!(labels);
+        }
+        if let Some(assignees) = &self.assignees {
+            value["assignees"] = serde_json::json!(assignees);
         }
         Ok(value)
     }
@@ -5942,6 +6040,14 @@ fn non_empty(value: Option<String>) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+fn assignee_logins(value: Option<Vec<ForgejoUser>>) -> Vec<String> {
+    value
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|user| non_empty(user.login))
+        .collect()
+}
+
 fn parse_positive_number(value: &str) -> Result<u64, ForgejoError> {
     let number = value
         .trim()
@@ -6023,6 +6129,7 @@ impl IssueSummary {
             comments: value.comments,
             created_at: value.created_at,
             updated_at: value.updated_at,
+            assignees: assignee_logins(value.assignees),
             is_pull_request: value.pull_request.is_some(),
         }
     }
@@ -6070,6 +6177,7 @@ impl PullRequestSummary {
         if url.is_none() && html_url.is_none() {
             return None;
         }
+        let assignees = assignee_logins(value.assignees);
         Some(Self {
             resource_uri: format!("forgejo://pull/{}/{}/{}", target.owner, target.repo, number),
             number,
@@ -6090,6 +6198,7 @@ impl PullRequestSummary {
                 .and_then(PullRequestBranchSummary::from_forgejo_branch),
             created_at: value.created_at,
             updated_at: value.updated_at,
+            assignees,
         })
     }
 }
@@ -9815,6 +9924,7 @@ mod tests {
             }),
             created_at: None,
             updated_at: None,
+            assignees: Vec::new(),
         }
     }
 
@@ -9946,6 +10056,53 @@ mod tests {
         .to_string()
     }
 
+    fn issue_edit_response_with_assignees(
+        number: u64,
+        state: &str,
+        title: &str,
+        assignees: &[&str],
+    ) -> String {
+        serde_json::json!({
+            "number": number,
+            "title": title,
+            "state": state,
+            "html_url": format!("https://forgejo.example/rawholding/example/issues/{number}"),
+            "comments": 0,
+            "created_at": "2026-11-01T09:00:00Z",
+            "updated_at": "2026-11-10T09:00:00Z",
+            "assignees": assignees
+                .iter()
+                .map(|login| serde_json::json!({ "login": login }))
+                .collect::<Vec<_>>(),
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn issue_and_pull_summaries_expose_assignee_logins() {
+        let target = RepositoryTarget::parse("rawholding/example").unwrap();
+        let issue = serde_json::from_value::<ForgejoIssue>(serde_json::json!({
+            "number": 7,
+            "title": "Assignable",
+            "state": "open",
+            "assignees": [{"login": "sa1"}, {"login": null}],
+        }))
+        .unwrap();
+        let issue = IssueSummary::from_issue(issue, &target);
+        assert_eq!(issue.assignees, vec!["sa1"]);
+
+        let pull = serde_json::from_value::<ForgejoPullRequest>(serde_json::json!({
+            "number": 8,
+            "url": "https://forgejo.example/api/v1/repos/rawholding/example/pulls/8",
+            "title": "Assignable pull",
+            "state": "open",
+            "assignees": [{"login": "sa2"}],
+        }))
+        .unwrap();
+        let pull = PullRequestSummary::from_pull_request(pull, &target).unwrap();
+        assert_eq!(pull.assignees, vec!["sa2"]);
+    }
+
     #[tokio::test]
     async fn update_issue_state_closes_an_open_issue_with_exactly_one_governed_edit() {
         let (address, server) = spawn_body_capture_server(vec![(
@@ -9982,6 +10139,99 @@ mod tests {
             serde_json::from_str::<serde_json::Value>(&captured[0].1).unwrap(),
             serde_json::json!({ "state": "closed" })
         );
+    }
+
+    #[tokio::test]
+    async fn update_issue_state_sends_and_verifies_the_assignee_replacement() {
+        let (address, server) = spawn_body_capture_server(vec![(
+            "200 OK",
+            issue_edit_response_with_assignees(447, "open", "Assign", &["sa2", "sa3"]),
+        )]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let target = NumberedTarget::parse("rawholding/example#447").unwrap();
+        let options = UpdateIssueStateOptions::from_body(Some(
+            r#"{"state":"open","assignees":["sa2","sa3"]}"#,
+        ))
+        .unwrap();
+        let (result, status) = client
+            .update_issue_state("token", &target, &options)
+            .await
+            .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(result.issue.assignees, vec!["sa2", "sa3"]);
+
+        let captured = server.join().unwrap();
+        assert_eq!(
+            captured[0].0,
+            "PATCH /api/v1/repos/rawholding/example/issues/447 HTTP/1.1\r\n"
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&captured[0].1).unwrap(),
+            serde_json::json!({ "state": "open", "assignees": ["sa2", "sa3"] })
+        );
+    }
+
+    #[tokio::test]
+    async fn update_issue_state_clears_assignees_with_an_empty_array() {
+        let (address, server) = spawn_body_capture_server(vec![(
+            "200 OK",
+            issue_edit_response_with_assignees(447, "open", "Clear", &[]),
+        )]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let target = NumberedTarget::parse("rawholding/example#447").unwrap();
+        let options =
+            UpdateIssueStateOptions::from_body(Some(r#"{"state":"open","assignees":[]}"#)).unwrap();
+        let (result, _) = client
+            .update_issue_state("token", &target, &options)
+            .await
+            .unwrap();
+        assert!(result.issue.assignees.is_empty());
+
+        let captured = server.join().unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&captured[0].1).unwrap(),
+            serde_json::json!({ "state": "open", "assignees": [] })
+        );
+    }
+
+    #[tokio::test]
+    async fn update_issue_state_fails_closed_when_forgejo_drops_assignees() {
+        let (address, server) = spawn_body_capture_server(vec![(
+            "200 OK",
+            issue_edit_response_with_assignees(447, "open", "Assign", &["sa2"]),
+        )]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let target = NumberedTarget::parse("rawholding/example#447").unwrap();
+        let options = UpdateIssueStateOptions::from_body(Some(
+            r#"{"state":"open","assignees":["sa2","sa3"]}"#,
+        ))
+        .unwrap();
+        let error = client
+            .update_issue_state("token", &target, &options)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            ForgejoError::IssueAssigneesMismatch { expected, actual }
+                if expected == vec!["sa2".to_string(), "sa3".to_string()]
+                    && actual == vec!["sa2".to_string()]
+        ));
+        server.join().unwrap();
     }
 
     #[tokio::test]
@@ -10042,13 +10292,26 @@ mod tests {
     #[test]
     fn update_issue_state_accepts_only_reviewed_fields_and_states() {
         let options = UpdateIssueStateOptions::from_body(Some(
-            r#"{"state":" CLOSED ","title":" Retire #447 ","labels":[3,7]}"#,
+            r#"{"state":" CLOSED ","title":" Retire #447 ","labels":[3,7],"assignees":["sa2","sa3"]}"#,
         ))
         .unwrap();
         assert_eq!(options.normalized_state().unwrap(), "closed");
         assert_eq!(
             options.to_forgejo_payload().unwrap(),
-            serde_json::json!({"state": "closed", "title": "Retire #447", "labels": [3, 7]})
+            serde_json::json!({
+                "state": "closed",
+                "title": "Retire #447",
+                "labels": [3, 7],
+                "assignees": ["sa2", "sa3"]
+            })
+        );
+
+        // An empty reviewed array clears the assignee set; it is not skipped.
+        let cleared =
+            UpdateIssueStateOptions::from_body(Some(r#"{"state":"open","assignees":[]}"#)).unwrap();
+        assert_eq!(
+            cleared.to_forgejo_payload().unwrap(),
+            serde_json::json!({"state": "open", "assignees": []})
         );
 
         for body in [
@@ -10079,14 +10342,69 @@ mod tests {
             ));
         }
 
+        // Malformed or unbounded assignee sets are rejected instead of reaching Forgejo.
+        let too_many = serde_json::json!({
+            "state": "open",
+            "assignees": (0..51).map(|index| format!("agent{index}")).collect::<Vec<_>>()
+        });
+        for body in [
+            too_many.to_string(),
+            r#"{"state":"open","assignees":[""]}"#.to_string(),
+            r#"{"state":"open","assignees":[" sa2 "]}"#.to_string(),
+            r#"{"state":"open","assignees":["bad login"]}"#.to_string(),
+            r#"{"state":"open","assignees":["sa2","sa2"]}"#.to_string(),
+        ] {
+            assert!(
+                matches!(
+                    UpdateIssueStateOptions::from_body(Some(&body)),
+                    Err(ForgejoError::InvalidIssueStateAssignees)
+                ),
+                "body {body} must be rejected"
+            );
+        }
+
         assert!(matches!(
             UpdateIssueStateOptions::from_body(Some(r#"{"state":"closed","title":"   "}"#)),
             Err(ForgejoError::MissingIssueTitle)
         ));
         assert!(matches!(
+            UpdateIssueStateOptions::from_body(Some(r#"{"state":"open","assignees":"sa2"}"#)),
+            Err(ForgejoError::InvalidIssueStateOptions)
+        ));
+        assert!(matches!(
             UpdateIssueStateOptions::from_body(None),
             Err(ForgejoError::InvalidIssueState)
         ));
+    }
+
+    #[tokio::test]
+    async fn list_assignees_returns_bounded_logins_from_the_generated_endpoint() {
+        let (address, server) = spawn_body_capture_server(vec![(
+            "200 OK",
+            r#"[{"login":"sa1"},{"login":"sa2"},{"login":null}]"#.to_string(),
+        )]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let target = RepositoryTarget::parse("rawholding/example").unwrap();
+        let (result, status) = client.list_assignees("token", &target).await.unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(
+            result.resource_uri,
+            "forgejo://repository/rawholding/example"
+        );
+        assert_eq!(result.returned, 2);
+        assert!(!result.truncated);
+        assert_eq!(result.assignees, vec!["sa1", "sa2"]);
+
+        let captured = server.join().unwrap();
+        assert_eq!(
+            captured[0].0,
+            "GET /api/v1/repos/rawholding/example/assignees HTTP/1.1\r\n"
+        );
     }
 
     #[test]
@@ -10099,6 +10417,7 @@ mod tests {
             r#"{"state":"closed","title":"Retire"}"#,
             r#"{"state":"closed","labels":[3]}"#,
             r#"{"state":"closed","labels":[]}"#,
+            r#"{"state":"closed","assignees":["sa1"]}"#,
         ] {
             let options = UpdateIssueStateOptions::from_body(Some(body)).unwrap();
             assert!(
@@ -10106,6 +10425,27 @@ mod tests {
                 "{body} must not use the author-closure exemption"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn list_assignees_truncates_above_the_fifty_login_bound() {
+        let users = (0..51)
+            .map(|index| serde_json::json!({ "login": format!("agent{index}") }))
+            .collect::<Vec<_>>();
+        let (address, server) =
+            spawn_body_capture_server(vec![("200 OK", serde_json::to_string(&users).unwrap())]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let target = RepositoryTarget::parse("rawholding/example").unwrap();
+        let (result, _) = client.list_assignees("token", &target).await.unwrap();
+        assert_eq!(result.returned, 50);
+        assert!(result.truncated);
+        assert_eq!(result.assignees.len(), 50);
+        server.join().unwrap();
     }
 
     #[tokio::test]

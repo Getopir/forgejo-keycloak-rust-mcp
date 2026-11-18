@@ -275,7 +275,14 @@ impl OperationRegistry {
                 scope: "forgejo:issue:write",
                 risk: RiskClass::WriteMutating,
                 approval_required: true,
-                description: "Open or close one issue, optionally with a bounded title or labels, after independent exact-payload approval.",
+                description: "Open or close one issue, optionally with a bounded title, labels or assignees, after independent exact-payload approval.",
+            },
+            Operation {
+                name: "list_repository_assignees",
+                scope: "forgejo:issue:read",
+                risk: RiskClass::ReadPrivate,
+                approval_required: false,
+                description: "List at most 50 Forgejo logins that can be assigned to issues in one repository.",
             },
             Operation {
                 name: "list_pull_requests",
@@ -831,6 +838,7 @@ fn semantic_operation(method: &str, path: &str) -> Option<&'static str> {
         ("DELETE", "/repos/{owner}/{repo}") => Some("delete_repository"),
         ("GET", "/repos/{owner}/{repo}/commits/{ref}/status") => Some("get_branch_status"),
         ("GET", "/repos/{owner}/{repo}/issues") => Some("list_repository_issues"),
+        ("GET", "/repos/{owner}/{repo}/assignees") => Some("list_repository_assignees"),
         ("POST", "/repos/{owner}/{repo}/issues") => Some("create_issue"),
         ("POST", "/repos/{owner}/{repo}/issues/{index}/comments") => Some("create_issue_comment"),
         ("GET", "/repos/{owner}/{repo}/issues/{index}/comments") => Some("list_issue_comments"),
@@ -1082,6 +1090,48 @@ mod tests {
     }
 
     #[test]
+    fn assignee_endpoint_maps_to_the_reviewed_read_overlay() {
+        let catalog = ForgejoApiCatalog::current().unwrap();
+        let endpoint = catalog
+            .endpoints
+            .iter()
+            .find(|endpoint| {
+                endpoint.method == "GET" && endpoint.path == "/repos/{owner}/{repo}/assignees"
+            })
+            .unwrap();
+        assert_eq!(endpoint.operation_id.as_deref(), Some("repoGetAssignees"));
+        assert_eq!(endpoint.risk, RiskClass::ReadPrivate);
+        assert!(!endpoint.approval_required);
+        assert_eq!(endpoint.exposure, EndpointExposure::SemanticOverlay);
+        assert_eq!(
+            endpoint.semantic_operation.as_deref(),
+            Some("list_repository_assignees")
+        );
+
+        let registry = OperationRegistry::current();
+        let operation = registry
+            .operation("list_repository_assignees")
+            .expect("assignee list must be registered");
+        assert_eq!(operation.scope, "forgejo:issue:read");
+        assert!(!operation.approval_required);
+        assert!(
+            !registry
+                .decide("list_repository_assignees", &BTreeSet::new())
+                .unwrap()
+                .allowed
+        );
+        assert!(
+            registry
+                .decide(
+                    "list_repository_assignees",
+                    &BTreeSet::from(["forgejo:issue:read".to_string()])
+                )
+                .unwrap()
+                .allowed
+        );
+    }
+
+    #[test]
     fn pinned_forgejo_api_catalog_classifies_every_operation() {
         let catalog = ForgejoApiCatalog::current().unwrap();
         assert_eq!(catalog.source_version, "17.0.1");
@@ -1183,7 +1233,7 @@ mod tests {
             .iter()
             .filter(|endpoint| endpoint.exposure == EndpointExposure::SemanticOverlay)
             .count();
-        assert_eq!(semantic, 48);
+        assert_eq!(semantic, 49);
         assert!(
             catalog
                 .endpoints
@@ -1307,6 +1357,7 @@ mod tests {
             "list_repository_issues",
             "list_issue_comments",
             "list_repository_branches",
+            "list_repository_assignees",
             "list_repository_metadata",
             "list_wiki_pages",
             "merge_pull_request",
@@ -1395,7 +1446,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(seen.len(), 122);
+        assert_eq!(seen.len(), 123);
         let catalog = ForgejoApiCatalog::current().unwrap();
         let mut added = 0;
         for endpoint in &catalog.endpoints {
