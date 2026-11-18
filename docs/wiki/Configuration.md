@@ -32,7 +32,6 @@ Use environment variables or a deployment secret file outside the repository. Ne
 
 ## Forgejo Compatibility
 
-Release `4.8.1` supports stable Forgejo `16.0.x` and `17.0.x` from `17.0.1`,
 Release `4.10.0` supports stable Forgejo `16.0.x` and `17.0.x` from `17.0.1`,
 including build metadata. Startup checks `/api/v1/version` without a user token.
 Other release lines, prereleases, malformed versions and failed probes prevent

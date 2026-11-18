@@ -1,7 +1,6 @@
 # Features
 
 The completed `1.x` line is the compatibility line for Forgejo versions before
-`16.0.0`. Release `4.8.1` supports stable Forgejo `16.0.x` and `17.0.x` from `17.0.1`, with final MCP
 `16.0.0`. Release `4.10.0` supports stable Forgejo `16.0.x` and `17.0.x` from `17.0.1`, with final MCP
 `2026-07-28`; the historical `2.x` line introduced one reviewed semantic
 operation per minor release. See the
@@ -72,7 +71,7 @@ Enabled mapped agents use bounded in-memory token buckets keyed by normalized Ke
 - `merge_pull_request`
 - `update_pull_request_branch`
 
-List tools use server-capped `limit` and page-token `cursor` values. Summaries return stable `forgejo://...` resource URIs. Pull-request summaries expose the author login as `author`; reviewer selection refuses a reviewer equal to the author, fails closed on an unknown author, and names the mapped identity's missing repository Write role when Forgejo refuses the selection.
+List tools use server-capped `limit` and page-token `cursor` values. Summaries return stable `forgejo://...` resource URIs.
 
 Pull-request review submission is state-scoped: `COMMENT` and
 `REQUEST_CHANGES` require the provisioned `forgejo:pr:write`, while `APPROVED` retains

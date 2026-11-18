@@ -34,7 +34,6 @@ The canonical wiki source lives in `docs/wiki` in the repository. Hosted Forgejo
 
 ## Release
 
-Current source candidate: `4.8.1`. Publication and deployment are verified as
 Current source candidate: `4.10.0`. Publication and deployment are verified as
 separate release operations.
 

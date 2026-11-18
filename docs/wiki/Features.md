@@ -1,7 +1,6 @@
 # Features
 
 The completed `1.x` line is the compatibility line for Forgejo versions before
-`16.0.0`. Release `4.8.1` supports stable Forgejo `16.0.x` and `17.0.x` from `17.0.1`, with final MCP
 `16.0.0`. Release `4.10.0` supports stable Forgejo `16.0.x` and `17.0.x` from `17.0.1`, with final MCP
 `2026-07-28`; the historical `2.x` line introduced one reviewed semantic
 operation per minor release. See the
