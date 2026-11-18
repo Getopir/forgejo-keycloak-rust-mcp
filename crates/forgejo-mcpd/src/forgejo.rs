@@ -10269,6 +10269,38 @@ mod tests {
             .collect::<Vec<_>>();
         let (address, server) =
             spawn_body_capture_server(vec![("200 OK", serde_json::to_string(&users).unwrap())]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let target = RepositoryTarget::parse("rawholding/example").unwrap();
+        let (result, _) = client.list_assignees("token", &target).await.unwrap();
+        assert_eq!(result.returned, 50);
+        assert!(result.truncated);
+        assert_eq!(result.assignees.len(), 50);
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn issue_author_login_reads_the_author_of_the_exact_issue() {
+        let (address, server) = spawn_body_capture_server(vec![(
+            "200 OK",
+            serde_json::json!({
+                "number": 447,
+                "title": "Retire",
+                "state": "open",
+                "user": {"login": "review-agent"},
+            })
+            .to_string(),
+        )]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
         let target = NumberedTarget::parse("rawholding/example#447").unwrap();
         let author = client.issue_author_login("token", &target).await.unwrap();
         assert_eq!(author.as_deref(), Some("review-agent"));
@@ -10282,6 +10314,7 @@ mod tests {
         assert!(captured[0].1.is_empty());
     }
 
+
     #[tokio::test]
     async fn issue_author_login_is_absent_when_forgejo_returns_no_user() {
         let (address, server) = spawn_body_capture_server(vec![(
@@ -10294,16 +10327,12 @@ mod tests {
             Duration::from_secs(1),
         )
         .unwrap();
-        let target = RepositoryTarget::parse("rawholding/example").unwrap();
-        let (result, _) = client.list_assignees("token", &target).await.unwrap();
-        assert_eq!(result.returned, 50);
-        assert!(result.truncated);
-        assert_eq!(result.assignees.len(), 50);
         let target = NumberedTarget::parse("rawholding/example#509").unwrap();
         let author = client.issue_author_login("token", &target).await.unwrap();
         assert_eq!(author, None);
         server.join().unwrap();
     }
+
 
     #[tokio::test]
     async fn issue_author_login_fails_when_forgejo_refuses_the_read() {
