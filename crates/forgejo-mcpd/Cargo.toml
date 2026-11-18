@@ -31,7 +31,7 @@ flate2.workspace = true
 futures-util.workspace = true
 clap.workspace = true
 identity = { package = "forgejo-keycloak-mcp-identity", path = "../identity", version = "4.0.6" }
-policy = { package = "forgejo-keycloak-mcp-policy", path = "../policy", version = "4.9.0" }
+policy = { package = "forgejo-keycloak-mcp-policy", path = "../policy", version = "4.10.0" }
 reqwest.workspace = true
 regex.workspace = true
 semver.workspace = true
