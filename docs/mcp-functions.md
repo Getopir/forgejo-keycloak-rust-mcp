@@ -257,13 +257,15 @@ Resource summaries include `resource_uri` values. Current forms are:
 | `delete_branch` | `forgejo:pr:write` | Destructive | No | Deletes one non-default feature branch through mapped identity and Forgejo ACLs. |
 | `update_branch_protection` | `forgejo:org:admin` | Write mutating | Yes | Sets required reviews and optional enabled CI/admin protection; explicit safe `main` creation is supported. Every requested setting is verified. |
 | `update_repository` | `forgejo:org:admin` | Write mutating | Yes | Updates only the documented bounded repository fields. |
+| `create_organization_team` | `forgejo:org:admin` | Write mutating | Yes | Creates one organization team with explicit unit permissions after independent exact-payload approval. |
 | `list_repository_issues` | `forgejo:issue:read` | Read private | No | Lists bounded issue summaries for `owner/repository`. |
+| `list_issue_comments` | `forgejo:issue:read` | Read private | No | Lists one bounded conversation page for an issue or pull request, with author, timestamps, and an explicit body-truncation marker. |
 | `create_issue` | `forgejo:issue:write` | Write additive | No | Creates a bounded Forgejo issue for `owner/repository`. |
 | `create_issue_comment` | `forgejo:issue:write` | Write additive | No | Creates an issue or pull-request conversation comment for `owner/repository#number`. |
 | `update_issue_state` | `forgejo:issue:write` | Write mutating | Yes | Opens or closes one issue for `owner/repository#number` with optional `title`/`labels` after single-use, different-principal approval. `dry_run=true` previews without an approval. |
 | `list_pull_requests` | `forgejo:pr:read` | Read private | No | Lists bounded pull-request summaries for `owner/repository`. |
 | `create_pull_request` | `forgejo:pr:write` | Write mutating | No | Creates a pull request for `owner/repository`. Configured repository queues require atomic admission and return a receipt. Optional reviewer requests run after PR creation and are reported separately. |
-| `update_pull_request` | `forgejo:pr:write` | Write mutating | No | Updates supported PR fields through mapped identity and Forgejo ACLs. |
+| `update_pull_request` | `forgejo:pr:write` | Write mutating | No | Updates supported PR fields through mapped identity and Forgejo ACLs. `draft` sets draft state through the configured work-in-progress title prefix and is verified on readback. |
 | `request_reviewers` | `forgejo:pr:write` | Write mutating | No | Requests at most 50 user/team reviewers. |
 | `list_pull_request_reviews` | `forgejo:pr:read` | Read private | No | Lists bounded review summaries for `owner/repository#number`. |
 | `submit_pull_request_review` | State-specific: provisioned `forgejo:pr:write` for `COMMENT`/`REQUEST_CHANGES`; `forgejo:approval:grant` for `APPROVED` | Write mutating | No | Submits one evidence-backed review as the mapped Forgejo reviewer. Missing `state` defaults to `COMMENT`. |
@@ -340,6 +342,20 @@ Log reads require complete HTTP 200 plaintext, valid UTF-8, and configured input
 ```
 
 `list_pull_request_reviews` returns full `body`, login-string `user`, `id`, upstream `state`, exact `commit_id`, and `dismissed`, `stale`, and `official` observations. Missing fields remain null, not invented evidence. `COMMENT` is not a PASS verdict or protected-branch approval; consumers must validate explicit evidence and an independent reviewer for the current revision. Oversized input pages fail, and `next_cursor` means more reviews remain. Review and diff operations share one configured deadline across upstream requests and report safe request-ID phase diagnostics.
+
+### Issue and pull-request conversation comments
+
+`list_issue_comments` accepts one `owner/repository#number` issue or pull-request target plus `limit` and an optional `cursor`. Forgejo stores pull-request conversation comments on the issue comment endpoint, so one operation covers both conversations. Each item returns `id`, `author`, `body`, `body_bytes`, `body_truncated`, `created_at`, `updated_at`, and `html_url`; the page returns `limit` and `next_cursor`. A comment body is capped at 16 KiB with an explicit truncation marker, and the complete upstream thread document is capped at 1 MiB, so an oversized thread fails instead of returning a partial document. `next_cursor` means more comments remain in the bounded page window. Inline review bodies remain a separate review observation through `list_pull_request_reviews`.
+
+```json
+{"operation":"list_issue_comments","target":"GetOpir/forgejo-keycloak-rust-mcp#1","limit":25}
+```
+
+`update_pull_request` accepts `draft` and an optional `draft_prefix`. Forgejo 17.0.1 has no draft column; the draft state is computed from a configurable work-in-progress title prefix. The gateway reads the current pull request, adds the prefix to mark a draft or strips it to mark it ready, sends the resulting `title` through the ordinary update, and refuses success unless the returned `draft` value matches the request. Defaults are `WIP:` and `[WIP]`; an instance with a different configured prefix passes it as `draft_prefix`. A draft whose title has no recognized prefix is refused with actionable guidance instead of being reported as cleared. Omitting `draft` leaves the existing title and draft behavior unchanged.
+
+```json
+{"operation":"update_pull_request","target":"GetOpir/forgejo-keycloak-rust-mcp#1","body":"{\"draft\":false}"}
+```
 
 Examples:
 

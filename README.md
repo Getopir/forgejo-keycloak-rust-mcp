@@ -23,6 +23,7 @@ Clean-room Rust MCP gateway for Forgejo with Keycloak identity and Forgejo ACL e
 | `3.x` starting with `3.0.1` | Stable Forgejo `16.0.x` patch releases |
 | `4.0.0` through `4.6.x` | Stable Forgejo `16.0.x`; MCP `2026-07-28` with bounded `2025-03-26` compatibility |
 | `4.8.0` | Stable Forgejo `16.0.x` and `17.0.x` from `17.0.1`; same-event rerun requires the reviewed `17.0.1` API |
+| `4.9.0` | Same compatibility line; adds bounded issue/pull-request conversation reads and draft-state translation into the work-in-progress title prefix |
 
 Version `4.3.0` adds bounded action-run artifact metadata and an authenticated gateway download stream that never exposes the mapped Forgejo credential or artifact bytes through MCP. Version `4.0.0` makes final MCP `2026-07-28` the primary stateless protocol,
 adds `server/discover` and Streamable HTTP metadata validation, and retains the
@@ -65,6 +66,8 @@ This project does not copy or translate GPL implementation code from other Forge
 ## Current Scope
 
 Structured staged commits can preserve regular, executable, and symlink modes through a separately verified strict-CAS backend. Mode support requires a fresh backend capability check and a deployment canary; unpatched backend updates fail closed for mode writes. Ordinary publication stays compatible. See the [mode-aware publication reference](docs/mcp-functions.md) and [configuration](docs/configuration.md).
+
+The `4.9.0` candidate adds `list_issue_comments` for one bounded conversation page on an issue or pull request, including author, timestamps, and an explicit body-truncation marker. It also adds `draft` and optional `draft_prefix` to `update_pull_request`; Forgejo derives draft state from a configurable work-in-progress title prefix rather than a draft column, so the gateway translates the requested state into the title and verifies the returned `draft` value. See the [conversation and draft reference](docs/mcp-functions.md#issue-and-pull-request-conversation-comments) and [release notes](docs/release-notes/4.9.0.md).
 
 The `4.8.0` candidate adds `rerun_failed_action_job` for a terminal failed same-repository PR run at its current open PR head. The selected failed job and its dependent jobs rerun, and ALL parent-run artifacts are invalidated. Explicit `allow_run_artifact_reset:true` is required under the existing repository-write authority. The gateway serializes both rerun operations per run within one process. See the [job rerun reference](docs/mcp-functions.md#failed-pr-job-rerun) and [release notes](docs/release-notes/4.8.0.md).
 

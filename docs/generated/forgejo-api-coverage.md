@@ -7,8 +7,8 @@ Generated from the pinned Forgejo Swagger document.
 - SHA-256: `dc84d216e852f0eed59b29db80e0bcebd91e7b127d62ba31ebd0ed9432a60bc3`
 - Refresh review: `docs/generated/forgejo-api-coverage-review-17.0.1.md`
 - Total operations: `512`
-- Semantic overlay operations: `45`
-- Disabled metadata-only operations: `467`
+- Semantic overlay operations: `47`
+- Disabled metadata-only operations: `465`
 - Approval-required operations: `284`
 - Destructive operations: `75`
 - Admin operations: `51`
@@ -53,6 +53,7 @@ scope, risk class, output limit, and approval policy.
 | MCP operation | Method | Path | Forgejo operationId | Risk | Approval |
 | --- | --- | --- | --- | --- | --- |
 | `list_notifications` | `GET` | `/notifications` | `notifyGetList` | `read_private` | `no` |
+| `create_organization_team` | `POST` | `/orgs/{org}/teams` | `orgCreateTeam` | `write_mutating` | `yes` |
 | `delete_repository` | `DELETE` | `/repos/{owner}/{repo}` | `repoDelete` | `destructive` | `yes` |
 | `list_repository_metadata` | `GET` | `/repos/{owner}/{repo}` | `repoGet` | `read_private` | `no` |
 | `update_repository` | `PATCH` | `/repos/{owner}/{repo}` | `repoEdit` | `write_mutating` | `yes` |
@@ -80,6 +81,7 @@ scope, risk class, output limit, and approval policy.
 | `list_repository_issues` | `GET` | `/repos/{owner}/{repo}/issues` | `issueListIssues` | `read_private` | `no` |
 | `create_issue` | `POST` | `/repos/{owner}/{repo}/issues` | `issueCreateIssue` | `write_mutating` | `yes` |
 | `update_issue_state` | `PATCH` | `/repos/{owner}/{repo}/issues/{index}` | `issueEditIssue` | `write_mutating` | `yes` |
+| `list_issue_comments` | `GET` | `/repos/{owner}/{repo}/issues/{index}/comments` | `issueGetComments` | `read_private` | `no` |
 | `create_issue_comment` | `POST` | `/repos/{owner}/{repo}/issues/{index}/comments` | `issueCreateComment` | `write_additive` | `no` |
 | `list_pull_requests` | `GET` | `/repos/{owner}/{repo}/pulls` | `repoListPullRequests` | `read_private` | `no` |
 | `create_pull_request` | `POST` | `/repos/{owner}/{repo}/pulls` | `repoCreatePullRequest` | `write_mutating` | `yes` |
