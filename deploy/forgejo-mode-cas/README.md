@@ -28,3 +28,9 @@ Actions attachment downloads resolve the authenticated job task before checking 
 The builder runs source preparation, Go tests and the executable build as the unprivileged `forgejo-build` identity. Its module and compiler caches are owned by that identity; tests never enable Forgejo's unsafe root execution option.
 
 Private Forgejo CI uses the dedicated `ci-ci1` runner label; the public Codeberg lane keeps `codeberg-medium`. The pinned upstream archive download has a connection deadline and bounded retries, and still rejects a different source digest.
+
+## Pinned upstream source cache
+
+Internal CI first tries the exact public-source route declared in `deploy/nginx/forgejo-source-cache.conf` on `https://forgejo.lan`; public CI and other origins use the original source URL. A transport failure falls back to that URL. Every successful transfer still passes `verify.py`, including the archive SHA-256 and locked source-file hashes. Cache requests carry no Actions token. A corrupt cached archive fails verification.
+
+Stage only the public archive named by `source.lock.json` under `/var/lib/punch-upstream-source-cache/`, with the full digest in its filename. Verify its size and SHA-256 before an atomic publication; retain a root-owned regular file with read-only permissions and no external symlink. Include the exact route inside the existing TLS server, validate `nginx -t`, reload gracefully, and verify the HTTPS response hash. GET and HEAD are permitted only for the declared object; private release artifacts keep their existing access checks. Preserve this managed include and source cache during backend updates. For a new upstream pin, add and qualify a new object and exact route before retiring the old one.

@@ -64,12 +64,19 @@ jobs:
       - name: Validate artifact finalization proxy routing
         run: python3 tools/test_nginx_forgejo_locations.py -v
       - name: Verify pinned Forgejo CAS source adaptation
+        env:
+          FORGEJO_ORIGIN: ${{ forgejo.server_url }}
         run: |
           set -eu
           adapter_archive="$(mktemp /tmp/forgejo-cas-source.XXXXXX)"
           trap 'rm -f "$adapter_archive"' EXIT
           archive_url="$(python3 -c 'import json; print(json.load(open("deploy/forgejo-mode-cas/source.lock.json"))["url"])')"
-          curl --fail --location --silent --show-error --connect-timeout 15 --max-time 120 --retry 2 --retry-all-errors "$archive_url" --output "$adapter_archive"
+          archive_name="$(python3 -c 'import json; p=json.load(open("deploy/forgejo-mode-cas/source.lock.json")); print("forgejo-v"+p["version"]+"-"+p["sha256"]+".tar.gz")')"
+          if [ "$FORGEJO_ORIGIN" = "https://forgejo.lan" ] && curl --fail --silent --show-error --connect-timeout 10 --max-time 60 "$FORGEJO_ORIGIN/punch-source-cache/$archive_name" --output "$adapter_archive"; then
+            echo "Using pinned internal upstream-source cache"
+          else
+            curl --fail --location --silent --show-error --connect-timeout 15 --max-time 120 --retry 2 --retry-all-errors "$archive_url" --output "$adapter_archive"
+          fi
           PYTHONDONTWRITEBYTECODE=1 python3 deploy/forgejo-mode-cas/verify.py --archive "$adapter_archive"
       - name: Format
         run: cargo fmt --check

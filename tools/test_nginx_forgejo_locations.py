@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check artifact finalization routing independently from the MCP gateway."""
 import re
+import json
 import unittest
 from pathlib import Path
 
@@ -47,6 +48,20 @@ class ArtifactFinalizeRouteTest(unittest.TestCase):
         for index, candidate in enumerate(cases):
             with self.subTest(case=index), self.assertRaises(ValueError):
                 finalize_directives(candidate)
+
+
+class PublicSourceCacheRouteTest(unittest.TestCase):
+    def test_cache_exposes_only_the_pinned_public_archive(self):
+        root = CONFIG.parents[2]
+        lock = json.loads((root / "deploy/forgejo-mode-cas/source.lock.json").read_text())
+        name = "forgejo-v" + lock["version"] + "-" + lock["sha256"] + ".tar.gz"
+        text = (root / "deploy/nginx/forgejo-source-cache.conf").read_text()
+        routes = re.findall(r"location\s+=\s+(\S+)\s*\{", text)
+        self.assertEqual(routes, ["/punch-source-cache/" + name])
+        self.assertIn("alias /var/lib/punch-upstream-source-cache/" + name + ";", text)
+        self.assertIn("limit_except GET { deny all; }", text)
+        self.assertNotIn("autoindex", text)
+        self.assertNotIn("auth_request off", text)
 
 
 if __name__ == "__main__":
