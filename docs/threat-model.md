@@ -37,7 +37,7 @@ Keycloak remains the authentication authority. The gateway authorizes named oper
 1. A caller crosses the public HTTP boundary and sends a bearer token and a bounded MCP request to the gateway.
 2. The gateway crosses the Keycloak/OIDC boundary at startup to load discovery metadata and JWKS. At request time it validates signature, issuer, audience, expiry, and scopes locally.
 3. The validated `(issuer, subject)` crosses the local configuration boundary into the principal map, which names a Forgejo login and the environment-variable reference for that principal's Forgejo token.
-4. High-risk reviewed operations cross the approval-store boundary. The approval must match the exact request, be unexpired, be issued by a different mapped principal, and be consumed once.
+4. High-risk reviewed operations cross the approval-store boundary. The approval must match the exact request, be unexpired, be issued by a different mapped principal, and be consumed once. One reviewed ownership exception exists: a mapped principal may close an issue it authored with exactly `{"state":"closed"}` and no approval. Forgejo still enforces repository ACLs, the result is reversible, and every other issue edit keeps the boundary.
 5. The gateway crosses the Forgejo API boundary using the mapped principal's token. Forgejo applies its own repository and organization ACLs.
 6. Results cross back to the caller only through operation-specific bounded response types. Raw downstream tokens are never returned.
 7. Audit metadata crosses the logging boundary to tracing and, when configured, an append-only synchronized JSONL file.

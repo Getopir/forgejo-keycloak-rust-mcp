@@ -59,8 +59,10 @@ The endpoint validates the token and evaluates policy for these registered opera
 - `delete_branch`
 - `update_branch_protection` (required reviews and optional enabled CI/admin enforcement; explicitly approved safe exact-`main` creation)
 - `update_repository`
+- `create_organization_team`
 - `list_repository_issues`
 - `list_repository_assignees`
+- `list_issue_comments`
 - `create_issue`
 - `create_issue_comment`
 - `list_pull_requests`
@@ -85,6 +87,7 @@ The endpoint validates the token and evaluates policy for these registered opera
 - `create_release`
 - `upload_release_asset`
 - `merge_pull_request`
+- `update_pull_request_branch`
 - `delete_repository`
 
 `gateway_probe` returns identity and policy metadata. `list_repository_metadata` executes a read-only Forgejo API lookup when principal mapping and Forgejo URL settings are configured.
@@ -136,10 +139,13 @@ Phase 2 baseline tools:
 
 - `list_repository_issues`: bounded issue summaries for `owner/repository`, including current assignee logins.
 - `list_repository_assignees`: bounded `owner/repository` read of at most 50 Forgejo logins that can be assigned to issues; reports whether the upstream list was truncated.
+- `list_repository_issues`: bounded issue summaries for `owner/repository`.
+- `list_issue_comments`: one bounded conversation page for an issue or pull request (`owner/repository#number`), returning author, body, `created_at`, `updated_at`, and an explicit body-truncation marker; `next_cursor` means more comments remain.
 - `create_issue`: additive issue creation for `owner/repository`.
 - `create_issue_comment`: additive issue or pull-request comment for `owner/repository#number`.
 - `list_pull_requests`: bounded pull-request summaries.
 - `create_pull_request`: PR creation from a pushed branch through mapped identity, with optional assignee and reviewer request inputs. Successful responses return the normalized PR at `result.pull_request`. Configured repository queues reserve capacity atomically across shared-store writers and return `result.queue_admission`; reopen through `update_pull_request` uses the same gate. Dry runs explicitly do not reserve capacity.
+- `update_pull_request`: updates supported PR fields. `draft` sets draft state through the configured work-in-progress title prefix and is verified on readback; pass `draft_prefix` when the instance overrides the default `WIP:` / `[WIP]` pair.
 - `list_pull_request_reviews`: bounded review summaries for `owner/repository#number`.
 - `submit_pull_request_review`: submit an evidence-backed `COMMENT`, `REQUEST_CHANGES`, or `APPROVED` review as the mapped reviewer identity; pass the review text in `body` and the verdict in `state`. `COMMENT` and `REQUEST_CHANGES` require the provisioned `forgejo:pr:write`; `APPROVED` requires `forgejo:approval:grant`. Missing `state` defaults to `COMMENT`. `dry_run=true` returns a non-executing preview.
 - `get_pull_request_diff`: bounded pull-request metadata, changed-file summaries, and diff text for `owner/repository#number`.
@@ -259,3 +265,29 @@ Stable Forgejo 17.0.x from 17.0.1 is required. Both rerun entrypoints serialize 
 ```sh
 forgejo-mcpctl rerun-failed-action-job example/project#733 --expected-head-sha 0123456789abcdef0123456789abcdef01234567 --expected-attempt 2 --job-id 91 --allow-run-artifact-reset --dry-run
 ```
+
+## Governed pull-request branch update
+
+`update_pull_request_branch` rebases or merges the current base into one
+same-repository open pull-request head through the mapped Forgejo identity. It
+requires `forgejo:pr:merge` and a single-use approval from a different mapped
+principal, bound to the exact operation, target and body.
+
+Its target is `owner/repository#number`. The required body is `style`
+(`rebase` or `merge`), the full `head_commit_id`, and the full
+`base_commit_id` that the approver reviewed. The gateway refuses a closed or
+merged pull request, a fork or otherwise cross-repository head, a head that is
+the repository default branch, and head or base commits that moved after
+approval. It never rewrites `main` and never uses a credential outside the
+mapped identity.
+
+Forgejo computes the rebased or merge commit; the caller cannot supply an
+arbitrary target commit because Forgejo exposes no ref-update endpoint. A
+`409` conflict or stale-base response is returned after the approval is
+consumed, so a fresh approval and review are required for the new revisions.
+On success the receipt reports whether the head moved, whether the update was
+already up to date, the pre-update head/base, and the post-update readback.
+`dry_run=true` previews without an approval or Forgejo call. Agents must use
+this operation rather than pushing a reviewed head with their own credential;
+the gateway cannot block an out-of-band `git push` at the network layer. See
+the [full reference](../mcp-functions.md#governed-pull-request-branch-update).

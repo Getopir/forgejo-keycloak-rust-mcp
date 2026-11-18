@@ -250,6 +250,13 @@ impl OperationRegistry {
                 description: "List bounded issue summaries through mapped Forgejo identity.",
             },
             Operation {
+                name: "list_issue_comments",
+                scope: "forgejo:issue:read",
+                risk: RiskClass::ReadPrivate,
+                approval_required: false,
+                description: "List bounded conversation comments for one issue or pull request through mapped Forgejo identity.",
+            },
+            Operation {
                 name: "create_issue",
                 scope: "forgejo:issue:write",
                 risk: RiskClass::WriteAdditive,
@@ -296,7 +303,14 @@ impl OperationRegistry {
                 scope: "forgejo:pr:write",
                 risk: RiskClass::WriteMutating,
                 approval_required: false,
-                description: "Update supported pull-request fields through mapped Forgejo identity.",
+                description: "Update supported pull-request fields, including draft state translated to the title work-in-progress prefix, through mapped Forgejo identity.",
+            },
+            Operation {
+                name: "update_pull_request_branch",
+                scope: "forgejo:pr:merge",
+                risk: RiskClass::WriteMutating,
+                approval_required: true,
+                description: "Rebase or merge the current base into one same-repository pull-request head after exact-payload approval that binds the approved head and base commits.",
             },
             Operation {
                 name: "request_reviewers",
@@ -827,10 +841,14 @@ fn semantic_operation(method: &str, path: &str) -> Option<&'static str> {
         ("GET", "/repos/{owner}/{repo}/assignees") => Some("list_repository_assignees"),
         ("POST", "/repos/{owner}/{repo}/issues") => Some("create_issue"),
         ("POST", "/repos/{owner}/{repo}/issues/{index}/comments") => Some("create_issue_comment"),
+        ("GET", "/repos/{owner}/{repo}/issues/{index}/comments") => Some("list_issue_comments"),
         ("PATCH", "/repos/{owner}/{repo}/issues/{index}") => Some("update_issue_state"),
         ("GET", "/repos/{owner}/{repo}/pulls") => Some("list_pull_requests"),
         ("POST", "/repos/{owner}/{repo}/pulls") => Some("create_pull_request"),
         ("PATCH", "/repos/{owner}/{repo}/pulls/{index}") => Some("update_pull_request"),
+        ("POST", "/repos/{owner}/{repo}/pulls/{index}/update") => {
+            Some("update_pull_request_branch")
+        }
         ("POST", "/repos/{owner}/{repo}/pulls/{index}/requested_reviewers") => {
             Some("request_reviewers")
         }
@@ -1215,7 +1233,7 @@ mod tests {
             .iter()
             .filter(|endpoint| endpoint.exposure == EndpointExposure::SemanticOverlay)
             .count();
-        assert_eq!(semantic, 47);
+        assert_eq!(semantic, 49);
         assert!(
             catalog
                 .endpoints
@@ -1277,6 +1295,7 @@ mod tests {
             "update_repository",
             "update_branch_protection",
             "delete_repository",
+            "update_pull_request_branch",
         ] {
             assert!(registry.operation(operation).unwrap().approval_required);
         }
@@ -1336,6 +1355,7 @@ mod tests {
             "list_pull_requests",
             "list_releases",
             "list_repository_issues",
+            "list_issue_comments",
             "list_repository_branches",
             "list_repository_assignees",
             "list_repository_metadata",
@@ -1344,6 +1364,7 @@ mod tests {
             "request_reviewers",
             "submit_pull_request_review",
             "update_pull_request",
+            "update_pull_request_branch",
             "update_issue_state",
             "update_branch_protection",
             "update_repository",

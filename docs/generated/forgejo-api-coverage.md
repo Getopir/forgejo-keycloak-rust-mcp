@@ -9,6 +9,8 @@ Generated from the pinned Forgejo Swagger document.
 - Total operations: `512`
 - Semantic overlay operations: `47`
 - Disabled metadata-only operations: `465`
+- Semantic overlay operations: `48`
+- Disabled metadata-only operations: `464`
 - Approval-required operations: `284`
 - Destructive operations: `75`
 - Admin operations: `51`
@@ -82,6 +84,7 @@ scope, risk class, output limit, and approval policy.
 | `list_repository_issues` | `GET` | `/repos/{owner}/{repo}/issues` | `issueListIssues` | `read_private` | `no` |
 | `create_issue` | `POST` | `/repos/{owner}/{repo}/issues` | `issueCreateIssue` | `write_mutating` | `yes` |
 | `update_issue_state` | `PATCH` | `/repos/{owner}/{repo}/issues/{index}` | `issueEditIssue` | `write_mutating` | `yes` |
+| `list_issue_comments` | `GET` | `/repos/{owner}/{repo}/issues/{index}/comments` | `issueGetComments` | `read_private` | `no` |
 | `create_issue_comment` | `POST` | `/repos/{owner}/{repo}/issues/{index}/comments` | `issueCreateComment` | `write_additive` | `no` |
 | `list_pull_requests` | `GET` | `/repos/{owner}/{repo}/pulls` | `repoListPullRequests` | `read_private` | `no` |
 | `create_pull_request` | `POST` | `/repos/{owner}/{repo}/pulls` | `repoCreatePullRequest` | `write_mutating` | `yes` |
@@ -92,6 +95,7 @@ scope, risk class, output limit, and approval policy.
 | `list_pull_request_reviews` | `GET` | `/repos/{owner}/{repo}/pulls/{index}/reviews` | `repoListPullReviews` | `read_private` | `no` |
 | `submit_pull_request_review` | `POST` | `/repos/{owner}/{repo}/pulls/{index}/reviews` | `repoCreatePullReview` | `write_mutating` | `yes` |
 | `submit_pull_request_review` | `POST` | `/repos/{owner}/{repo}/pulls/{index}/reviews/{id}` | `repoSubmitPullReview` | `write_mutating` | `yes` |
+| `update_pull_request_branch` | `POST` | `/repos/{owner}/{repo}/pulls/{index}/update` | `repoUpdatePullRequest` | `write_mutating` | `yes` |
 | `list_releases` | `GET` | `/repos/{owner}/{repo}/releases` | `repoListReleases` | `read_private` | `no` |
 | `create_release` | `POST` | `/repos/{owner}/{repo}/releases` | `repoCreateRelease` | `write_mutating` | `yes` |
 | `upload_release_asset` | `POST` | `/repos/{owner}/{repo}/releases/{id}/assets` | `repoCreateReleaseAttachment` | `write_mutating` | `yes` |

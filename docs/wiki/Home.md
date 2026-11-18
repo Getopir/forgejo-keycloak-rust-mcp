@@ -39,6 +39,11 @@ separate release operations.
 
 The `1.x` line is the pre-Forgejo-16 compatibility line. Release `4.0.0`
 supports stable Forgejo `16.0.x`; `4.9.0` also supports `17.0.x` from `17.0.1`.
+Current source candidate: `4.10.0`. Publication and deployment are verified as
+separate release operations.
+
+The `1.x` line is the pre-Forgejo-16 compatibility line. Release `4.0.0`
+supports stable Forgejo `16.0.x`; `4.10.0` also supports `17.0.x` from `17.0.1`.
 Both retain final stateless MCP `2026-07-28` and a
 bounded `2025-03-26` client-migration profile.
 

@@ -19,7 +19,8 @@ use forgejo::{
     MergePullRequestOptions, NumberedTarget, PageRequest, REQUIRED_FORGEJO_VERSION,
     RepositoryFileTarget, RepositoryFileWriteOptions, RepositoryMetadata, RepositoryTarget,
     RequestReviewersOptions, UpdateBranchProtectionOptions, UpdateIssueStateOptions,
-    UpdatePullRequestOptions, UpdateRepositoryOptions, UploadReleaseAssetOptions, WikiPageOptions,
+    UpdatePullRequestBranchOptions, UpdatePullRequestOptions, UpdateRepositoryOptions,
+    UploadReleaseAssetOptions, WikiPageOptions,
 };
 use identity::JwtValidator;
 use policy::OperationRegistry;
@@ -1201,7 +1202,17 @@ fn structured_body_schema(operation: &str) -> Option<serde_json::Value> {
                 "title": string(), "body": string(), "base": string(), "state": string(),
                 "allow_maintainer_edit": boolean(), "assignee": string(), "assignees": strings(),
                 "labels": integers(), "milestone": {"type": "integer"}, "due_date": string(),
-                "unset_due_date": boolean()
+                "unset_due_date": boolean(),
+                "draft": {
+                    "type": "boolean",
+                    "description": "Set draft state. Forgejo derives it from the configured work-in-progress title prefix; the gateway adds or strips that prefix and verifies the returned state."
+                },
+                "draft_prefix": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 32,
+                    "description": "Optional configured work-in-progress prefix when the instance overrides the default WIP: / [WIP] pair."
+                }
             }),
             &[],
         )),
@@ -1329,6 +1340,19 @@ fn structured_body_schema(operation: &str) -> Option<serde_json::Value> {
             }),
             &[],
         )),
+        "update_pull_request_branch" => Some(body_object_schema(
+            serde_json::json!({
+                "style": {"type": "string", "enum": ["rebase", "merge"],
+                    "description": "How Forgejo updates the pull-request head: rebase it onto the current base, or merge the current base into it."},
+                "head_commit_id": {"type": "string",
+                    "pattern": "^[0-9a-fA-F]{40}([0-9a-fA-F]{24})?$",
+                    "description": "Exact current pull-request head approved for this update; the operation is refused if the live head differs."},
+                "base_commit_id": {"type": "string",
+                    "pattern": "^[0-9a-fA-F]{40}([0-9a-fA-F]{24})?$",
+                    "description": "Exact current base commit approved for this update; the operation is refused if the live base differs."}
+            }),
+            &["style", "head_commit_id", "base_commit_id"],
+        )),
         _ => None,
     }
 }
@@ -1362,12 +1386,14 @@ fn mcp_operation_input_schema(operation: &str) -> serde_json::Value {
         "delete_repository",
         "list_repository_issues",
         "list_repository_assignees",
+        "list_issue_comments",
         "create_issue",
         "create_issue_comment",
         "update_issue_state",
         "list_pull_requests",
         "create_pull_request",
         "update_pull_request",
+        "update_pull_request_branch",
         "request_reviewers",
         "list_pull_request_reviews",
         "submit_pull_request_review",
@@ -1471,6 +1497,7 @@ fn mcp_operation_input_schema(operation: &str) -> serde_json::Value {
         "forgejo_api_coverage",
         "list_repository_branches",
         "list_repository_issues",
+        "list_issue_comments",
         "list_pull_requests",
         "list_pull_request_reviews",
         "list_releases",
@@ -1526,6 +1553,7 @@ fn mcp_operation_input_schema(operation: &str) -> serde_json::Value {
         "update_branch_protection",
         "delete_repository",
         "merge_pull_request",
+        "update_pull_request_branch",
         "update_issue_state",
         "create_organization_team",
     ];
@@ -1556,6 +1584,7 @@ fn mcp_operation_input_schema(operation: &str) -> serde_json::Value {
         "update_branch_protection",
         "delete_repository",
         "merge_pull_request",
+        "update_pull_request_branch",
         "update_issue_state",
         "create_organization_team",
     ];
@@ -2181,6 +2210,12 @@ async fn execute_mcp_operation_for_principal(
                 return merge_pull_request_response(request_id, state, principal, body, decision)
                     .await;
             }
+            "update_pull_request_branch" => {
+                return update_pull_request_branch_response(
+                    request_id, state, principal, body, decision,
+                )
+                .await;
+            }
             "update_issue_state" => {
                 return update_issue_state_response(request_id, state, principal, body, decision)
                     .await;
@@ -2269,6 +2304,7 @@ async fn execute_mcp_operation_for_principal(
             }
             "list_pull_requests"
             | "list_pull_request_reviews"
+            | "list_issue_comments"
             | "list_releases"
             | "list_action_runs"
             | "list_action_run_artifacts"
@@ -2415,6 +2451,10 @@ fn settle_pr_admission(lease: &mut Option<QueueLease>) -> Result<(), QueueError>
 fn pr_mutation_definitively_rejected(err: &ForgejoError) -> bool {
     matches!(err, ForgejoError::PullRequestRejected { status, .. }
         if status.is_client_error() && *status != StatusCode::REQUEST_TIMEOUT)
+        || matches!(
+            err,
+            ForgejoError::PullRequestDraftPrefixUnknown | ForgejoError::PullRequestDraftTitleEmpty
+        )
 }
 
 async fn create_pull_request_response(
@@ -3902,6 +3942,218 @@ fn merge_pull_request_preview_response(
         .into_response()
 }
 
+async fn update_pull_request_branch_response(
+    request_id: Uuid,
+    state: AppState,
+    principal: identity::Principal,
+    body: McpProbeRequest,
+    decision: policy::PolicyDecision,
+) -> axum::response::Response {
+    let target = match parse_numbered_target(&body, request_id) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let options = match UpdatePullRequestBranchOptions::from_body(body.body.as_deref()) {
+        Ok(options) => options,
+        Err(err) => return error_response(StatusCode::BAD_REQUEST, request_id, &err.to_string()),
+    };
+    if body.dry_run {
+        return update_pull_request_branch_preview_response(
+            request_id, state, principal, body, decision, target, options,
+        );
+    }
+    let access = match forgejo_access(&state, &principal, request_id) {
+        Ok(access) => access,
+        Err(response) => return response,
+    };
+    audit_decision(
+        request_id,
+        &principal,
+        Some(&access.mapping),
+        &body,
+        &decision,
+        AuditDecision::Allow,
+        None,
+    );
+    let approval = match consume_approval_when_required(
+        request_id,
+        &state,
+        &principal,
+        &access.mapping,
+        &body,
+        &decision,
+    ) {
+        Ok(approval) => approval,
+        Err(response) => {
+            audit_decision(
+                request_id,
+                &principal,
+                Some(&access.mapping),
+                &body,
+                &decision,
+                AuditDecision::Deny,
+                None,
+            );
+            return response;
+        }
+    };
+    let (update_result, forgejo_status) = match access
+        .forgejo
+        .update_pull_request_branch(&access.token, &target, &options)
+        .await
+    {
+        Ok(result) => result,
+        Err(err) => {
+            let downstream = matches!(
+                err,
+                ForgejoError::Api { .. }
+                    | ForgejoError::Request(_)
+                    | ForgejoError::ResponseTooLarge { .. }
+            );
+            audit_decision(
+                request_id,
+                &principal,
+                Some(&access.mapping),
+                &body,
+                &decision,
+                if downstream {
+                    AuditDecision::DownstreamFailure
+                } else {
+                    AuditDecision::Deny
+                },
+                forgejo_status_from_error(&err),
+            );
+            return pull_request_branch_update_error_response(request_id, err);
+        }
+    };
+    audit_success(
+        request_id,
+        &principal,
+        &access.mapping,
+        &body,
+        &decision,
+        forgejo_status,
+    );
+    let result = serde_json::json!({
+        "approval": approval,
+        "update": update_result,
+    });
+    log_gateway_readback(
+        request_id,
+        &body.operation,
+        body.target.as_deref(),
+        Some(target.number),
+        "update_pull_request_branch",
+        result
+            .get("update")
+            .and_then(|update| update.get("readback")),
+    );
+    (
+        StatusCode::OK,
+        Json(McpResponse {
+            request_id,
+            subject: principal.subject,
+            oauth_client: principal.oauth_client,
+            preferred_username: principal.preferred_username,
+            forgejo_login: Some(access.mapping.forgejo_login.clone()),
+            forgejo_user_id: access.mapping.forgejo_user_id,
+            trusted_delegation_headers: state.trusted_headers.delegated_headers(&access.mapping),
+            operation: body.operation,
+            allowed: true,
+            reason: "approval consumed and pull-request branch updated by Forgejo".to_string(),
+            required_scope: decision.required_scope.to_string(),
+            approval_required: true,
+            target: body.target,
+            repository: None,
+            result: Some(result),
+            limit: None,
+            next_cursor: None,
+        }),
+    )
+        .into_response()
+}
+
+fn pull_request_branch_update_error_response(
+    request_id: Uuid,
+    err: ForgejoError,
+) -> axum::response::Response {
+    match err {
+        ForgejoError::PullRequestBranchHeadMismatch { .. }
+        | ForgejoError::PullRequestBranchBaseMismatch { .. } => {
+            error_response(StatusCode::CONFLICT, request_id, &err.to_string())
+        }
+        ForgejoError::PullRequestBranchUpdateNotOpen { .. }
+        | ForgejoError::PullRequestBranchUpdateCrossRepository { .. }
+        | ForgejoError::CannotUpdateDefaultBranch { .. } => {
+            error_response(StatusCode::FORBIDDEN, request_id, &err.to_string())
+        }
+        err => forgejo_error_response(request_id, "Forgejo pull-request branch update failed", err),
+    }
+}
+
+fn update_pull_request_branch_preview_response(
+    request_id: Uuid,
+    state: AppState,
+    principal: identity::Principal,
+    body: McpProbeRequest,
+    decision: policy::PolicyDecision,
+    target: NumberedTarget,
+    options: UpdatePullRequestBranchOptions,
+) -> axum::response::Response {
+    let mapping = state
+        .principal_mapper
+        .as_ref()
+        .and_then(|mapper| mapper.resolve(&principal).ok().cloned());
+    audit_decision(
+        request_id,
+        &principal,
+        mapping.as_ref(),
+        &body,
+        &decision,
+        AuditDecision::Allow,
+        None,
+    );
+    (
+        StatusCode::OK,
+        Json(McpResponse {
+            request_id,
+            subject: principal.subject,
+            oauth_client: principal.oauth_client,
+            preferred_username: principal.preferred_username,
+            forgejo_login: mapping
+                .as_ref()
+                .map(|mapping| mapping.forgejo_login.clone()),
+            forgejo_user_id: mapping.as_ref().and_then(|mapping| mapping.forgejo_user_id),
+            trusted_delegation_headers: mapping
+                .as_ref()
+                .map(|mapping| state.trusted_headers.delegated_headers(mapping))
+                .unwrap_or_default(),
+            operation: body.operation,
+            allowed: true,
+            reason: "dry-run preview only; no Forgejo mutation executed".to_string(),
+            required_scope: decision.required_scope.to_string(),
+            approval_required: true,
+            target: body.target,
+            repository: None,
+            result: Some(serde_json::json!({
+                "dry_run": true,
+                "would_execute": false,
+                "operation": "update_pull_request_branch",
+                "resource_uri": format!(
+                    "forgejo://pull/{}/{}/{}",
+                    target.repository.owner, target.repository.repo, target.number
+                ),
+                "update_options": options,
+                "approval_required": true,
+                "approval_store_configured": state.approval_store.is_some(),
+            })),
+            limit: None,
+            next_cursor: None,
+        }),
+    )
+        .into_response()
+}
+
 async fn create_release_response(
     request_id: Uuid,
     state: AppState,
@@ -5178,6 +5430,9 @@ fn forgejo_status_from_error(error: &ForgejoError) -> Option<u16> {
         ForgejoError::Api { status, .. } | ForgejoError::PullRequestRejected { status, .. } => {
             Some(status.as_u16())
         }
+        ForgejoError::PullRequestDraftPrefixUnknown | ForgejoError::PullRequestDraftTitleEmpty => {
+            Some(StatusCode::UNPROCESSABLE_ENTITY.as_u16())
+        }
         _ => None,
     }
 }
@@ -5390,6 +5645,31 @@ async fn phase2_list_response(
                         None,
                     );
                     return forgejo_error_response(request_id, "Forgejo review list failed", err);
+                }
+            }
+        }
+        "list_issue_comments" => {
+            let target = match parse_numbered_target(&body, request_id) {
+                Ok(target) => target,
+                Err(response) => return response,
+            };
+            match access
+                .forgejo
+                .list_issue_comments(
+                    &access.token,
+                    &target,
+                    page,
+                    ForgejoClient::MAX_COMMENT_RESPONSE_BYTES,
+                )
+                .await
+            {
+                Ok((page, status)) => (serde_json::to_value(&page).unwrap_or_default(), status),
+                Err(err) => {
+                    return forgejo_error_response(
+                        request_id,
+                        "Forgejo issue-comment list failed",
+                        err,
+                    );
                 }
             }
         }
@@ -6056,7 +6336,7 @@ async fn update_issue_state_response(
     state: AppState,
     principal: identity::Principal,
     body: McpProbeRequest,
-    decision: policy::PolicyDecision,
+    mut decision: policy::PolicyDecision,
 ) -> axum::response::Response {
     let target = match parse_numbered_target(&body, request_id) {
         Ok(target) => target,
@@ -6075,6 +6355,41 @@ async fn update_issue_state_response(
         Ok(access) => access,
         Err(response) => return response,
     };
+    // An author may close the exact issue it wrote. Ownership is read from
+    // Forgejo, never inferred from the request body; an unreadable author or any
+    // edit beyond `{"state":"closed"}` keeps the independent approval gate.
+    if decision.approval_required && body.approval_id.is_none() && options.closes_issue_only() {
+        match access
+            .forgejo
+            .issue_author_login(&access.token, &target)
+            .await
+        {
+            Ok(author)
+                if issue_close_is_author_exempt(
+                    &options,
+                    author.as_deref(),
+                    &access.mapping.forgejo_login,
+                ) =>
+            {
+                decision.approval_required = false;
+                info!(
+                    request_id = %request_id,
+                    issue = %target.number,
+                    author = author.as_deref().unwrap_or_default(),
+                    "issue author closes own issue without a second principal"
+                );
+            }
+            Ok(_) => {}
+            Err(err) => {
+                warn!(
+                    request_id = %request_id,
+                    issue = %target.number,
+                    error = %err,
+                    "issue author lookup failed; keeping the approval gate"
+                );
+            }
+        }
+    }
     audit_decision(
         request_id,
         &principal,
@@ -6157,9 +6472,14 @@ async fn update_issue_state_response(
             trusted_delegation_headers: state.trusted_headers.delegated_headers(&access.mapping),
             operation: body.operation,
             allowed: true,
-            reason: "approval consumed and issue state changed by Forgejo".to_string(),
+            reason: if decision.approval_required {
+                "approval consumed and issue state changed by Forgejo"
+            } else {
+                "issue author closed its own issue; issue state changed by Forgejo"
+            }
+            .to_string(),
             required_scope: decision.required_scope.to_string(),
-            approval_required: true,
+            approval_required: decision.approval_required,
             target: body.target,
             repository: None,
             result: Some(result),
@@ -6168,6 +6488,21 @@ async fn update_issue_state_response(
         }),
     )
         .into_response()
+}
+
+/// The narrow ownership exemption for closing an issue.
+///
+/// Forgejo's issue author must equal the mapped caller login and the payload
+/// must be the exact close-only transition. Nothing else is exempt: a reopen,
+/// title, or label edit still needs an independent exact-payload approval, and
+/// the merge gate is untouched.
+fn issue_close_is_author_exempt(
+    options: &UpdateIssueStateOptions,
+    author_login: Option<&str>,
+    principal_login: &str,
+) -> bool {
+    options.closes_issue_only()
+        && author_login.is_some_and(|author| author.eq_ignore_ascii_case(principal_login))
 }
 
 fn update_issue_state_preview_response(
@@ -6575,6 +6910,12 @@ fn forgejo_error_response(
             let status = StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
             error_response(status, request_id, &format!("{prefix}: {body}"))
         }
+        err @ (ForgejoError::PullRequestDraftPrefixUnknown
+        | ForgejoError::PullRequestDraftTitleEmpty) => error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            request_id,
+            &format!("{prefix}: {err}"),
+        ),
         err => error_response(StatusCode::BAD_GATEWAY, request_id, &err.to_string()),
     }
 }
@@ -7510,6 +7851,45 @@ mod tests {
         (status, payload, boundary)
     }
 
+    async fn call_branch_update_preview()
+    -> (StatusCode, serde_json::Value, RecordingForgejoBoundary) {
+        let boundary = RecordingForgejoBoundary::bind();
+        let request = mcp_operation_from_tool_call(
+            serde_json::from_value::<ToolsCallParams>(serde_json::json!({
+                "name": "update_pull_request_branch",
+                "arguments": {
+                    "target": "Rawholding/example#42",
+                    "body": {
+                        "style": "rebase",
+                        "head_commit_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                        "base_commit_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                    },
+                    "dry_run": true
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let principal = Principal {
+            issuer: TEST_ISSUER.to_string(),
+            subject: TEST_SUBJECT.to_string(),
+            oauth_client: Some("branch-update-preview-test".to_string()),
+            scopes: BTreeSet::from(["forgejo:pr:merge".to_string()]),
+            preferred_username: Some("review-agent".to_string()),
+        };
+        let response = execute_mcp_operation_for_principal(
+            Uuid::now_v7(),
+            review_test_state(&boundary),
+            principal,
+            request,
+        )
+        .await;
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 1_048_576).await.unwrap();
+        let payload = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap();
+        (status, payload, boundary)
+    }
+
     async fn call_branch_protection_preview()
     -> (StatusCode, serde_json::Value, RecordingForgejoBoundary) {
         let boundary = RecordingForgejoBoundary::bind();
@@ -8038,6 +8418,264 @@ mod tests {
         let _ = std::fs::remove_file(lock_path);
     }
 
+    /// Scripted Forgejo boundary for issue ownership reads: each queued
+    /// response is served once, in order, and both method+path and body are
+    /// captured so a test can prove exactly which calls the gateway made.
+    struct IssueStateForgejo {
+        address: std::net::SocketAddr,
+        captured: Arc<Mutex<Vec<(String, String)>>>,
+        server: std::thread::JoinHandle<()>,
+    }
+
+    impl IssueStateForgejo {
+        fn start(responses: Vec<(&'static str, String)>) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let address = listener.local_addr().unwrap();
+            let captured = Arc::new(Mutex::new(Vec::new()));
+            let sink = Arc::clone(&captured);
+            let server = std::thread::spawn(move || {
+                for (status, body) in responses {
+                    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                    let mut stream = loop {
+                        match listener.accept() {
+                            Ok((stream, _)) => break stream,
+                            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                                assert!(
+                                    std::time::Instant::now() < deadline,
+                                    "missing upstream request"
+                                );
+                                std::thread::sleep(Duration::from_millis(1));
+                            }
+                            Err(error) => panic!("upstream accept failed: {error}"),
+                        }
+                    };
+                    stream.set_nonblocking(false).unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut request_line = String::new();
+                    reader.read_line(&mut request_line).unwrap();
+                    let mut content_length = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        reader.read_line(&mut line).unwrap();
+                        if line == "\r\n" || line.is_empty() {
+                            break;
+                        }
+                        if let Some(value) =
+                            line.to_ascii_lowercase().strip_prefix("content-length:")
+                        {
+                            content_length = value.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    let mut payload = vec![0u8; content_length];
+                    if content_length > 0 {
+                        use std::io::Read;
+                        reader.read_exact(&mut payload).unwrap();
+                    }
+                    sink.lock().unwrap().push((
+                        request_line.trim().to_string(),
+                        String::from_utf8(payload).unwrap_or_default(),
+                    ));
+                    write!(
+                        stream,
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .unwrap();
+                }
+            });
+            Self {
+                address,
+                captured,
+                server,
+            }
+        }
+
+        fn client(&self) -> ForgejoClient {
+            ForgejoClient::with_timeouts(
+                format!("http://{}", self.address),
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+            )
+            .unwrap()
+        }
+
+        fn finish(self) -> Vec<(String, String)> {
+            self.server.join().unwrap();
+            Arc::try_unwrap(self.captured)
+                .unwrap()
+                .into_inner()
+                .unwrap()
+        }
+    }
+
+    fn issue_state_state(fixture: &IssueStateForgejo) -> (AppState, std::path::PathBuf) {
+        let mut state = review_test_state(&RecordingForgejoBoundary::bind());
+        state.forgejo = Some(fixture.client());
+        let approval_path =
+            std::env::temp_dir().join(format!("approval-issue-state-{}.jsonl", Uuid::now_v7()));
+        state.approval_store = Some(ApprovalStore::new(approval_path.clone(), 60));
+        (state, approval_path)
+    }
+
+    async fn call_update_issue_state(
+        state: AppState,
+        body: &str,
+        approval_id: Option<&str>,
+    ) -> (StatusCode, serde_json::Value) {
+        let request = McpProbeRequest {
+            operation: "update_issue_state".to_string(),
+            requested_operation: None,
+            target: Some("rawholding/example#44".to_string()),
+            query: None,
+            limit: None,
+            cursor: None,
+            state: None,
+            body: Some(body.to_string()),
+            approval_id: approval_id.map(str::to_string),
+            dry_run: false,
+            unknown_fields: Default::default(),
+        };
+        let principal = Principal {
+            issuer: TEST_ISSUER.to_string(),
+            subject: TEST_SUBJECT.to_string(),
+            oauth_client: Some("issue-state-test".to_string()),
+            scopes: BTreeSet::from(["forgejo:issue:write".to_string()]),
+            preferred_username: Some("review-agent".to_string()),
+        };
+        let response =
+            execute_mcp_operation_for_principal(Uuid::now_v7(), state, principal, request).await;
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 1_048_576).await.unwrap();
+        let payload = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap();
+        (status, payload)
+    }
+
+    fn issue_author_response(number: u64, author: &str) -> String {
+        serde_json::json!({
+            "number": number,
+            "title": "Task",
+            "state": "open",
+            "user": {"login": author},
+        })
+        .to_string()
+    }
+
+    fn issue_state_response(number: u64, state: &str) -> String {
+        serde_json::json!({
+            "number": number,
+            "title": "Task",
+            "state": state,
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn update_issue_state_author_close_needs_no_second_principal() {
+        let fixture = IssueStateForgejo::start(vec![
+            ("200 OK", issue_author_response(44, "review-agent")),
+            ("200 OK", issue_state_response(44, "closed")),
+        ]);
+        let (state, approval_path) = issue_state_state(&fixture);
+        let (status, payload) = call_update_issue_state(state, r#"{"state":"closed"}"#, None).await;
+        assert_eq!(status, StatusCode::OK, "{payload}");
+        assert_eq!(payload["allowed"], serde_json::json!(true));
+        assert_eq!(payload["approval_required"], serde_json::json!(false));
+        assert!(payload["approval"].is_null());
+        assert_eq!(payload["result"]["update"]["issue"]["state"], "closed");
+        let captured = fixture.finish();
+        assert_eq!(
+            captured[0].0,
+            "GET /api/v1/repos/rawholding/example/issues/44 HTTP/1.1"
+        );
+        assert_eq!(
+            captured[1].0,
+            "PATCH /api/v1/repos/rawholding/example/issues/44 HTTP/1.1"
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&captured[1].1).unwrap(),
+            serde_json::json!({"state": "closed"})
+        );
+        assert!(
+            !approval_path.exists(),
+            "an owner close must not write an approval record"
+        );
+    }
+
+    #[tokio::test]
+    async fn update_issue_state_other_author_close_still_requires_approval() {
+        let fixture =
+            IssueStateForgejo::start(vec![("200 OK", issue_author_response(44, "someone-else"))]);
+        let (state, approval_path) = issue_state_state(&fixture);
+        let (status, payload) = call_update_issue_state(state, r#"{"state":"closed"}"#, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{payload}");
+        assert_eq!(
+            payload["error"],
+            "approval_id is required before this operation can execute"
+        );
+        let captured = fixture.finish();
+        assert_eq!(captured.len(), 1, "the close edit must not be attempted");
+        assert!(captured[0].0.starts_with("GET "));
+        let _ = std::fs::remove_file(approval_path);
+    }
+
+    #[tokio::test]
+    async fn update_issue_state_author_reopen_still_requires_approval() {
+        let boundary = RecordingForgejoBoundary::bind();
+        let mut state = review_test_state(&boundary);
+        let approval_path =
+            std::env::temp_dir().join(format!("approval-issue-state-{}.jsonl", Uuid::now_v7()));
+        state.approval_store = Some(ApprovalStore::new(approval_path.clone(), 60));
+        let (status, payload) = call_update_issue_state(state, r#"{"state":"open"}"#, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{payload}");
+        assert_eq!(
+            payload["error"],
+            "approval_id is required before this operation can execute"
+        );
+        assert_eq!(boundary.recorded_request_count(), 0);
+        let _ = std::fs::remove_file(approval_path);
+    }
+
+    #[tokio::test]
+    async fn update_issue_state_author_retitle_still_requires_approval() {
+        let boundary = RecordingForgejoBoundary::bind();
+        let mut state = review_test_state(&boundary);
+        let approval_path =
+            std::env::temp_dir().join(format!("approval-issue-state-{}.jsonl", Uuid::now_v7()));
+        state.approval_store = Some(ApprovalStore::new(approval_path.clone(), 60));
+        let (status, payload) =
+            call_update_issue_state(state, r#"{"state":"closed","title":"Retire"}"#, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{payload}");
+        assert_eq!(
+            payload["error"],
+            "approval_id is required before this operation can execute"
+        );
+        assert_eq!(boundary.recorded_request_count(), 0);
+        let _ = std::fs::remove_file(approval_path);
+    }
+
+    #[tokio::test]
+    async fn update_issue_state_unreadable_author_fails_closed() {
+        let fixture = IssueStateForgejo::start(vec![(
+            "500 Internal Server Error",
+            serde_json::json!({"message": "upstream failure"}).to_string(),
+        )]);
+        let (state, approval_path) = issue_state_state(&fixture);
+        let (status, payload) = call_update_issue_state(state, r#"{"state":"closed"}"#, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{payload}");
+        assert_eq!(
+            payload["error"],
+            "approval_id is required before this operation can execute"
+        );
+        let captured = fixture.finish();
+        assert_eq!(captured.len(), 1, "the close edit must not be attempted");
+        assert!(captured[0].0.starts_with("GET "));
+        let _ = std::fs::remove_file(approval_path);
+    }
+
     #[tokio::test]
     async fn ordinary_review_dry_runs_use_the_actual_non_mutating_mcp_path() {
         for state in ["COMMENT", "REQUEST_CHANGES"] {
@@ -8120,6 +8758,224 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn branch_update_dry_run_never_reaches_forgejo() {
+        let (status, response, forgejo) = call_branch_update_preview().await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(response["allowed"], true);
+        assert_eq!(response["required_scope"], "forgejo:pr:merge");
+        assert_eq!(response["approval_required"], true);
+        assert_eq!(
+            response["reason"],
+            "dry-run preview only; no Forgejo mutation executed"
+        );
+        assert_eq!(response["result"]["dry_run"], true);
+        assert_eq!(response["result"]["would_execute"], false);
+        assert_eq!(
+            response["result"]["operation"],
+            "update_pull_request_branch"
+        );
+        assert_eq!(
+            response["result"]["resource_uri"],
+            "forgejo://pull/Rawholding/example/42"
+        );
+        assert_eq!(response["result"]["update_options"]["style"], "rebase");
+        assert_eq!(
+            response["result"]["update_options"]["head_commit_id"],
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        );
+        assert_eq!(
+            response["result"]["update_options"]["base_commit_id"],
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        );
+        assert_eq!(forgejo.recorded_request_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn branch_update_without_approval_store_fails_closed_before_forgejo() {
+        let boundary = RecordingForgejoBoundary::bind();
+        let request = mcp_operation_from_tool_call(
+            serde_json::from_value::<ToolsCallParams>(serde_json::json!({
+                "name": "update_pull_request_branch",
+                "arguments": {
+                    "target": "Rawholding/example#42",
+                    "body": {
+                        "style": "rebase",
+                        "head_commit_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                        "base_commit_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                    },
+                    "approval_id": "018f0000-0000-7000-8000-000000000000"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let principal = Principal {
+            issuer: TEST_ISSUER.to_string(),
+            subject: TEST_SUBJECT.to_string(),
+            oauth_client: Some("branch-update-test".to_string()),
+            scopes: BTreeSet::from(["forgejo:pr:merge".to_string()]),
+            preferred_username: Some("review-agent".to_string()),
+        };
+        let response = execute_mcp_operation_for_principal(
+            Uuid::now_v7(),
+            review_test_state(&boundary),
+            principal,
+            request,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let bytes = to_bytes(response.into_body(), 1_048_576).await.unwrap();
+        let payload = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap();
+        assert_eq!(payload["error"], "approval store is not configured");
+        assert_eq!(boundary.recorded_request_count(), 0);
+    }
+
+    #[test]
+    fn branch_update_tool_requires_pr_merge_scope_and_exact_body() {
+        let tools = mcp_tool_descriptors(
+            &OperationRegistry::current(),
+            &BTreeSet::from(["forgejo:pr:write".to_string()]),
+        );
+        assert!(
+            !tools
+                .iter()
+                .any(|tool| tool["name"] == "update_pull_request_branch"),
+            "ordinary PR write must not expose the history-rewriting operation"
+        );
+        let tools = mcp_tool_descriptors(
+            &OperationRegistry::current(),
+            &BTreeSet::from(["forgejo:pr:merge".to_string()]),
+        );
+        let tool = tools
+            .iter()
+            .find(|tool| tool["name"] == "update_pull_request_branch")
+            .expect("pr:merge callers must see the governed branch update");
+        assert_eq!(
+            tool["inputSchema"]["required"],
+            serde_json::json!(["target", "body"])
+        );
+        assert_eq!(
+            tool["inputSchema"]["properties"]["body"]["required"],
+            serde_json::json!(["style", "head_commit_id", "base_commit_id"])
+        );
+        assert_eq!(
+            tool["inputSchema"]["properties"]["body"]["properties"]["style"]["enum"],
+            serde_json::json!(["rebase", "merge"])
+        );
+        assert!(
+            tool["inputSchema"]["properties"]
+                .get("approval_id")
+                .is_some()
+        );
+        assert!(tool["inputSchema"]["properties"].get("dry_run").is_some());
+    }
+
+    #[tokio::test]
+    async fn branch_update_approval_binds_the_exact_head_and_base() {
+        let boundary = RecordingForgejoBoundary::bind();
+        let approval_path =
+            std::env::temp_dir().join(format!("branch-update-approval-{}.jsonl", Uuid::now_v7()));
+        let mut state = review_test_state(&boundary);
+        state.approval_store = Some(ApprovalStore::new(approval_path.clone(), 60));
+        let approver = Principal {
+            issuer: TEST_ISSUER.to_string(),
+            subject: TEST_SUBJECT.to_string(),
+            oauth_client: Some("approval-test".to_string()),
+            scopes: BTreeSet::from([policy::APPROVAL_GRANT_SCOPE.to_string()]),
+            preferred_username: Some("review-agent".to_string()),
+        };
+        let executor = Principal {
+            issuer: TEST_ISSUER.to_string(),
+            subject: "merge-executor".to_string(),
+            oauth_client: Some("branch-update-test".to_string()),
+            scopes: BTreeSet::from(["forgejo:pr:merge".to_string()]),
+            preferred_username: Some("merge-executor".to_string()),
+        };
+        let approver_mapping = state
+            .principal_mapper
+            .as_ref()
+            .unwrap()
+            .resolve(&approver)
+            .unwrap()
+            .clone();
+        let executor_mapping = state
+            .principal_mapper
+            .as_ref()
+            .unwrap()
+            .resolve(&executor)
+            .unwrap()
+            .clone();
+        let approved_body = r#"{"style":"rebase","head_commit_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","base_commit_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}"#;
+        let request = McpProbeRequest {
+            operation: "update_pull_request_branch".to_string(),
+            requested_operation: None,
+            target: Some("Rawholding/example#42".to_string()),
+            query: None,
+            limit: None,
+            cursor: None,
+            state: None,
+            body: Some(approved_body.to_string()),
+            approval_id: None,
+            dry_run: false,
+            unknown_fields: Default::default(),
+        };
+        let grant = state
+            .approval_store
+            .as_ref()
+            .unwrap()
+            .create(
+                "update_pull_request_branch",
+                &request,
+                &approver,
+                &approver_mapping,
+            )
+            .unwrap();
+        let mut exact = request.clone();
+        exact.approval_id = Some(grant.approval_id.to_string());
+        assert!(
+            state
+                .approval_store
+                .as_ref()
+                .unwrap()
+                .consume(&exact, &executor, &executor_mapping)
+                .is_ok()
+        );
+
+        let mut stale = request;
+        stale.body = Some(
+            r#"{"style":"rebase","head_commit_id":"cccccccccccccccccccccccccccccccccccccccc","base_commit_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}"#
+                .to_string(),
+        );
+        let grant = state
+            .approval_store
+            .as_ref()
+            .unwrap()
+            .create(
+                "update_pull_request_branch",
+                &stale,
+                &approver,
+                &approver_mapping,
+            )
+            .unwrap();
+        stale.approval_id = Some(grant.approval_id.to_string());
+        stale.body = Some(approved_body.to_string());
+        assert!(matches!(
+            state
+                .approval_store
+                .as_ref()
+                .unwrap()
+                .consume(&stale, &executor, &executor_mapping),
+            Err(crate::approval::ApprovalError::BodyMismatch)
+        ));
+        assert_eq!(boundary.recorded_request_count(), 0);
+        let _ = std::fs::remove_file(&approval_path);
+        let mut lock_path = approval_path.as_os_str().to_os_string();
+        lock_path.push(".lock");
+        let _ = std::fs::remove_file(lock_path);
+    }
+
+    #[tokio::test]
     async fn branch_protection_dry_run_never_reaches_forgejo() {
         let (status, response, forgejo) = call_branch_protection_preview().await;
 
@@ -8183,6 +9039,16 @@ mod tests {
         assert!(issue_state["properties"].get("assignee").is_none());
         assert!(issue_state["properties"].get("due_date").is_none());
         assert!(issue_state["properties"].get("milestone").is_none());
+        let comments = schema("list_issue_comments");
+        assert_eq!(comments["required"], serde_json::json!(["target"]));
+        assert!(comments["properties"].get("body").is_none());
+        assert_eq!(comments["properties"]["limit"]["minimum"], 1);
+        assert_eq!(comments["properties"]["cursor"]["type"], "string");
+
+        let update = super::structured_body_schema("update_pull_request").unwrap();
+        assert_eq!(update["properties"]["draft"]["type"], "boolean");
+        assert_eq!(update["properties"]["draft_prefix"]["maxLength"], 32);
+        assert_eq!(update["properties"]["draft_prefix"]["minLength"], 1);
 
         let protection = super::structured_body_schema("update_branch_protection").unwrap();
         let fields = &protection["properties"];

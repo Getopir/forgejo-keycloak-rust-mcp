@@ -62,6 +62,7 @@ enum Command {
     ActionJobLogs(ActionJobLogsArgs),
     CreateApproval(ApprovalArgs),
     MergePullRequest(MergePullRequestArgs),
+    UpdatePullRequestBranch(UpdatePullRequestBranchArgs),
 }
 
 #[derive(Debug, Parser)]
@@ -248,6 +249,23 @@ struct MergePullRequestArgs {
     status_check_wait_seconds: Option<u64>,
     #[arg(long)]
     status_check_poll_seconds: Option<u64>,
+}
+
+#[derive(Debug, Parser)]
+struct UpdatePullRequestBranchArgs {
+    target: String,
+    #[arg(long, value_parser = ["rebase", "merge"])]
+    style: String,
+    /// Exact current PR head approved for this update.
+    #[arg(long)]
+    head_commit_id: String,
+    /// Exact current PR base commit approved for this update.
+    #[arg(long)]
+    base_commit_id: String,
+    #[arg(long)]
+    approval_id: Option<String>,
+    #[arg(long)]
+    dry_run: bool,
 }
 
 #[derive(Debug, Parser)]
@@ -714,6 +732,25 @@ impl Command {
                     args.status_check_wait_seconds,
                     args.status_check_poll_seconds,
                 )),
+                approval_id: args.approval_id,
+                dry_run: args.dry_run,
+            },
+            Command::UpdatePullRequestBranch(args) => McpRequest {
+                operation: "update_pull_request_branch",
+                requested_operation: None,
+                target: Some(args.target),
+                query: None,
+                limit: None,
+                cursor: None,
+                state: None,
+                body: Some(
+                    serde_json::json!({
+                        "style": args.style,
+                        "head_commit_id": args.head_commit_id,
+                        "base_commit_id": args.base_commit_id,
+                    })
+                    .to_string(),
+                ),
                 approval_id: args.approval_id,
                 dry_run: args.dry_run,
             },
