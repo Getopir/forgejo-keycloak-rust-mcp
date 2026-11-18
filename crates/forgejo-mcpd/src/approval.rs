@@ -27,6 +27,12 @@ pub struct ApprovalStore {
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalStatus {
     Approved,
+    /// An executor holds the record for one dispatched operation; no second
+    /// executor may claim it while this attempt is unresolved.
+    Attempting,
+    /// The last dispatched attempt returned without a usable outcome and may be
+    /// retried exactly once against the same bound payload.
+    Attempted,
     Consumed,
     Revoked,
 }
@@ -46,6 +52,12 @@ pub struct ApprovalRecord {
     pub created_at_epoch: u64,
     pub expires_at_epoch: u64,
     pub status: ApprovalStatus,
+    #[serde(default)]
+    pub attempt_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempting_since_epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempted_at_epoch: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub consumed_by_issuer: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -86,6 +98,14 @@ pub enum ApprovalError {
     Revoked,
     #[error("approval record has already been consumed")]
     AlreadyConsumed,
+    #[error("approval record has an attempt that is still in progress")]
+    AttemptInProgress,
+    #[error(
+        "approval record has an unresolved attempt and no retry left; a new approval record is required"
+    )]
+    RetryExhausted,
+    #[error("approval record is not in an attempt state")]
+    NotAttempting,
     #[error("approval record has expired")]
     Expired,
     #[error("approval record does not match this operation")]
@@ -149,6 +169,9 @@ impl ApprovalStore {
             created_at_epoch: now,
             expires_at_epoch: now.saturating_add(self.ttl_seconds),
             status: ApprovalStatus::Approved,
+            attempt_count: 0,
+            attempting_since_epoch: None,
+            attempted_at_epoch: None,
             consumed_by_issuer: None,
             consumed_by_subject: None,
             consumed_by_oauth_client: None,
@@ -183,12 +206,16 @@ impl ApprovalStore {
         principal: &Principal,
         mapping: &PrincipalMapping,
     ) -> Result<ApprovalValidation, ApprovalError> {
-        let _process_guard = self
-            .consume_lock
-            .lock()
-            .map_err(|_| ApprovalError::Io("approval consume lock is poisoned".to_string()))?;
+        let _process_guard = self.consumer_guard()?;
         let _file_guard = self.lock_consumption()?;
         let mut record = self.validated_record(request, principal, mapping)?;
+        if record.status != ApprovalStatus::Approved {
+            return Err(match record.status {
+                ApprovalStatus::Attempting => ApprovalError::AttemptInProgress,
+                ApprovalStatus::Attempted => ApprovalError::RetryExhausted,
+                _ => ApprovalError::AlreadyConsumed,
+            });
+        }
         record.status = ApprovalStatus::Consumed;
         record.consumed_by_issuer = Some(principal.issuer.clone());
         record.consumed_by_subject = Some(principal.subject.clone());
@@ -200,6 +227,117 @@ impl ApprovalStore {
             approval_id: record.approval_id,
             expires_at_epoch: record.expires_at_epoch,
         })
+    }
+
+    /// Atomically claim a validated record for one dispatched operation. A
+    /// concurrent executor cannot claim it, and an unresolved attempt can be
+    /// claimed for exactly one retry with the same bound payload.
+    pub fn begin_attempt(
+        &self,
+        request: &McpProbeRequest,
+        principal: &Principal,
+        mapping: &PrincipalMapping,
+    ) -> Result<ApprovalValidation, ApprovalError> {
+        let _process_guard = self.consumer_guard()?;
+        let _file_guard = self.lock_consumption()?;
+        let mut record = self.validated_record(request, principal, mapping)?;
+        match record.status {
+            ApprovalStatus::Approved => {}
+            ApprovalStatus::Attempted if record.attempt_count < 2 => {}
+            ApprovalStatus::Attempted => return Err(ApprovalError::RetryExhausted),
+            ApprovalStatus::Attempting => return Err(ApprovalError::AttemptInProgress),
+            _ => return Err(ApprovalError::AlreadyConsumed),
+        }
+        record.status = ApprovalStatus::Attempting;
+        record.attempt_count = record.attempt_count.saturating_add(1);
+        record.attempting_since_epoch = Some(now_epoch());
+        record.attempted_at_epoch = None;
+        self.append(&record)?;
+        Ok(ApprovalValidation {
+            approval_id: record.approval_id,
+            expires_at_epoch: record.expires_at_epoch,
+        })
+    }
+
+    /// Finish a claimed attempt after the bound operation is authoritative and
+    /// succeeded. This is the only transition that consumes the record.
+    pub fn complete_attempt(
+        &self,
+        request: &McpProbeRequest,
+        principal: &Principal,
+        mapping: &PrincipalMapping,
+    ) -> Result<ApprovalValidation, ApprovalError> {
+        let _process_guard = self.consumer_guard()?;
+        let _file_guard = self.lock_consumption()?;
+        let mut record = self.validated_claimed_record(request, principal, mapping)?;
+        if record.status != ApprovalStatus::Attempting {
+            return Err(ApprovalError::NotAttempting);
+        }
+        record.status = ApprovalStatus::Consumed;
+        record.attempting_since_epoch = None;
+        record.consumed_by_issuer = Some(principal.issuer.clone());
+        record.consumed_by_subject = Some(principal.subject.clone());
+        record.consumed_by_oauth_client = principal.oauth_client.clone();
+        record.consumed_by_forgejo_login = Some(mapping.forgejo_login.clone());
+        record.consumed_at_epoch = Some(now_epoch());
+        self.append(&record)?;
+        Ok(ApprovalValidation {
+            approval_id: record.approval_id,
+            expires_at_epoch: record.expires_at_epoch,
+        })
+    }
+
+    /// Return a claimed attempt to the issued state when the target refused the
+    /// operation before it could have an effect. The same record may be retried.
+    pub fn release_attempt(
+        &self,
+        request: &McpProbeRequest,
+        principal: &Principal,
+        mapping: &PrincipalMapping,
+    ) -> Result<ApprovalValidation, ApprovalError> {
+        let _process_guard = self.consumer_guard()?;
+        let _file_guard = self.lock_consumption()?;
+        let mut record = self.validated_claimed_record(request, principal, mapping)?;
+        if record.status != ApprovalStatus::Attempting {
+            return Err(ApprovalError::NotAttempting);
+        }
+        record.status = ApprovalStatus::Approved;
+        record.attempting_since_epoch = None;
+        self.append(&record)?;
+        Ok(ApprovalValidation {
+            approval_id: record.approval_id,
+            expires_at_epoch: record.expires_at_epoch,
+        })
+    }
+
+    /// Mark a claimed attempt as unresolved. The record is not consumed and may
+    /// be retried once with the same bound payload.
+    pub fn record_failed_attempt(
+        &self,
+        request: &McpProbeRequest,
+        principal: &Principal,
+        mapping: &PrincipalMapping,
+    ) -> Result<ApprovalValidation, ApprovalError> {
+        let _process_guard = self.consumer_guard()?;
+        let _file_guard = self.lock_consumption()?;
+        let mut record = self.validated_claimed_record(request, principal, mapping)?;
+        if record.status != ApprovalStatus::Attempting {
+            return Err(ApprovalError::NotAttempting);
+        }
+        record.status = ApprovalStatus::Attempted;
+        record.attempting_since_epoch = None;
+        record.attempted_at_epoch = Some(now_epoch());
+        self.append(&record)?;
+        Ok(ApprovalValidation {
+            approval_id: record.approval_id,
+            expires_at_epoch: record.expires_at_epoch,
+        })
+    }
+
+    fn consumer_guard(&self) -> Result<std::sync::MutexGuard<'_, ()>, ApprovalError> {
+        self.consume_lock
+            .lock()
+            .map_err(|_| ApprovalError::Io("approval consume lock is poisoned".to_string()))
     }
 
     fn lock_consumption(&self) -> Result<File, ApprovalError> {
@@ -224,6 +362,28 @@ impl ApprovalStore {
         principal: &Principal,
         mapping: &PrincipalMapping,
     ) -> Result<ApprovalRecord, ApprovalError> {
+        self.validated_record_inner(request, principal, mapping, true)
+    }
+
+    /// A claimed attempt may finish after the record's TTL: the claim itself
+    /// proved the record was valid before dispatch, so completion, release and
+    /// unresolved recording must not turn a long operation into a lost result.
+    fn validated_claimed_record(
+        &self,
+        request: &McpProbeRequest,
+        principal: &Principal,
+        mapping: &PrincipalMapping,
+    ) -> Result<ApprovalRecord, ApprovalError> {
+        self.validated_record_inner(request, principal, mapping, false)
+    }
+
+    fn validated_record_inner(
+        &self,
+        request: &McpProbeRequest,
+        principal: &Principal,
+        mapping: &PrincipalMapping,
+        enforce_expiry: bool,
+    ) -> Result<ApprovalRecord, ApprovalError> {
         let approval_id = request
             .approval_id
             .as_deref()
@@ -238,7 +398,7 @@ impl ApprovalStore {
         if record.status == ApprovalStatus::Consumed {
             return Err(ApprovalError::AlreadyConsumed);
         }
-        if now_epoch() > record.expires_at_epoch {
+        if enforce_expiry && now_epoch() > record.expires_at_epoch {
             return Err(ApprovalError::Expired);
         }
         if record.operation != request.operation {
@@ -859,6 +1019,146 @@ mod tests {
         );
         assert!(matches!(
             store.consume(&request, &executor, &executor_mapping),
+            Err(ApprovalError::AlreadyConsumed)
+        ));
+    }
+
+    #[test]
+    fn released_attempt_survives_a_refusal_and_allows_the_same_record_to_merge() {
+        let dir = std::env::temp_dir().join(format!("approval-release-{}.jsonl", Uuid::now_v7()));
+        let store = ApprovalStore::new(dir, 60);
+        let approver = principal("approver");
+        let approver_mapping = mapping("approver-user");
+        let executor = principal("executor");
+        let executor_mapping = mapping("executor-user");
+        let mut request = request("merge_pull_request");
+        let grant = store
+            .create("merge_pull_request", &request, &approver, &approver_mapping)
+            .unwrap();
+        request.approval_id = Some(grant.approval_id.to_string());
+
+        store
+            .begin_attempt(&request, &executor, &executor_mapping)
+            .unwrap();
+        // A concurrent executor cannot claim a record that is in flight.
+        assert!(matches!(
+            store.begin_attempt(&request, &principal("other"), &mapping("other-user")),
+            Err(ApprovalError::AttemptInProgress)
+        ));
+        // Forgejo refused the merge before it could have an effect.
+        store
+            .release_attempt(&request, &executor, &executor_mapping)
+            .unwrap();
+        // The same record and payload may now merge.
+        store
+            .begin_attempt(&request, &executor, &executor_mapping)
+            .unwrap();
+        store
+            .complete_attempt(&request, &executor, &executor_mapping)
+            .unwrap();
+        // Replaying the now-consumed record is still refused.
+        assert!(matches!(
+            store.begin_attempt(&request, &executor, &executor_mapping),
+            Err(ApprovalError::AlreadyConsumed)
+        ));
+    }
+
+    #[test]
+    fn unresolved_attempt_allows_exactly_one_retry_then_names_the_remedy() {
+        let dir = std::env::temp_dir().join(format!("approval-retry-{}.jsonl", Uuid::now_v7()));
+        let store = ApprovalStore::new(dir, 60);
+        let approver = principal("approver");
+        let approver_mapping = mapping("approver-user");
+        let executor = principal("executor");
+        let executor_mapping = mapping("executor-user");
+        let mut request = request("merge_pull_request");
+        let grant = store
+            .create("merge_pull_request", &request, &approver, &approver_mapping)
+            .unwrap();
+        request.approval_id = Some(grant.approval_id.to_string());
+
+        store
+            .begin_attempt(&request, &executor, &executor_mapping)
+            .unwrap();
+        store
+            .record_failed_attempt(&request, &executor, &executor_mapping)
+            .unwrap();
+        // One retry is allowed against the same bound payload.
+        store
+            .begin_attempt(&request, &executor, &executor_mapping)
+            .unwrap();
+        store
+            .record_failed_attempt(&request, &executor, &executor_mapping)
+            .unwrap();
+
+        let err = store
+            .begin_attempt(&request, &executor, &executor_mapping)
+            .unwrap_err();
+        assert!(matches!(err, ApprovalError::RetryExhausted));
+        assert!(
+            err.to_string()
+                .contains("a new approval record is required"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn completion_and_release_require_a_claimed_attempt() {
+        let dir = std::env::temp_dir().join(format!("approval-state-{}.jsonl", Uuid::now_v7()));
+        let store = ApprovalStore::new(dir, 60);
+        let approver = principal("approver");
+        let approver_mapping = mapping("approver-user");
+        let executor = principal("executor");
+        let executor_mapping = mapping("executor-user");
+        let mut request = request("merge_pull_request");
+        let grant = store
+            .create("merge_pull_request", &request, &approver, &approver_mapping)
+            .unwrap();
+        request.approval_id = Some(grant.approval_id.to_string());
+
+        // Neither a completion nor a release can act on an issued record.
+        assert!(matches!(
+            store.complete_attempt(&request, &executor, &executor_mapping),
+            Err(ApprovalError::NotAttempting)
+        ));
+        assert!(matches!(
+            store.release_attempt(&request, &executor, &executor_mapping),
+            Err(ApprovalError::NotAttempting)
+        ));
+        assert!(
+            store
+                .validate(&request, &executor, &executor_mapping)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_claimed_attempt_finishes_after_the_record_ttl() {
+        let dir = std::env::temp_dir().join(format!("approval-ttl-{}.jsonl", Uuid::now_v7()));
+        let store = ApprovalStore::new(dir, 1);
+        let approver = principal("approver");
+        let approver_mapping = mapping("approver-user");
+        let executor = principal("executor");
+        let executor_mapping = mapping("executor-user");
+        let mut request = request("merge_pull_request");
+        let grant = store
+            .create("merge_pull_request", &request, &approver, &approver_mapping)
+            .unwrap();
+        request.approval_id = Some(grant.approval_id.to_string());
+
+        store
+            .begin_attempt(&request, &executor, &executor_mapping)
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        // The claim proved validity before dispatch; a long merge must not be
+        // reported as a lost result because the record's TTL elapsed meanwhile.
+        assert!(
+            store
+                .complete_attempt(&request, &executor, &executor_mapping)
+                .is_ok()
+        );
+        assert!(matches!(
+            store.begin_attempt(&request, &executor, &executor_mapping),
             Err(ApprovalError::AlreadyConsumed)
         ));
     }

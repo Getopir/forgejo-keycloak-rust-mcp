@@ -76,6 +76,8 @@ The `4.8.0` candidate adds `rerun_failed_action_job` for a terminal failed same-
 
 A follow-up issue-state repair lets a mapped principal close an issue it authored with exactly `{"state":"closed"}` and no approval, so a helper can close its own delivered task issue. Ownership is read from Forgejo and an unreadable author fails closed. Reopen, retitle, relabel, another author's issue, and `merge_pull_request` keep the existing independent approval. See [issue state](docs/mcp-functions.md#closing-an-issue-you-authored).
 
+`4.8.1` consumes a merge approval only after Forgejo confirms the merge; a refusal or an already-merged pull request releases the same record for a retry, and an unresolved outcome allows one retry before a new record is required. See the [patch details](docs/release-notes/4.8.1.md).
+
 The `4.7.0` candidate adds `rerun_action_run` for one same-event CI rerun under existing repository-write authority. It verifies the exact run, terminal state and real job attempts before one POST, and reports acceptance or an explicit non-replayable uncertain outcome. Forgejo 16 keeps its previous operations; rerun is available only on the reviewed Forgejo 17 line. See the [rerun reference](docs/mcp-functions.md#same-event-action-run-rerun) and [release notes](docs/release-notes/4.7.0.md).
 
 `4.6.1` clarifies CI diagnostic identifiers and returns actionable lookup guidance for missing or mismatched runs. See the [patch details](docs/release-notes/4.6.1.md).
