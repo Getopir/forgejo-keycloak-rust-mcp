@@ -61,6 +61,7 @@ The endpoint validates the token and evaluates policy for these registered opera
 - `update_repository`
 - `create_organization_team`
 - `list_repository_issues`
+- `list_repository_assignees`
 - `list_issue_comments`
 - `create_issue`
 - `create_issue_comment`
@@ -137,6 +138,7 @@ The staging body may set `content_encoding` to `gzip`; in that case `content` is
 Phase 2 baseline tools:
 
 - `list_repository_issues`: bounded issue summaries for `owner/repository`.
+- `list_repository_assignees`: bounded list of logins assignable to issues in `owner/repository` (max 50).
 - `list_issue_comments`: one bounded conversation page for an issue or pull request (`owner/repository#number`), returning author, body, `created_at`, `updated_at`, and an explicit body-truncation marker; `next_cursor` means more comments remain.
 - `create_issue`: additive issue creation for `owner/repository`.
 - `create_issue_comment`: additive issue or pull-request comment for `owner/repository#number`.
