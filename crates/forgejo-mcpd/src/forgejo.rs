@@ -10314,7 +10314,6 @@ mod tests {
         assert!(captured[0].1.is_empty());
     }
 
-
     #[tokio::test]
     async fn issue_author_login_is_absent_when_forgejo_returns_no_user() {
         let (address, server) = spawn_body_capture_server(vec![(
@@ -10332,7 +10331,6 @@ mod tests {
         assert_eq!(author, None);
         server.join().unwrap();
     }
-
 
     #[tokio::test]
     async fn issue_author_login_fails_when_forgejo_refuses_the_read() {
