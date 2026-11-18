@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 GetOPIR contributors
 # SPDX-License-Identifier: AGPL-3.0-or-later
 FROM data.forgejo.org/oci/golang@sha256:f496f8c537ed506626ee1a6913afb32c45068a48697163c088f604cc775a0c38 AS build
-RUN apk --no-cache add build-base git nodejs npm python3 bash
+RUN apk --no-cache add build-base git git-lfs nodejs npm python3 bash
 RUN addgroup -g 1000 forgejo-build && adduser -D -u 1000 -G forgejo-build forgejo-build && mkdir /build && chown forgejo-build:forgejo-build /build /go
 ENV HOME=/home/forgejo-build USER=forgejo-build
 USER forgejo-build
