@@ -10227,42 +10227,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn issue_author_login_reads_the_author_of_the_exact_issue() {
-        let (address, server) = spawn_body_capture_server(vec![(
-            "200 OK",
-            serde_json::json!({
-                "number": 447,
-                "title": "Retire",
-                "state": "open",
-                "user": {"login": "review-agent"},
-            })
-            .to_string(),
-        )]);
-        let client = ForgejoClient::with_timeouts(
-            format!("http://{address}"),
-            Duration::from_secs(1),
-            Duration::from_secs(1),
-        )
-        .unwrap();
-        let target = RepositoryTarget::parse("rawholding/example").unwrap();
-        let (result, status) = client.list_assignees("token", &target).await.unwrap();
-        assert_eq!(status, 200);
-        assert_eq!(
-            result.resource_uri,
-            "forgejo://repository/rawholding/example"
-        );
-        assert_eq!(result.returned, 2);
-        assert!(!result.truncated);
-        assert_eq!(result.assignees, vec!["sa1", "sa2"]);
-
-        let captured = server.join().unwrap();
-        assert_eq!(
-            captured[0].0,
-            "GET /api/v1/repos/rawholding/example/assignees HTTP/1.1\r\n"
-        );
-    }
-
-    #[tokio::test]
     async fn list_assignees_truncates_above_the_fifty_login_bound() {
         let users = (0..51)
             .map(|index| serde_json::json!({ "login": format!("agent{index}") }))
