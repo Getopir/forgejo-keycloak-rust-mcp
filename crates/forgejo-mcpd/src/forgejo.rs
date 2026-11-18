@@ -3858,12 +3858,12 @@ impl ForgejoClient {
         } else {
             serde_json::from_str(&body).unwrap_or_else(|_| serde_json::json!({ "body": body }))
         };
-        let (post_merge_readback, _) = self
-            .pull_request_readback(token, target)
-            .await
-            .map_err(|err| ForgejoError::MergeReadbackFailed {
-                reason: err.to_string(),
-            })?;
+        let (post_merge_readback, _) =
+            self.pull_request_readback(token, target)
+                .await
+                .map_err(|err| ForgejoError::MergeReadbackFailed {
+                    reason: err.to_string(),
+                })?;
         Ok((
             MergePullRequestResult {
                 resource_uri: format!(
