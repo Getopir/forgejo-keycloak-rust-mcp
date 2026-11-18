@@ -3973,6 +3973,7 @@ fn merge_error_has_unknown_outcome(err: &ForgejoError) -> bool {
     match err {
         ForgejoError::Api { status, .. } => status.is_server_error(),
         ForgejoError::Request(_) => true,
+        ForgejoError::MergeReadbackFailed { .. } => true,
         _ => false,
     }
 }
