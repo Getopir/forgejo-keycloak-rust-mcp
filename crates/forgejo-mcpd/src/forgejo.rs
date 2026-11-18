@@ -3075,7 +3075,7 @@ impl ForgejoClient {
         let response_body = read_bounded_body(response, Self::MAX_STATUS_RESPONSE_BYTES).await?;
         if !status.is_success() {
             let body = bounded_utf8(&response_body, 4096);
-            if status == StatusCode::FORBIDDEN
+            if matches!(status, StatusCode::UNPROCESSABLE_ENTITY | StatusCode::FORBIDDEN)
                 && body
                     .to_ascii_lowercase()
                     .contains("doer can't choose reviewer")
@@ -3154,13 +3154,13 @@ impl ForgejoClient {
             if !review_status.is_success() {
                 let body = review_response.text().await.unwrap_or_default();
                 reviewer_request_error = Some(
-                    if review_status == StatusCode::FORBIDDEN
+                    if matches!(review_status, StatusCode::UNPROCESSABLE_ENTITY | StatusCode::FORBIDDEN)
                         && body
                             .to_ascii_lowercase()
                             .contains("doer can't choose reviewer")
                     {
                         format!(
-                            "Forgejo refused reviewer selection on {}/{}: the mapped identity lacks the repository Write role required to choose reviewers",
+                            "Forgejo refused reviewer selection on {}/{}: the mapped identity lacks the grant required to choose reviewers (PR poster, repository owner, collaborator, or a team with at least Read on the Pull Requests unit)",
                             target.owner, target.repo
                         )
                     } else {
@@ -8915,7 +8915,7 @@ mod tests {
         let (address, server) = spawn_json_sequence(vec![
             ("200 OK", pull_with_author(Some("bob"))),
             (
-                "403 Forbidden",
+                "422 Unprocessable Entity",
                 r#"{"message":"Doer can't choose reviewer [user_id: 56, repo_id: 137]"}"#
                     .to_string(),
             ),

@@ -6946,7 +6946,7 @@ fn forgejo_error_response(
 /// Name the missing Forgejo role when a mapped identity may not choose reviewers.
 fn reviewer_selection_denied_message(mapped_login: &str, repository: &str) -> String {
     format!(
-        "Forgejo pull-request mutation failed: mapped principal {mapped_login} lacks the Forgejo repository Write role required to choose reviewers on {repository}; grant Write access to that mapped user (or request reviewers from an identity that holds it)"
+        "Forgejo pull-request mutation failed: mapped principal {mapped_login} lacks the grant required to choose reviewers on {repository}; the doer must be the pull-request poster, the repository owner, a collaborator, or a member of an organization team with at least Read on the Pull Requests unit (or request reviewers from an identity that holds that grant)"
     )
 }
 
@@ -9328,6 +9328,6 @@ mod tests {
         assert!(message.contains("Forgejo pull-request mutation failed"));
         assert!(message.contains("punch-ceo-agent"));
         assert!(message.contains("Rawholding/Punch"));
-        assert!(message.contains("Write role"));
+        assert!(message.contains("Pull Requests unit"));
     }
 }
