@@ -1573,6 +1573,8 @@ pub enum ForgejoError {
     Api { status: StatusCode, body: String },
     #[error("Forgejo rejected the PR mutation with {status}: {body}")]
     PullRequestRejected { status: StatusCode, body: String },
+    #[error("pull request merge was dispatched but its readback failed: {reason}")]
+    MergeReadbackFailed { reason: String },
     #[error("Forgejo request failed: {0}")]
     Request(String),
     #[error("Forgejo returned an invalid server version {reported:?}: {reason}")]
@@ -3939,7 +3941,12 @@ impl ForgejoClient {
         } else {
             serde_json::from_str(&body).unwrap_or_else(|_| serde_json::json!({ "body": body }))
         };
-        let (post_merge_readback, _) = self.pull_request_readback(token, target).await?;
+        let (post_merge_readback, _) =
+            self.pull_request_readback(token, target)
+                .await
+                .map_err(|err| ForgejoError::MergeReadbackFailed {
+                    reason: err.to_string(),
+                })?;
         Ok((
             MergePullRequestResult {
                 resource_uri: format!(

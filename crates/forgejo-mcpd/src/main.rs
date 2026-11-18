@@ -3708,9 +3708,7 @@ async fn merge_pull_request_response(
         AuditDecision::Allow,
         None,
     );
-    let approval = match store.consume(&body, &principal, &access.mapping) {
-        Ok(approval) => approval,
-        Err(err) => {
+    if let Err(err) = store.begin_attempt(&body, &principal, &access.mapping) {
             audit_decision(
                 request_id,
                 &principal,
@@ -3722,7 +3720,6 @@ async fn merge_pull_request_response(
             );
             return error_response(StatusCode::FORBIDDEN, request_id, &err.to_string());
         }
-    };
     let (pre_merge_readback, _) = match access
         .forgejo
         .pull_request_readback(&access.token, &target)
@@ -3739,13 +3736,30 @@ async fn merge_pull_request_response(
                 AuditDecision::Deny,
                 None,
             );
-            return forgejo_error_response(request_id, "Forgejo pull-request readback failed", err);
+            let released = store.release_attempt(&body, &principal, &access.mapping);
+            return merge_failed_after_claim(
+                request_id,
+                "Forgejo pull-request readback failed",
+                err.to_string(),
+                forgejo_error_status(&err),
+                released,
+            );
         }
     };
-    if pre_merge_readback.stale.is_stale
-        && pre_merge_readback.state.as_deref() == Some("open")
-        && pre_merge_readback.merged != Some(true)
-    {
+    if pre_merge_readback.merged == Some(true) {
+        audit_decision(
+            request_id,
+            &principal,
+            Some(&access.mapping),
+            &body,
+            &decision,
+            AuditDecision::Deny,
+            None,
+        );
+        let released = store.release_attempt(&body, &principal, &access.mapping);
+        return merge_already_merged_response(request_id, &target, released);
+    }
+    if pre_merge_readback.stale.is_stale && pre_merge_readback.state.as_deref() == Some("open") {
         let (closed_readback, forgejo_status) = match access
             .forgejo
             .close_stale_pull_request(&access.token, &target)
@@ -3762,11 +3776,28 @@ async fn merge_pull_request_response(
                     AuditDecision::Deny,
                     None,
                 );
-                return forgejo_error_response(
+                let released = store.release_attempt(&body, &principal, &access.mapping);
+                return merge_failed_after_claim(
                     request_id,
                     "Forgejo stale pull-request close failed",
-                    err,
+                    err.to_string(),
+                    forgejo_error_status(&err),
+                    released,
                 );
+            }
+        };
+        let approval = match store.complete_attempt(&body, &principal, &access.mapping) {
+            Ok(approval) => approval,
+            Err(err) => {
+                audit_success(
+                    request_id,
+                    &principal,
+                    &access.mapping,
+                    &body,
+                    &decision,
+                    forgejo_status,
+                );
+                return merge_succeeded_without_record(request_id, &err);
             }
         };
         audit_success(
@@ -3790,29 +3821,16 @@ async fn merge_pull_request_response(
             "close_stale_pull_request",
             result.get("readback"),
         );
-        return (
-            StatusCode::OK,
-            Json(McpResponse {
+        return merge_success_response(
                 request_id,
-                subject: principal.subject,
-                oauth_client: principal.oauth_client,
-                preferred_username: principal.preferred_username,
-                forgejo_login: Some(access.mapping.forgejo_login.clone()),
-                forgejo_user_id: access.mapping.forgejo_user_id,
-                trusted_delegation_headers: state.trusted_headers.delegated_headers(&access.mapping),
-                operation: body.operation.clone(),
-                allowed: true,
-                reason: "approval consumed and stale pull request closed because it has no diff ahead of base".to_string(),
-                required_scope: decision.required_scope.to_string(),
-                approval_required: true,
-                target: body.target,
-                repository: None,
-                result: Some(result),
-                limit: None,
-                next_cursor: None,
-            }),
-        )
-            .into_response();
+            &state,
+            principal,
+            body,
+            &decision,
+            &access.mapping,
+            result,
+            "approval consumed and stale pull request closed because it has no diff ahead of base",
+        );
     }
     let (merge_result, forgejo_status) = match access
         .forgejo
@@ -3830,7 +3848,91 @@ async fn merge_pull_request_response(
                 AuditDecision::Deny,
                 None,
             );
-            return forgejo_error_response(request_id, "Forgejo pull-request merge failed", err);
+            if merge_error_has_unknown_outcome(&err) {
+                let reconciled = access
+                    .forgejo
+                    .pull_request_readback(&access.token, &target)
+                    .await
+                    .ok()
+                    .filter(|(readback, _)| readback.merged == Some(true));
+                if let Some((readback, _)) = reconciled {
+                    let approval = match store.complete_attempt(&body, &principal, &access.mapping)
+                    {
+                        Ok(approval) => approval,
+                        Err(record_err) => {
+                            audit_success(
+                                request_id,
+                                &principal,
+                                &access.mapping,
+                                &body,
+                                &decision,
+                                forgejo_status_of_merge_error(&err),
+                            );
+                            return merge_succeeded_without_record(request_id, &record_err);
+                        }
+                    };
+                    audit_success(
+                        request_id,
+                        &principal,
+                        &access.mapping,
+                        &body,
+                        &decision,
+                        forgejo_status_of_merge_error(&err),
+                    );
+                    let result = serde_json::json!({
+                        "approval": approval,
+                        "pre_merge_readback": pre_merge_readback,
+                        "merge": {
+                            "reconciled_after_error": true,
+                            "upstream_error": err.to_string(),
+                            "readback": readback,
+                        },
+                    });
+                    log_gateway_readback(
+                        request_id,
+                        &body.operation,
+                        body.target.as_deref(),
+                        Some(target.number),
+                        "merge_pull_request_reconciled",
+                        result.get("merge").and_then(|merge| merge.get("readback")),
+                    );
+                    return merge_success_response(
+                        request_id,
+                        &state,
+                        principal,
+                        body,
+                        &decision,
+                        &access.mapping,
+                        result,
+                        "approval consumed and pull request merge confirmed by readback after an uncertain Forgejo response",
+                    );
+                }
+                let failed = store.record_failed_attempt(&body, &principal, &access.mapping);
+                return merge_outcome_unknown_response(request_id, &err, failed);
+            }
+            let reason = resolve_merge_refusal_reason(&access, &target, &err).await;
+            let released = store.release_attempt(&body, &principal, &access.mapping);
+            return merge_failed_after_claim(
+                request_id,
+                "Forgejo pull-request merge failed",
+                reason,
+                forgejo_error_status(&err),
+                released,
+            );
+        }
+    };
+    let approval = match store.complete_attempt(&body, &principal, &access.mapping) {
+        Ok(approval) => approval,
+        Err(err) => {
+            audit_success(
+                request_id,
+                &principal,
+                &access.mapping,
+                &body,
+                &decision,
+                forgejo_status,
+            );
+            return merge_succeeded_without_record(request_id, &err);
         }
     };
     audit_success(
@@ -3854,6 +3956,166 @@ async fn merge_pull_request_response(
         "merge_pull_request",
         result.get("merge").and_then(|merge| merge.get("readback")),
     );
+    merge_success_response(
+        request_id,
+        &state,
+        principal,
+        body,
+        &decision,
+        &access.mapping,
+        result,
+        "approval consumed and pull request merged by Forgejo",
+    )
+}
+
+/// A merge refusal is definitive only when Forgejo answered with a client
+/// error or rejected the request before dispatch. Transport failures and 5xx
+/// responses leave the outcome unknown.
+fn merge_error_has_unknown_outcome(err: &ForgejoError) -> bool {
+    match err {
+        ForgejoError::Api { status, .. } => status.is_server_error(),
+        ForgejoError::Request(_) => true,
+        ForgejoError::MergeReadbackFailed { .. } => true,
+        _ => false,
+    }
+}
+
+fn forgejo_error_status(err: &ForgejoError) -> StatusCode {
+    match err {
+        ForgejoError::Api { status, .. } | ForgejoError::PullRequestRejected { status, .. } => {
+            StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY)
+        }
+        _ => StatusCode::BAD_GATEWAY,
+    }
+}
+
+fn forgejo_status_of_merge_error(err: &ForgejoError) -> u16 {
+    match err {
+        ForgejoError::Api { status, .. } | ForgejoError::PullRequestRejected { status, .. } => {
+            status.as_u16()
+        }
+        _ => StatusCode::BAD_GATEWAY.as_u16(),
+    }
+}
+
+/// An empty upstream error body is indistinguishable from a policy refusal, a
+/// conflict and a permission failure. Read the target state so the caller gets
+/// a definite reason without spending the approval on a guess.
+async fn resolve_merge_refusal_reason(
+    access: &ForgejoAccess,
+    target: &NumberedTarget,
+    err: &ForgejoError,
+) -> String {
+    let ForgejoError::Api { status, body } = err else {
+        return err.to_string();
+    };
+    if !body.trim().is_empty() {
+        return err.to_string();
+    }
+    let state = match access
+        .forgejo
+        .pull_request_readback(&access.token, target)
+        .await
+    {
+        Ok((readback, _)) if readback.merged == Some(true) => "the pull request is already merged",
+        Ok((readback, _)) => match readback.state.as_deref() {
+            Some("open") => "the pull request is still open and not merged",
+            Some(_) => "the pull request is not open and not merged",
+            None => "the pull request state is unknown but no merge is recorded",
+        },
+        Err(_) => "the pull request state could not be read back",
+    };
+    format!("Forgejo returned {status} with an empty message; {state}")
+}
+
+fn merge_failed_after_claim(
+    request_id: Uuid,
+    prefix: &str,
+    reason: String,
+    status: StatusCode,
+    released: Result<ApprovalValidation, ApprovalError>,
+) -> axum::response::Response {
+    let release_note = match released {
+        Ok(_) => {
+            "the approval was not consumed and may be retried with the same record".to_string()
+        }
+        Err(err) => {
+            format!("the approval could not be released and may require a new record: {err}")
+        }
+    };
+    error_response(
+        status,
+        request_id,
+        &format!("{prefix}: {reason}; {release_note}"),
+    )
+}
+
+fn merge_already_merged_response(
+    request_id: Uuid,
+    target: &NumberedTarget,
+    released: Result<ApprovalValidation, ApprovalError>,
+) -> axum::response::Response {
+    let release_note = match released {
+        Ok(_) => "the approval was not consumed".to_string(),
+        Err(err) => {
+            format!("the approval could not be released and may require a new record: {err}")
+        }
+    };
+    error_response(
+        StatusCode::CONFLICT,
+        request_id,
+        &format!(
+            "pull request {}/{}#{} is already merged; no merge was executed and {release_note}",
+            target.repository.owner, target.repository.repo, target.number
+        ),
+    )
+}
+
+fn merge_outcome_unknown_response(
+    request_id: Uuid,
+    err: &ForgejoError,
+    recorded: Result<ApprovalValidation, ApprovalError>,
+) -> axum::response::Response {
+    let record_note = match recorded {
+        Ok(_) => "the approval was not consumed and one retry is allowed against the same payload"
+            .to_string(),
+        Err(err) => {
+            format!("the approval could not be recorded and a new record may be required: {err}")
+        }
+    };
+    error_response(
+        StatusCode::BAD_GATEWAY,
+        request_id,
+        &format!(
+            "Forgejo pull-request merge outcome is unknown: {err}; no merge is confirmed; {record_note}"
+        ),
+    )
+}
+
+fn merge_succeeded_without_record(
+    request_id: Uuid,
+    err: &ApprovalError,
+) -> axum::response::Response {
+    error_response(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        request_id,
+        &format!(
+            "the pull request operation completed but the approval record could not be finalized: {err}; do not retry until the record is reconciled"
+        ),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn merge_success_response(
+    request_id: Uuid,
+    state: &AppState,
+    principal: identity::Principal,
+    body: McpProbeRequest,
+    decision: &policy::PolicyDecision,
+    mapping: &PrincipalMapping,
+    result: serde_json::Value,
+    reason: &str,
+) -> axum::response::Response {
     (
         StatusCode::OK,
         Json(McpResponse {
@@ -3861,12 +4123,12 @@ async fn merge_pull_request_response(
             subject: principal.subject,
             oauth_client: principal.oauth_client,
             preferred_username: principal.preferred_username,
-            forgejo_login: Some(access.mapping.forgejo_login.clone()),
-            forgejo_user_id: access.mapping.forgejo_user_id,
-            trusted_delegation_headers: state.trusted_headers.delegated_headers(&access.mapping),
+            forgejo_login: Some(mapping.forgejo_login.clone()),
+            forgejo_user_id: mapping.forgejo_user_id,
+            trusted_delegation_headers: state.trusted_headers.delegated_headers(mapping),
             operation: body.operation.clone(),
             allowed: true,
-            reason: "approval consumed and pull request merged by Forgejo".to_string(),
+            reason: reason.to_string(),
             required_scope: decision.required_scope.to_string(),
             approval_required: true,
             target: body.target,
@@ -7040,8 +7302,9 @@ mod tests {
     use identity::Principal;
     use policy::OperationRegistry;
     use std::collections::BTreeSet;
-    use std::io::{BufRead, BufReader, ErrorKind, Write};
+    use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
     use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
     use uuid::Uuid;
@@ -9303,5 +9566,366 @@ mod tests {
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].decision, audit::AuditDecision::DownstreamFailure);
         assert_eq!(records[0].response_bytes, 0);
+    }
+
+    #[derive(Clone, Copy)]
+    enum MergeResponse {
+        RefuseFirst,
+        RefuseEmptyFirst,
+        ErrorFirst,
+        AlreadyMerged,
+    }
+
+    struct MergeMock {
+        address: std::net::SocketAddr,
+        stop: Arc<AtomicBool>,
+        merge_attempts: Arc<AtomicUsize>,
+    }
+
+    impl MergeMock {
+        fn spawn(response: MergeResponse) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let address = listener.local_addr().unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let thread_stop = Arc::clone(&stop);
+            let merge_attempts = Arc::new(AtomicUsize::new(0));
+            let thread_attempts = Arc::clone(&merge_attempts);
+            std::thread::spawn(move || {
+                let merged = Arc::new(AtomicBool::new(matches!(
+                    response,
+                    MergeResponse::AlreadyMerged
+                )));
+                while !thread_stop.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = handle_merge_mock_request(
+                                &mut stream,
+                                response,
+                                &merged,
+                                &thread_attempts,
+                            );
+                        }
+                        Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                address,
+                stop,
+                merge_attempts,
+            }
+        }
+    }
+
+    impl Drop for MergeMock {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+        }
+    }
+
+    const MOCK_REPOSITORY: &str = "/api/v1/repos/Rawholding/example";
+    const MOCK_HEAD_SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    fn handle_merge_mock_request(
+        stream: &mut std::net::TcpStream,
+        response: MergeResponse,
+        merged: &AtomicBool,
+        merge_attempts: &AtomicUsize,
+    ) -> std::io::Result<()> {
+        let mut reader = BufReader::new(stream.try_clone()?);
+        let mut request_line = String::new();
+        reader.read_line(&mut request_line)?;
+        let mut content_length = 0usize;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line)?;
+            if line == "\r\n" || line.is_empty() {
+                break;
+            }
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                content_length = value.trim().parse().unwrap_or(0);
+            }
+        }
+        if content_length > 0 {
+            let mut body = vec![0u8; content_length];
+            reader.read_exact(&mut body)?;
+        }
+        let mut parts = request_line.split_whitespace();
+        let method = parts.next().unwrap_or_default();
+        let path = parts
+            .next()
+            .unwrap_or_default()
+            .split('?')
+            .next()
+            .unwrap_or_default();
+        let (status, body) = merge_mock_response(method, path, response, merged, merge_attempts);
+        write!(
+            stream,
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )?;
+        stream.flush()
+    }
+
+    fn merge_mock_response(
+        method: &str,
+        path: &str,
+        response: MergeResponse,
+        merged: &AtomicBool,
+        merge_attempts: &AtomicUsize,
+    ) -> (&'static str, String) {
+        let pull_path = format!("{MOCK_REPOSITORY}/pulls/7");
+        if method == "GET" && path == pull_path {
+            let is_merged = merged.load(Ordering::Relaxed);
+            let body = serde_json::json!({
+                "number": 7,
+                "title": "Approval refusal regression",
+                "state": if is_merged { "closed" } else { "open" },
+                "merged": is_merged,
+                "merge_commit_sha": is_merged.then_some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+                "url": "https://forgejo.invalid/Rawholding/example/pulls/7",
+                "html_url": "https://forgejo.invalid/Rawholding/example/pulls/7",
+                "head": {"ref": "feature", "sha": MOCK_HEAD_SHA},
+                "base": {"ref": "main"}
+            });
+            return ("200 OK", body.to_string());
+        }
+        if method == "GET" && path.starts_with(&format!("{MOCK_REPOSITORY}/branches/")) {
+            let name = path.rsplit('/').next().unwrap_or("main");
+            return ("200 OK", serde_json::json!({"name": name}).to_string());
+        }
+        if method == "GET"
+            && path.starts_with(&format!("{MOCK_REPOSITORY}/commits/"))
+            && path.ends_with("/status")
+        {
+            return ("404 Not Found", "{}".to_string());
+        }
+        if method == "GET" && path == format!("{pull_path}/commits") {
+            return (
+                "200 OK",
+                serde_json::json!([{"sha": MOCK_HEAD_SHA}]).to_string(),
+            );
+        }
+        if method == "GET" && path == format!("{pull_path}/files") {
+            return ("200 OK", "[]".to_string());
+        }
+        if method == "POST" && path == format!("{pull_path}/merge") {
+            let attempt = merge_attempts.fetch_add(1, Ordering::SeqCst);
+            match response {
+                MergeResponse::RefuseFirst if attempt == 0 => {
+                    return (
+                        "403 Forbidden",
+                        serde_json::json!({
+                            "message": "not allowed to merge [reason: Does not have enough approvals]"
+                        })
+                        .to_string(),
+                    );
+                }
+                MergeResponse::RefuseEmptyFirst if attempt == 0 => {
+                    return ("403 Forbidden", String::new());
+                }
+                MergeResponse::ErrorFirst if attempt == 0 => {
+                    return ("502 Bad Gateway", String::new());
+                }
+                _ => {}
+            }
+            merged.store(true, Ordering::Relaxed);
+            return (
+                "200 OK",
+                serde_json::json!({"merged": true, "message": "merged"}).to_string(),
+            );
+        }
+        ("404 Not Found", "{}".to_string())
+    }
+
+    fn merge_regression_state(mock: &MergeMock, approval_path: &std::path::Path) -> AppState {
+        let boundary = RecordingForgejoBoundary::bind();
+        let mut state = review_test_state(&boundary);
+        state.forgejo = Some(
+            ForgejoClient::with_timeouts(
+                format!("http://{}", mock.address),
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+            )
+            .unwrap(),
+        );
+        state.approval_store = Some(ApprovalStore::new(approval_path.to_path_buf(), 60));
+        state
+    }
+
+    fn latest_approval_status(path: &std::path::Path) -> String {
+        let content = std::fs::read_to_string(path).unwrap();
+        let last = content
+            .lines()
+            .rfind(|line| !line.trim().is_empty())
+            .unwrap();
+        let record: serde_json::Value = serde_json::from_str(last).unwrap();
+        record["status"].as_str().unwrap().to_string()
+    }
+
+    async fn issue_merge_approval(state: AppState, body: &str) -> String {
+        let approver = Principal {
+            issuer: TEST_ISSUER.to_string(),
+            subject: TEST_SUBJECT.to_string(),
+            oauth_client: Some("approval-test".to_string()),
+            scopes: BTreeSet::from([policy::APPROVAL_GRANT_SCOPE.to_string()]),
+            preferred_username: Some("review-agent".to_string()),
+        };
+        let request = McpProbeRequest {
+            operation: "create_approval".to_string(),
+            requested_operation: Some("merge_pull_request".to_string()),
+            target: Some("Rawholding/example#7".to_string()),
+            query: None,
+            limit: None,
+            cursor: None,
+            state: None,
+            body: Some(body.to_string()),
+            approval_id: None,
+            dry_run: false,
+            unknown_fields: Default::default(),
+        };
+        let decision =
+            policy_decision_for_request(&state.registry, &request, &approver.scopes).unwrap();
+        let response = create_approval_response(Uuid::now_v7(), state, approver, request, decision);
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 1_048_576).await.unwrap();
+        let payload = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap();
+        payload["result"]["approval_id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    async fn execute_merge_with_approval(
+        state: AppState,
+        approval_id: &str,
+        body: &str,
+    ) -> (StatusCode, serde_json::Value) {
+        let executor = Principal {
+            issuer: TEST_ISSUER.to_string(),
+            subject: "merge-executor".to_string(),
+            oauth_client: Some("merge-test".to_string()),
+            scopes: BTreeSet::from(["forgejo:pr:merge".to_string()]),
+            preferred_username: Some("merge-executor".to_string()),
+        };
+        let request = McpProbeRequest {
+            operation: "merge_pull_request".to_string(),
+            requested_operation: None,
+            target: Some("Rawholding/example#7".to_string()),
+            query: None,
+            limit: None,
+            cursor: None,
+            state: None,
+            body: Some(body.to_string()),
+            approval_id: Some(approval_id.to_string()),
+            dry_run: false,
+            unknown_fields: Default::default(),
+        };
+        let response =
+            execute_mcp_operation_for_principal(Uuid::now_v7(), state, executor, request).await;
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 1_048_576).await.unwrap();
+        let payload = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap();
+        (status, payload)
+    }
+
+    #[tokio::test]
+    async fn a_refused_merge_does_not_consume_the_approval_and_the_same_record_merges() {
+        let mock = MergeMock::spawn(MergeResponse::RefuseFirst);
+        let approval_path =
+            std::env::temp_dir().join(format!("merge-refusal-{}.jsonl", Uuid::now_v7()));
+        let state = merge_regression_state(&mock, &approval_path);
+        let body = format!(r#"{{"head_commit_id":"{MOCK_HEAD_SHA}","method":"merge"}}"#);
+        let approval_id = issue_merge_approval(state.clone(), &body).await;
+
+        let (status, refusal) =
+            execute_merge_with_approval(state.clone(), &approval_id, &body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let message = refusal["error"].as_str().unwrap();
+        assert!(message.contains("not allowed to merge"), "{message}");
+        assert!(message.contains("not consumed"), "{message}");
+        assert_eq!(latest_approval_status(&approval_path), "approved");
+
+        let (status, merged) =
+            execute_merge_with_approval(state.clone(), &approval_id, &body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(merged["result"]["approval"]["approval_id"], approval_id);
+        assert_eq!(latest_approval_status(&approval_path), "consumed");
+
+        let (status, replay) = execute_merge_with_approval(state, &approval_id, &body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(
+            replay["error"]
+                .as_str()
+                .unwrap()
+                .contains("already been consumed"),
+            "{replay}"
+        );
+        assert_eq!(mock.merge_attempts.load(Ordering::SeqCst), 2);
+        let _ = std::fs::remove_file(&approval_path);
+    }
+
+    #[tokio::test]
+    async fn an_already_merged_pull_request_does_not_consume_the_approval() {
+        let mock = MergeMock::spawn(MergeResponse::AlreadyMerged);
+        let approval_path =
+            std::env::temp_dir().join(format!("merge-already-{}.jsonl", Uuid::now_v7()));
+        let state = merge_regression_state(&mock, &approval_path);
+        let body = format!(r#"{{"head_commit_id":"{MOCK_HEAD_SHA}","method":"merge"}}"#);
+        let approval_id = issue_merge_approval(state.clone(), &body).await;
+
+        let (status, response) = execute_merge_with_approval(state, &approval_id, &body).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let message = response["error"].as_str().unwrap();
+        assert!(message.contains("already merged"), "{message}");
+        assert!(message.contains("not consumed"), "{message}");
+        assert_eq!(latest_approval_status(&approval_path), "approved");
+        assert_eq!(mock.merge_attempts.load(Ordering::SeqCst), 0);
+        let _ = std::fs::remove_file(&approval_path);
+    }
+
+    #[tokio::test]
+    async fn an_empty_merge_error_is_resolved_from_the_pull_request_state() {
+        let mock = MergeMock::spawn(MergeResponse::RefuseEmptyFirst);
+        let approval_path =
+            std::env::temp_dir().join(format!("merge-empty-{}.jsonl", Uuid::now_v7()));
+        let state = merge_regression_state(&mock, &approval_path);
+        let body = format!(r#"{{"head_commit_id":"{MOCK_HEAD_SHA}","method":"merge"}}"#);
+        let approval_id = issue_merge_approval(state.clone(), &body).await;
+
+        let (status, response) = execute_merge_with_approval(state, &approval_id, &body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let message = response["error"].as_str().unwrap();
+        assert!(message.contains("empty message"), "{message}");
+        assert!(message.contains("still open and not merged"), "{message}");
+        assert!(message.contains("not consumed"), "{message}");
+        assert_eq!(latest_approval_status(&approval_path), "approved");
+        let _ = std::fs::remove_file(&approval_path);
+    }
+
+    #[tokio::test]
+    async fn an_uncertain_merge_outcome_allows_exactly_one_retry_on_the_same_record() {
+        let mock = MergeMock::spawn(MergeResponse::ErrorFirst);
+        let approval_path =
+            std::env::temp_dir().join(format!("merge-unknown-{}.jsonl", Uuid::now_v7()));
+        let state = merge_regression_state(&mock, &approval_path);
+        let body = format!(r#"{{"head_commit_id":"{MOCK_HEAD_SHA}","method":"merge"}}"#);
+        let approval_id = issue_merge_approval(state.clone(), &body).await;
+
+        let (status, unknown) =
+            execute_merge_with_approval(state.clone(), &approval_id, &body).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        let message = unknown["error"].as_str().unwrap();
+        assert!(message.contains("outcome is unknown"), "{message}");
+        assert_eq!(latest_approval_status(&approval_path), "attempted");
+
+        let (status, merged) = execute_merge_with_approval(state, &approval_id, &body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(merged["result"]["approval"]["approval_id"], approval_id);
+        assert_eq!(latest_approval_status(&approval_path), "consumed");
     }
 }
