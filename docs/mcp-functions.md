@@ -257,7 +257,9 @@ Resource summaries include `resource_uri` values. Current forms are:
 | `delete_branch` | `forgejo:pr:write` | Destructive | No | Deletes one non-default feature branch through mapped identity and Forgejo ACLs. |
 | `update_branch_protection` | `forgejo:org:admin` | Write mutating | Yes | Sets required reviews and optional enabled CI/admin protection; explicit safe `main` creation is supported. Every requested setting is verified. |
 | `update_repository` | `forgejo:org:admin` | Write mutating | Yes | Updates only the documented bounded repository fields. |
+| `create_organization_team` | `forgejo:org:admin` | Write mutating | Yes | Creates one organization team with explicit unit permissions after independent exact-payload approval. |
 | `list_repository_issues` | `forgejo:issue:read` | Read private | No | Lists bounded issue summaries for `owner/repository`. |
+| `list_issue_comments` | `forgejo:issue:read` | Read private | No | Lists one bounded conversation page for an issue or pull request, with author, timestamps, and an explicit body-truncation marker. |
 | `create_issue` | `forgejo:issue:write` | Write additive | No | Creates a bounded Forgejo issue for `owner/repository`. |
 | `create_issue_comment` | `forgejo:issue:write` | Write additive | No | Creates an issue or pull-request conversation comment for `owner/repository#number`. |
 | `update_issue_state` | `forgejo:issue:write` | Write mutating | Yes | Opens or closes one issue for `owner/repository#number` with optional `title`/`labels` after single-use, different-principal approval. `dry_run=true` previews without an approval. |
@@ -265,6 +267,12 @@ Resource summaries include `resource_uri` values. Current forms are:
 | `create_pull_request` | `forgejo:pr:write` | Write mutating | No | Creates a pull request for `owner/repository`. Configured repository queues require atomic admission and return a receipt. Optional reviewer requests run after PR creation and are reported separately; a reviewer matching the mapped creating identity is refused before creation, and an ACL-refused inline request names the missing repository Write role. |
 | `update_pull_request` | `forgejo:pr:write` | Write mutating | No | Updates supported PR fields through mapped identity and Forgejo ACLs. |
 | `request_reviewers` | `forgejo:pr:write` | Write mutating | No | Reads the live PR author first, refuses a reviewer equal to the author, and fails closed when the author is unavailable. An ACL refusal names the mapped identity's missing repository Write role instead of Forgejo's generic message. Requests at most 50 user/team reviewers. |
+| `update_issue_state` | `forgejo:issue:write` | Write mutating | Yes | Opens or closes one issue for `owner/repository#number` with optional `title`/`labels` after single-use, different-principal approval. Closing an issue authored by the caller with exactly `{"state":"closed"}` is the one exemption. `dry_run=true` previews without an approval. |
+| `list_pull_requests` | `forgejo:pr:read` | Read private | No | Lists bounded pull-request summaries for `owner/repository`. |
+| `create_pull_request` | `forgejo:pr:write` | Write mutating | No | Creates a pull request for `owner/repository`. Configured repository queues require atomic admission and return a receipt. Optional reviewer requests run after PR creation and are reported separately. |
+| `update_pull_request` | `forgejo:pr:write` | Write mutating | No | Updates supported PR fields through mapped identity and Forgejo ACLs. `draft` sets draft state through the configured work-in-progress title prefix and is verified on readback. |
+| `update_pull_request_branch` | `forgejo:pr:merge` | Write mutating | Yes | Rebases or merges the current base into one same-repository open PR head after exact-payload, different-principal approval binding `style`, `head_commit_id`, and `base_commit_id`. Refuses default-branch heads, cross-repository/fork heads, and revisions that moved after approval. |
+| `request_reviewers` | `forgejo:pr:write` | Write mutating | No | Requests at most 50 user/team reviewers. |
 | `list_pull_request_reviews` | `forgejo:pr:read` | Read private | No | Lists bounded review summaries for `owner/repository#number`. |
 | `submit_pull_request_review` | State-specific: provisioned `forgejo:pr:write` for `COMMENT`/`REQUEST_CHANGES`; `forgejo:approval:grant` for `APPROVED` | Write mutating | No | Submits one evidence-backed review as the mapped Forgejo reviewer. Missing `state` defaults to `COMMENT`. |
 | `get_pull_request_diff` | `forgejo:pr:read` | Read private | No | Reads pull-request metadata, bounded changed-file summaries, and diff text for `owner/repository#number`. `limit` caps returned changed files at the server maximum; `FORGEJO_MCPD_MAX_DIFF_BYTES` caps diff text. |
@@ -340,6 +348,20 @@ Log reads require complete HTTP 200 plaintext, valid UTF-8, and configured input
 ```
 
 `list_pull_request_reviews` returns full `body`, login-string `user`, `id`, upstream `state`, exact `commit_id`, and `dismissed`, `stale`, and `official` observations. Missing fields remain null, not invented evidence. `COMMENT` is not a PASS verdict or protected-branch approval; consumers must validate explicit evidence and an independent reviewer for the current revision. Oversized input pages fail, and `next_cursor` means more reviews remain. Review and diff operations share one configured deadline across upstream requests and report safe request-ID phase diagnostics.
+
+### Issue and pull-request conversation comments
+
+`list_issue_comments` accepts one `owner/repository#number` issue or pull-request target plus `limit` and an optional `cursor`. Forgejo stores pull-request conversation comments on the issue comment endpoint, so one operation covers both conversations. Each item returns `id`, `author`, `body`, `body_bytes`, `body_truncated`, `created_at`, `updated_at`, and `html_url`; the page returns `limit` and `next_cursor`. A comment body is capped at 16 KiB with an explicit truncation marker, and the complete upstream thread document is capped at 1 MiB, so an oversized thread fails instead of returning a partial document. `next_cursor` means more comments remain in the bounded page window. Inline review bodies remain a separate review observation through `list_pull_request_reviews`.
+
+```json
+{"operation":"list_issue_comments","target":"GetOpir/forgejo-keycloak-rust-mcp#1","limit":25}
+```
+
+`update_pull_request` accepts `draft` and an optional `draft_prefix`. Forgejo 17.0.1 has no draft column; the draft state is computed from a configurable work-in-progress title prefix. The gateway reads the current pull request, adds the prefix to mark a draft or strips it to mark it ready, sends the resulting `title` through the ordinary update, and refuses success unless the returned `draft` value matches the request. Defaults are `WIP:` and `[WIP]`; an instance with a different configured prefix passes it as `draft_prefix`. A draft whose title has no recognized prefix is refused with actionable guidance instead of being reported as cleared. Omitting `draft` leaves the existing title and draft behavior unchanged.
+
+```json
+{"operation":"update_pull_request","target":"GetOpir/forgejo-keycloak-rust-mcp#1","body":"{\"draft\":false}"}
+```
 
 Examples:
 
@@ -559,6 +581,22 @@ Every other generated `EditIssueOption` field stays disabled. `dry_run: true`
 returns the parsed target and the normalized state without an approval and
 without calling Forgejo.
 
+### Closing an issue you authored
+
+One narrow ownership exemption exists: a mapped principal may close an issue it
+authored with exactly `{"state":"closed"}` and no `approval_id`. The gateway
+reads the issue author from Forgejo (`GET /repos/{owner}/{repo}/issues/{index}`)
+before the approval gate and compares it to the caller's mapped Forgejo login.
+The edit is still subject to Forgejo's own repository ACL, and the returned
+state is still verified.
+
+The exemption never broadens. A reopen, a title, a label, an issue with a
+different author, and an unreadable or failed author read all keep the
+single-use, different-principal approval. The author read is bounded and
+non-mutating; a failure keeps the gate instead of assuming ownership.
+`merge_pull_request` is unchanged. `dry_run: true` does not call Forgejo, so it
+reports the static approval flag and not the ownership outcome.
+
 ```json
 {
   "operation": "create_approval",
@@ -687,6 +725,72 @@ Preview release creation without mutating Forgejo:
 
 Release options are JSON in the `body` field. Required field is `tag_name`. Optional fields are `target_commitish`, `name`, `body`, `draft`, `prerelease`, and `hide_archive_links`.
 
+## Governed pull-request branch update
+
+`update_pull_request_branch` closes the gap measured in issue #54: a pull
+request that is green but no longer mergeable because `main` moved can be
+rebased or updated through the governed gateway instead of a raw
+`git push --force-with-lease` as the worker's own identity.
+
+The target is `owner/repository#number`. The required JSON body is:
+
+```json
+{
+  "style": "rebase",
+  "head_commit_id": "0123456789abcdef0123456789abcdef01234567",
+  "base_commit_id": "89abcdef0123456789abcdef0123456789abcdef"
+}
+```
+
+`style` is `rebase` (rebase the approved head onto the current base) or
+`merge` (create a merge commit on the head that merges the current base into
+it). `head_commit_id` and `base_commit_id` are the exact full 40- or 64-hex
+commit IDs the approver reviewed. The operation requires
+`forgejo:pr:merge` and a single-use approval from a different mapped
+principal, bound to the exact operation, target, and body:
+
+```json
+{
+  "operation": "create_approval",
+  "requested_operation": "update_pull_request_branch",
+  "target": "example/project#42",
+  "body": "{\"style\":\"rebase\",\"head_commit_id\":\"0123456789abcdef0123456789abcdef01234567\",\"base_commit_id\":\"89abcdef0123456789abcdef0123456789abcdef\"}"
+}
+```
+
+Before any Forgejo mutation the gateway reads the pull request and repository
+metadata and fails closed when:
+
+- the pull request is not open and unmerged;
+- the head or base repository id differs from the target repository
+  (fork/cross-repository heads are refused);
+- the head branch is the repository default branch, so this operation can
+  never move `main` or another protected default branch;
+- the live head or base commit differs from the approved commit, so a head
+  that moved after review is never rewritten.
+
+A `409` from Forgejo (rebase/merge conflict, stale base) is returned as-is
+after consuming the approval; the caller must re-review and mint a fresh
+approval for the new revisions. A `403` from Forgejo means the mapped
+principal lacks push permission on the head branch and is returned as-is;
+no agent credential outside the mapped identity is used.
+
+On success the gateway returns the pre-update head/base, the `style`, whether
+the head moved, whether the update was a no-op because the approved head
+already contained the approved base, and the full post-update readback. The
+gateway never invents a new commit ID: Forgejo computes the rebased or merge
+commit. An arbitrary target commit therefore cannot be supplied, because
+Forgejo exposes no ref-update endpoint. Conflicts must still be resolved by
+new commits on the head branch; this operation does not bypass review.
+
+`dry_run=true` validates the exact body and returns the preview without
+requiring an approval or calling Forgejo.
+
+Agents must use this operation instead of pushing a reviewed head with their
+own credential. The gateway cannot block an out-of-band `git push` at the
+network layer, so that remains an operational policy rather than a gateway
+enforcement guarantee.
+
 ## CLI Wrapper
 
 `forgejo-mcpctl` wraps the curated MCP calls for agents and operators. It reads a bearer token from an environment variable and posts to `/mcp`.
@@ -718,6 +822,7 @@ forgejo-mcpctl api-coverage --filter semantic_overlay --limit 25
 forgejo-mcpctl api-coverage --filter destructive --query repo --limit 25
 forgejo-mcpctl create-release GetOpir/forgejo-keycloak-rust-mcp --tag-name v0.10.0 --name v0.10.0 --dry-run
 forgejo-mcpctl merge-pull-request GetOpir/forgejo-keycloak-rust-mcp#12 --method squash --dry-run
+forgejo-mcpctl update-pull-request-branch GetOpir/forgejo-keycloak-rust-mcp#12 --style rebase --head-commit-id 0123456789abcdef0123456789abcdef01234567 --base-commit-id 89abcdef0123456789abcdef0123456789abcdef --dry-run
 forgejo-mcpctl create-approval merge_pull_request GetOpir/forgejo-keycloak-rust-mcp#12 --body '{"method":"squash"}'
 ```
 

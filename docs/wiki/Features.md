@@ -2,6 +2,7 @@
 
 The completed `1.x` line is the compatibility line for Forgejo versions before
 `16.0.0`. Release `4.8.1` supports stable Forgejo `16.0.x` and `17.0.x` from `17.0.1`, with final MCP
+`16.0.0`. Release `4.10.0` supports stable Forgejo `16.0.x` and `17.0.x` from `17.0.1`, with final MCP
 `2026-07-28`; the historical `2.x` line introduced one reviewed semantic
 operation per minor release. See the
 [Forgejo 16 Release Plan](Forgejo-16-Release-Plan.md).
@@ -59,6 +60,7 @@ listening and exposes the required and verified versions in `/health`.
 - `create_release`
 - `upload_release_asset`
 - `merge_pull_request`
+- `update_pull_request_branch`
 
 Pull-request reviewers use the provisioned `forgejo:pr:write` for `COMMENT` and
 `REQUEST_CHANGES`. Only an `APPROVED` verdict requires
@@ -70,6 +72,12 @@ Pull-request reviewers use the provisioned `forgejo:pr:write` for `COMMENT` and
 Approval records are file-backed, short-lived, exact-payload-bound, single-use,
 and require different mapped principals for approval and execution.
 An omitted or empty body is the canonical empty JSON object `{}`; every non-empty body remains byte-exact.
+
+One issue-state exemption exists: a mapped principal may close an issue it
+authored with exactly `{"state":"closed"}` and no `approval_id`. The gateway
+reads the author from Forgejo and fails closed to the approval gate when the
+author is unreadable. Reopen, retitle, relabel, another author's issue, and
+`merge_pull_request` keep independent exact-payload approval.
 
 Executable high-risk tools in `1.2.1`:
 
