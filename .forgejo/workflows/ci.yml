@@ -63,6 +63,8 @@ jobs:
         run: gitleaks git --redact --no-banner .
       - name: Validate artifact finalization proxy routing
         run: python3 tools/test_nginx_forgejo_locations.py -v
+      - name: Validate dependency-update workflow
+        run: python3 tools/test_dependency_updates_workflow.py -v
       - name: Verify pinned Forgejo CAS source adaptation
         env:
           FORGEJO_ORIGIN: ${{ forgejo.server_url }}
