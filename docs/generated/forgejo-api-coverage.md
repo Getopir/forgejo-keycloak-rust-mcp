@@ -7,8 +7,8 @@ Generated from the pinned Forgejo Swagger document.
 - SHA-256: `dc84d216e852f0eed59b29db80e0bcebd91e7b127d62ba31ebd0ed9432a60bc3`
 - Refresh review: `docs/generated/forgejo-api-coverage-review-17.0.1.md`
 - Total operations: `512`
-- Semantic overlay operations: `47`
-- Disabled metadata-only operations: `465`
+- Semantic overlay operations: `48`
+- Disabled metadata-only operations: `464`
 - Approval-required operations: `284`
 - Destructive operations: `75`
 - Admin operations: `51`
@@ -92,6 +92,7 @@ scope, risk class, output limit, and approval policy.
 | `list_pull_request_reviews` | `GET` | `/repos/{owner}/{repo}/pulls/{index}/reviews` | `repoListPullReviews` | `read_private` | `no` |
 | `submit_pull_request_review` | `POST` | `/repos/{owner}/{repo}/pulls/{index}/reviews` | `repoCreatePullReview` | `write_mutating` | `yes` |
 | `submit_pull_request_review` | `POST` | `/repos/{owner}/{repo}/pulls/{index}/reviews/{id}` | `repoSubmitPullReview` | `write_mutating` | `yes` |
+| `update_pull_request_branch` | `POST` | `/repos/{owner}/{repo}/pulls/{index}/update` | `repoUpdatePullRequest` | `write_mutating` | `yes` |
 | `list_releases` | `GET` | `/repos/{owner}/{repo}/releases` | `repoListReleases` | `read_private` | `no` |
 | `create_release` | `POST` | `/repos/{owner}/{repo}/releases` | `repoCreateRelease` | `write_mutating` | `yes` |
 | `upload_release_asset` | `POST` | `/repos/{owner}/{repo}/releases/{id}/assets` | `repoCreateReleaseAttachment` | `write_mutating` | `yes` |

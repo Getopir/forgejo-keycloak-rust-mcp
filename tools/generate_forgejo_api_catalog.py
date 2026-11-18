@@ -42,6 +42,7 @@ SEMANTIC_OVERLAY = {
     ("GET", "/repos/{owner}/{repo}/pulls"): "list_pull_requests",
     ("POST", "/repos/{owner}/{repo}/pulls"): "create_pull_request",
     ("PATCH", "/repos/{owner}/{repo}/pulls/{index}"): "update_pull_request",
+    ("POST", "/repos/{owner}/{repo}/pulls/{index}/update"): "update_pull_request_branch",
     ("POST", "/repos/{owner}/{repo}/pulls/{index}/requested_reviewers"): "request_reviewers",
     ("GET", "/repos/{owner}/{repo}/pulls/{index}/reviews"): "list_pull_request_reviews",
     ("POST", "/repos/{owner}/{repo}/pulls/{index}/reviews"): "submit_pull_request_review",

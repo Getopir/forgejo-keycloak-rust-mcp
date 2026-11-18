@@ -439,6 +439,8 @@ pub struct Page<T> {
 
 #[derive(Debug, Clone, Deserialize)]
 struct ForgejoRepository {
+    #[serde(default)]
+    id: Option<i64>,
     full_name: String,
     name: String,
     owner: ForgejoOwner,
@@ -481,6 +483,7 @@ pub struct ForgejoPermissions {
 #[derive(Debug, Clone, Serialize)]
 pub struct RepositoryMetadata {
     pub resource_uri: String,
+    pub id: Option<i64>,
     pub full_name: String,
     pub owner: String,
     pub name: String,
@@ -721,6 +724,8 @@ struct ForgejoPullRequestBranch {
     sha: Option<String>,
     #[serde(default)]
     label: Option<String>,
+    #[serde(default)]
+    repo_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -729,6 +734,7 @@ pub struct PullRequestBranchSummary {
     pub ref_name: Option<String>,
     pub sha: Option<String>,
     pub label: Option<String>,
+    pub repo_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1280,6 +1286,79 @@ pub struct MergePullRequestResult {
     pub readback: PullRequestReadback,
 }
 
+pub const PULL_REQUEST_BRANCH_UPDATE_STYLES: [&str; 2] = ["rebase", "merge"];
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdatePullRequestBranchOptions {
+    pub style: String,
+    /// Exact current PR head the approver reviewed. The update is refused if the
+    /// live head has moved since the approval.
+    pub head_commit_id: String,
+    /// Exact current PR base commit the approver reviewed. The update is refused
+    /// if the base has moved since the approval.
+    pub base_commit_id: String,
+}
+
+impl UpdatePullRequestBranchOptions {
+    pub fn from_body(body: Option<&str>) -> Result<Self, ForgejoError> {
+        let Some(body) = body else {
+            return Err(ForgejoError::InvalidPullRequestBranchUpdate);
+        };
+        serde_json::from_str::<Self>(body)
+            .map_err(|_| ForgejoError::InvalidPullRequestBranchUpdate)
+            .and_then(Self::validate)
+    }
+
+    pub fn validate(mut self) -> Result<Self, ForgejoError> {
+        self.style = self.style.trim().to_ascii_lowercase();
+        if !PULL_REQUEST_BRANCH_UPDATE_STYLES.contains(&self.style.as_str()) {
+            return Err(ForgejoError::InvalidPullRequestBranchUpdate);
+        }
+        self.head_commit_id = normalize_commit_id(&self.head_commit_id)
+            .ok_or(ForgejoError::InvalidPullRequestBranchUpdate)?;
+        self.base_commit_id = normalize_commit_id(&self.base_commit_id)
+            .ok_or(ForgejoError::InvalidPullRequestBranchUpdate)?;
+        Ok(self)
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PullRequestBranchUpdatePreState {
+    pub head_sha: String,
+    pub base_sha: String,
+    pub head_branch: Option<String>,
+    pub base_branch: Option<String>,
+    pub head_repo_id: Option<i64>,
+    pub base_repo_id: Option<i64>,
+    pub default_branch: Option<String>,
+    pub mergeable: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UpdatePullRequestBranchResult {
+    pub resource_uri: String,
+    pub style: String,
+    pub head_commit_id: String,
+    pub base_commit_id: String,
+    /// True when Forgejo created a new head commit. False means the approved
+    /// head already contained the approved base and the update was a no-op.
+    pub head_moved: bool,
+    pub already_up_to_date: bool,
+    pub base_moved_during_update: bool,
+    pub pre_state: PullRequestBranchUpdatePreState,
+    pub readback: PullRequestReadback,
+}
+
+fn normalize_commit_id(value: &str) -> Option<String> {
+    let value = value.trim();
+    let valid_length = value.len() == 40 || value.len() == 64;
+    if !valid_length || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(value.to_ascii_lowercase())
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ForgejoError {
     #[error("repository target must be owner/repository")]
@@ -1423,6 +1502,40 @@ pub enum ForgejoError {
     InvalidMergeOptions,
     #[error("unsupported merge method")]
     UnsupportedMergeMethod,
+    #[error(
+        "pull request branch update body must contain style rebase or merge, an exact head_commit_id, and an exact base_commit_id"
+    )]
+    InvalidPullRequestBranchUpdate,
+    #[error(
+        "pull request #{number} readback did not include the same-repository head and base commits required for a branch update"
+    )]
+    PullRequestBranchUpdateIncomplete { number: u64 },
+    #[error("pull request #{number} must be open and unmerged before its head can be updated")]
+    PullRequestBranchUpdateNotOpen { number: u64 },
+    #[error(
+        "pull request #{number} head repository does not match its base repository; only same-repository pull request heads can be updated"
+    )]
+    PullRequestBranchUpdateCrossRepository { number: u64 },
+    #[error(
+        "pull request #{number} head branch {branch} is the repository default branch and cannot be updated by this operation"
+    )]
+    CannotUpdateDefaultBranch { number: u64, branch: String },
+    #[error(
+        "pull request #{number} head moved: approved {expected}, live {actual}; re-review the new head before updating"
+    )]
+    PullRequestBranchHeadMismatch {
+        number: u64,
+        expected: String,
+        actual: String,
+    },
+    #[error(
+        "pull request #{number} base moved: approved {expected}, live {actual}; re-review the new base before updating"
+    )]
+    PullRequestBranchBaseMismatch {
+        number: u64,
+        expected: String,
+        actual: String,
+    },
     #[error("mapped principal has no Forgejo API token environment variable")]
     MissingTokenEnv,
     #[error("Forgejo API token environment variable is not set")]
@@ -3723,6 +3836,176 @@ impl ForgejoClient {
         ))
     }
 
+    pub async fn update_pull_request_branch(
+        &self,
+        token: &str,
+        target: &NumberedTarget,
+        options: &UpdatePullRequestBranchOptions,
+    ) -> Result<(UpdatePullRequestBranchResult, u16), ForgejoError> {
+        let options = options.clone().validate()?;
+        let (pull, _) = self.get_pull_request(token, target).await?;
+        if pull.state.as_deref() != Some("open") || pull.merged == Some(true) {
+            return Err(ForgejoError::PullRequestBranchUpdateNotOpen {
+                number: target.number,
+            });
+        }
+        let head = pull
+            .head
+            .as_ref()
+            .ok_or(ForgejoError::PullRequestBranchUpdateIncomplete {
+                number: target.number,
+            })?;
+        let base = pull
+            .base
+            .as_ref()
+            .ok_or(ForgejoError::PullRequestBranchUpdateIncomplete {
+                number: target.number,
+            })?;
+        let head_sha = head
+            .sha
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or(ForgejoError::PullRequestBranchUpdateIncomplete {
+                number: target.number,
+            })?;
+        let base_sha = base
+            .sha
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or(ForgejoError::PullRequestBranchUpdateIncomplete {
+                number: target.number,
+            })?;
+        let (repository, _) = self.repository_metadata(token, &target.repository).await?;
+        let repository_id =
+            repository
+                .id
+                .ok_or(ForgejoError::PullRequestBranchUpdateIncomplete {
+                    number: target.number,
+                })?;
+        if head.repo_id != Some(repository_id) || base.repo_id != Some(repository_id) {
+            return Err(ForgejoError::PullRequestBranchUpdateCrossRepository {
+                number: target.number,
+            });
+        }
+        let default_branch = repository
+            .default_branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or(ForgejoError::PullRequestBranchUpdateIncomplete {
+                number: target.number,
+            })?;
+        let head_branch = head
+            .ref_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or(ForgejoError::PullRequestBranchUpdateIncomplete {
+                number: target.number,
+            })?;
+        if head_branch == default_branch {
+            return Err(ForgejoError::CannotUpdateDefaultBranch {
+                number: target.number,
+                branch: head_branch.to_string(),
+            });
+        }
+        if !head_sha.eq_ignore_ascii_case(&options.head_commit_id) {
+            return Err(ForgejoError::PullRequestBranchHeadMismatch {
+                number: target.number,
+                expected: options.head_commit_id.clone(),
+                actual: head_sha.to_ascii_lowercase(),
+            });
+        }
+        if !base_sha.eq_ignore_ascii_case(&options.base_commit_id) {
+            return Err(ForgejoError::PullRequestBranchBaseMismatch {
+                number: target.number,
+                expected: options.base_commit_id.clone(),
+                actual: base_sha.to_ascii_lowercase(),
+            });
+        }
+        let pre_state = PullRequestBranchUpdatePreState {
+            head_sha: head_sha.to_ascii_lowercase(),
+            base_sha: base_sha.to_ascii_lowercase(),
+            head_branch: Some(head_branch.to_string()),
+            base_branch: base
+                .ref_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(ToString::to_string),
+            head_repo_id: head.repo_id,
+            base_repo_id: base.repo_id,
+            default_branch: Some(default_branch.to_string()),
+            mergeable: pull.mergeable,
+        };
+        let url = format!(
+            "{}/api/v1/repos/{}/{}/pulls/{}/update",
+            self.base_url, target.repository.owner, target.repository.repo, target.number
+        );
+        let response = self
+            .http
+            .post(url)
+            .header(reqwest::header::AUTHORIZATION, format!("token {token}"))
+            .query(&[("style", options.style.as_str())])
+            .send()
+            .await
+            .map_err(|err| ForgejoError::Request(err.to_string()))?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            return Err(ForgejoError::Api { status, body });
+        }
+        // Forgejo returns an empty 200. Drain a small bounded body so a proxy
+        // cannot pin the connection on unexpected content.
+        let _ = read_bounded_body(response, 4096).await?;
+        let (readback, _) = self.pull_request_readback(token, target).await?;
+        let post_head = readback
+            .head_sha
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or(ForgejoError::PullRequestBranchUpdateIncomplete {
+                number: target.number,
+            })?
+            .to_ascii_lowercase();
+        let post_base = readback
+            .pull_request
+            .base
+            .as_ref()
+            .and_then(|branch| branch.sha.as_deref())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or(ForgejoError::PullRequestBranchUpdateIncomplete {
+                number: target.number,
+            })?
+            .to_ascii_lowercase();
+        if readback.state.as_deref() != Some("open") || readback.merged == Some(true) {
+            return Err(ForgejoError::PullRequestBranchUpdateNotOpen {
+                number: target.number,
+            });
+        }
+        let head_moved = post_head != options.head_commit_id;
+        Ok((
+            UpdatePullRequestBranchResult {
+                resource_uri: format!(
+                    "forgejo://pull/{}/{}/{}",
+                    target.repository.owner, target.repository.repo, target.number
+                ),
+                style: options.style,
+                head_commit_id: options.head_commit_id,
+                base_commit_id: options.base_commit_id.clone(),
+                head_moved,
+                already_up_to_date: !head_moved,
+                base_moved_during_update: post_base != options.base_commit_id,
+                pre_state,
+                readback,
+            },
+            status.as_u16(),
+        ))
+    }
+
     pub async fn close_stale_pull_request(
         &self,
         token: &str,
@@ -5596,6 +5879,7 @@ impl RepositoryMetadata {
     fn from_repository(value: ForgejoRepository, target: &RepositoryTarget) -> Self {
         Self {
             resource_uri: target.resource_uri(),
+            id: value.id,
             full_name: value.full_name,
             owner: value.owner.login,
             name: value.name,
@@ -5849,13 +6133,14 @@ impl PullRequestBranchSummary {
         let ref_name = non_empty(value.ref_name);
         let sha = non_empty(value.sha);
         let label = non_empty(value.label);
-        if ref_name.is_none() && sha.is_none() && label.is_none() {
+        if ref_name.is_none() && sha.is_none() && label.is_none() && value.repo_id.is_none() {
             return None;
         }
         Some(Self {
             ref_name,
             sha,
             label,
+            repo_id: value.repo_id,
         })
     }
 }
@@ -8838,6 +9123,404 @@ mod tests {
         );
     }
 
+    #[test]
+    fn parses_and_validates_update_pull_request_branch_options() {
+        let options = UpdatePullRequestBranchOptions::from_body(Some(
+            r#"{"style":"REBASE","head_commit_id":"0123456789012345678901234567890123456789","base_commit_id":"abcdefabcdefabcdefabcdefabcdefabcdefabcd"}"#,
+        ))
+        .unwrap();
+        assert_eq!(options.style, "rebase");
+        assert_eq!(options.head_commit_id.len(), 40);
+
+        let merge = UpdatePullRequestBranchOptions::from_body(Some(
+            r#"{"style":"merge","head_commit_id":"0123456789012345678901234567890123456789","base_commit_id":"abcdefabcdefabcdefabcdefabcdefabcdefabcd"}"#,
+        ))
+        .unwrap();
+        assert_eq!(merge.style, "merge");
+
+        assert!(UpdatePullRequestBranchOptions::from_body(None).is_err());
+        for body in [
+            r#"{"style":"squash","head_commit_id":"0123456789012345678901234567890123456789","base_commit_id":"abcdefabcdefabcdefabcdefabcdefabcdefabcd"}"#,
+            r#"{"style":"rebase","head_commit_id":"abc","base_commit_id":"abcdefabcdefabcdefabcdefabcdefabcdefabcd"}"#,
+            r#"{"style":"rebase","head_commit_id":"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz","base_commit_id":"abcdefabcdefabcdefabcdefabcdefabcdefabcd"}"#,
+            r#"{"style":"rebase","head_commit_id":"0123456789012345678901234567890123456789"}"#,
+            r#"{"style":"rebase","head_commit_id":"0123456789012345678901234567890123456789","base_commit_id":"abcdefabcdefabcdefabcdefabcdefabcdefabcd","force":true}"#,
+        ] {
+            assert!(
+                UpdatePullRequestBranchOptions::from_body(Some(body)).is_err(),
+                "{body}"
+            );
+        }
+    }
+
+    fn branch_update_pull_json(
+        head_sha: &str,
+        head_ref: &str,
+        head_repo_id: i64,
+        base_sha: &str,
+        base_ref: &str,
+        base_repo_id: i64,
+    ) -> String {
+        serde_json::json!({
+            "number": 42,
+            "url": "https://forgejo.example/api/v1/repos/rawholding/example/pulls/42",
+            "html_url": "https://forgejo.example/rawholding/example/pulls/42",
+            "title": "Governed branch update",
+            "state": "open",
+            "mergeable": true,
+            "merged": false,
+            "head": {"label": head_ref, "ref": head_ref, "sha": head_sha, "repo_id": head_repo_id},
+            "base": {"label": base_ref, "ref": base_ref, "sha": base_sha, "repo_id": base_repo_id}
+        })
+        .to_string()
+    }
+
+    fn branch_update_repository_json(id: i64, default_branch: &str) -> String {
+        serde_json::json!({
+            "id": id,
+            "full_name": "rawholding/example",
+            "name": "example",
+            "owner": {"login": "rawholding"},
+            "private": true,
+            "default_branch": default_branch
+        })
+        .to_string()
+    }
+
+    fn branch_update_readback_responses(
+        head_sha: &str,
+        base_sha: &str,
+        head_ref: &str,
+        base_ref: &str,
+    ) -> Vec<(&'static str, String)> {
+        vec![
+            (
+                "200 OK",
+                branch_update_pull_json(head_sha, head_ref, 155, base_sha, base_ref, 155),
+            ),
+            (
+                "200 OK",
+                serde_json::json!({"name": head_ref, "commit": {"id": head_sha}}).to_string(),
+            ),
+            (
+                "200 OK",
+                serde_json::json!({"sha": head_sha, "state": "success", "total_count": 0, "statuses": []})
+                    .to_string(),
+            ),
+            ("200 OK", serde_json::json!([{"sha": head_sha}]).to_string()),
+            ("200 OK", serde_json::json!([{"filename": "docs/readme.md"}]).to_string()),
+        ]
+    }
+
+    fn branch_update_client(
+        responses: Vec<(&'static str, String)>,
+    ) -> (
+        ForgejoClient,
+        std::thread::JoinHandle<Vec<String>>,
+        NumberedTarget,
+        UpdatePullRequestBranchOptions,
+    ) {
+        let (address, server) = spawn_json_sequence(responses);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let target = NumberedTarget::parse("rawholding/example#42").unwrap();
+        let options = UpdatePullRequestBranchOptions::from_body(Some(
+            r#"{"style":"rebase","head_commit_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","base_commit_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}"#,
+        ))
+        .unwrap();
+        (client, server, target, options)
+    }
+
+    #[tokio::test]
+    async fn updates_same_repository_pull_request_branch_with_exact_cas() {
+        let mut responses = vec![
+            (
+                "200 OK",
+                branch_update_pull_json(
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "feature",
+                    155,
+                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "main",
+                    155,
+                ),
+            ),
+            ("200 OK", branch_update_repository_json(155, "main")),
+            ("200 OK", String::new()),
+        ];
+        responses.extend(branch_update_readback_responses(
+            "cccccccccccccccccccccccccccccccccccccccc",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "feature",
+            "main",
+        ));
+        let (client, server, target, options) = branch_update_client(responses);
+        let (result, status) = client
+            .update_pull_request_branch("token", &target, &options)
+            .await
+            .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(result.style, "rebase");
+        assert!(result.head_moved);
+        assert!(!result.already_up_to_date);
+        assert!(!result.base_moved_during_update);
+        assert_eq!(
+            result.pre_state.head_sha,
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        );
+        assert_eq!(
+            result.readback.head_sha.as_deref(),
+            Some("cccccccccccccccccccccccccccccccccccccccc")
+        );
+        assert_eq!(
+            server.join().unwrap(),
+            vec![
+                "GET /api/v1/repos/rawholding/example/pulls/42 HTTP/1.1\r\n",
+                "GET /api/v1/repos/rawholding/example HTTP/1.1\r\n",
+                "POST /api/v1/repos/rawholding/example/pulls/42/update?style=rebase HTTP/1.1\r\n",
+                "GET /api/v1/repos/rawholding/example/pulls/42 HTTP/1.1\r\n",
+                "GET /api/v1/repos/rawholding/example/branches/feature HTTP/1.1\r\n",
+                "GET /api/v1/repos/rawholding/example/commits/cccccccccccccccccccccccccccccccccccccccc/status HTTP/1.1\r\n",
+                "GET /api/v1/repos/rawholding/example/pulls/42/commits?page=1&limit=100&verification=false&files=false HTTP/1.1\r\n",
+                "GET /api/v1/repos/rawholding/example/pulls/42/files?page=1&limit=100 HTTP/1.1\r\n",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn up_to_date_branch_update_is_reported_as_explicit_noop() {
+        let mut responses = vec![
+            (
+                "200 OK",
+                branch_update_pull_json(
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "feature",
+                    155,
+                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "main",
+                    155,
+                ),
+            ),
+            ("200 OK", branch_update_repository_json(155, "main")),
+            ("200 OK", String::new()),
+        ];
+        responses.extend(branch_update_readback_responses(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "feature",
+            "main",
+        ));
+        let (client, server, target, options) = branch_update_client(responses);
+        let (result, _) = client
+            .update_pull_request_branch("token", &target, &options)
+            .await
+            .unwrap();
+        assert!(!result.head_moved);
+        assert!(result.already_up_to_date);
+        assert_eq!(
+            server.join().unwrap().len(),
+            8,
+            "one preflight read, repository read, update, and one five-request readback"
+        );
+    }
+
+    #[tokio::test]
+    async fn branch_update_reports_a_base_that_moved_during_the_update() {
+        let mut responses = vec![
+            (
+                "200 OK",
+                branch_update_pull_json(
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "feature",
+                    155,
+                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "main",
+                    155,
+                ),
+            ),
+            ("200 OK", branch_update_repository_json(155, "main")),
+            ("200 OK", String::new()),
+        ];
+        responses.extend(branch_update_readback_responses(
+            "cccccccccccccccccccccccccccccccccccccccc",
+            "ffffffffffffffffffffffffffffffffffffffff",
+            "feature",
+            "main",
+        ));
+        let (client, server, target, options) = branch_update_client(responses);
+        let (result, _) = client
+            .update_pull_request_branch("token", &target, &options)
+            .await
+            .unwrap();
+        assert!(result.head_moved);
+        assert!(result.base_moved_during_update);
+        assert_eq!(server.join().unwrap().len(), 8);
+    }
+
+    #[tokio::test]
+    async fn branch_update_refuses_default_branch_without_calling_forgejo() {
+        let responses = vec![
+            (
+                "200 OK",
+                branch_update_pull_json(
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "main",
+                    155,
+                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "release",
+                    155,
+                ),
+            ),
+            ("200 OK", branch_update_repository_json(155, "main")),
+        ];
+        let (client, server, target, options) = branch_update_client(responses);
+        let err = client
+            .update_pull_request_branch("token", &target, &options)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ForgejoError::CannotUpdateDefaultBranch { .. }
+        ));
+        assert_eq!(
+            server.join().unwrap(),
+            vec![
+                "GET /api/v1/repos/rawholding/example/pulls/42 HTTP/1.1\r\n",
+                "GET /api/v1/repos/rawholding/example HTTP/1.1\r\n",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn branch_update_refuses_cross_repository_and_moved_revisions() {
+        // A fork head must be refused before any mutation.
+        let responses = vec![
+            (
+                "200 OK",
+                branch_update_pull_json(
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "feature",
+                    999,
+                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "main",
+                    155,
+                ),
+            ),
+            ("200 OK", branch_update_repository_json(155, "main")),
+        ];
+        let (client, server, target, options) = branch_update_client(responses);
+        assert!(matches!(
+            client
+                .update_pull_request_branch("token", &target, &options)
+                .await
+                .unwrap_err(),
+            ForgejoError::PullRequestBranchUpdateCrossRepository { .. }
+        ));
+        assert_eq!(server.join().unwrap().len(), 2);
+
+        // A head that moved after approval must be refused before any mutation.
+        let responses = vec![
+            (
+                "200 OK",
+                branch_update_pull_json(
+                    "dddddddddddddddddddddddddddddddddddddddd",
+                    "feature",
+                    155,
+                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "main",
+                    155,
+                ),
+            ),
+            ("200 OK", branch_update_repository_json(155, "main")),
+        ];
+        let (client, server, target, options) = branch_update_client(responses);
+        let err = client
+            .update_pull_request_branch("token", &target, &options)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ForgejoError::PullRequestBranchHeadMismatch { .. }
+        ));
+        assert_eq!(server.join().unwrap().len(), 2);
+
+        // A base that moved after approval must also be refused before mutation.
+        let responses = vec![
+            (
+                "200 OK",
+                branch_update_pull_json(
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "feature",
+                    155,
+                    "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                    "main",
+                    155,
+                ),
+            ),
+            ("200 OK", branch_update_repository_json(155, "main")),
+        ];
+        let (client, server, target, options) = branch_update_client(responses);
+        assert!(matches!(
+            client
+                .update_pull_request_branch("token", &target, &options)
+                .await
+                .unwrap_err(),
+            ForgejoError::PullRequestBranchBaseMismatch { .. }
+        ));
+        assert_eq!(server.join().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn branch_update_propagates_conflict_and_push_denial_without_readback() {
+        for (status, body, expected_status) in [
+            (
+                "409 Conflict",
+                r#"{"message":"rebase failed because of conflict"}"#.to_string(),
+                409,
+            ),
+            (
+                "403 Forbidden",
+                r#"{"message":"user does not have push permission"}"#.to_string(),
+                403,
+            ),
+        ] {
+            let responses = vec![
+                (
+                    "200 OK",
+                    branch_update_pull_json(
+                        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                        "feature",
+                        155,
+                        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                        "main",
+                        155,
+                    ),
+                ),
+                ("200 OK", branch_update_repository_json(155, "main")),
+                (status, body),
+            ];
+            let (client, server, target, options) = branch_update_client(responses);
+            match client
+                .update_pull_request_branch("token", &target, &options)
+                .await
+                .unwrap_err()
+            {
+                ForgejoError::Api { status, body } => {
+                    assert_eq!(status.as_u16(), expected_status);
+                    assert!(!body.is_empty());
+                }
+                err => panic!("expected Forgejo API rejection, got {err:?}"),
+            }
+            let requests = server.join().unwrap();
+            assert_eq!(requests.len(), 3);
+            assert!(requests[2].starts_with("POST "));
+        }
+    }
+
     fn create_pr_options() -> CreatePullRequestOptions {
         CreatePullRequestOptions {
             head: "feature".to_string(),
@@ -8876,11 +9559,13 @@ mod tests {
                 ref_name: Some(head.into()),
                 sha: Some(format!("head-sha-{number}")),
                 label: None,
+                repo_id: None,
             }),
             base: Some(PullRequestBranchSummary {
                 ref_name: Some(base.into()),
                 sha: Some(format!("base-sha-{number}")),
                 label: None,
+                repo_id: None,
             }),
             created_at: None,
             updated_at: None,
