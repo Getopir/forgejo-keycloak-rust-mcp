@@ -3,6 +3,7 @@
 //! Repository-scoped PR admission shared by gateway processes on one durable store.
 
 use crate::forgejo::{ForgejoClient, ForgejoError, RepositoryTarget};
+use crate::hex::lower_hex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -119,10 +120,7 @@ impl PrQueueStore {
             return Ok(None);
         };
         let directory = self.directory.as_ref().expect("validated queue directory");
-        let key = format!(
-            "{:x}",
-            Sha256::digest(repository.full_name().to_ascii_lowercase())
-        );
+        let key = lower_hex(Sha256::digest(repository.full_name().to_ascii_lowercase()));
         let lock = OpenOptions::new()
             .create(true)
             .read(true)
@@ -191,7 +189,7 @@ impl QueueLease {
             subject: attempt.subject.into(),
             operation: attempt.operation.into(),
             target: attempt.target.into(),
-            payload_sha256: format!("{:x}", Sha256::digest(attempt.payload)),
+            payload_sha256: lower_hex(Sha256::digest(attempt.payload)),
             head: options
                 .get("head")
                 .and_then(|value| value.as_str())

@@ -3,6 +3,7 @@
 //! Exact-run, terminal-attempt Actions diagnostics. Upstream bodies and errors stay private.
 
 use super::{ForgejoClient, NumberedTarget, bounded_string};
+use crate::hex::lower_hex;
 use regex::Regex;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
@@ -279,7 +280,10 @@ impl ForgejoClient {
                 .await?;
             for job in &mut jobs {
                 job.name = bounded_string(redact_log(&job.name, token), limits.output_bytes);
-                job.handle = format!("sha256:{:x}", Sha256::digest(job.handle.as_bytes()));
+                job.handle = format!(
+                    "sha256:{}",
+                    lower_hex(Sha256::digest(job.handle.as_bytes()))
+                );
             }
             let summary = ActionRunJobsSummary {
                 resource_uri: format!(
@@ -377,14 +381,17 @@ impl ForgejoClient {
                 run_id: run.id,
                 job_id: job.id,
                 attempt: job.attempt,
-                handle: format!("sha256:{:x}", Sha256::digest(job.handle.as_bytes())),
+                handle: format!(
+                    "sha256:{}",
+                    lower_hex(Sha256::digest(job.handle.as_bytes()))
+                ),
                 commit_sha: run.commit_sha,
                 status: job.status,
                 source_bytes: bytes.len(),
                 redacted_bytes: redacted.len(),
-                redacted_sha256: format!("{:x}", Sha256::digest(redacted.as_bytes())),
+                redacted_sha256: lower_hex(Sha256::digest(redacted.as_bytes())),
                 returned_bytes: selected.len(),
-                returned_sha256: format!("{:x}", Sha256::digest(selected.as_bytes())),
+                returned_sha256: lower_hex(Sha256::digest(selected.as_bytes())),
                 truncated: selected.len() < redacted.len(),
                 tail: request.tail,
                 redacted: redacted != text,
@@ -431,7 +438,7 @@ fn fit_log_summary(
         let selected = select_text(text, middle, summary.tail);
         summary.text = selected.to_string();
         summary.returned_bytes = selected.len();
-        summary.returned_sha256 = format!("{:x}", Sha256::digest(selected.as_bytes()));
+        summary.returned_sha256 = lower_hex(Sha256::digest(selected.as_bytes()));
         summary.truncated = selected.len() < text.len();
         let size = serde_json::to_vec(&summary)
             .map_err(|_| ActionLogError::InvalidResponse)?
@@ -449,7 +456,7 @@ fn fit_log_summary(
     let selected = select_text(text, chosen, summary.tail);
     summary.text = selected.to_string();
     summary.returned_bytes = selected.len();
-    summary.returned_sha256 = format!("{:x}", Sha256::digest(selected.as_bytes()));
+    summary.returned_sha256 = lower_hex(Sha256::digest(selected.as_bytes()));
     summary.truncated = selected.len() < text.len();
     Ok(summary)
 }
@@ -502,9 +509,9 @@ mod tests {
             status: "failure".to_string(),
             source_bytes: text.len(),
             redacted_bytes: text.len(),
-            redacted_sha256: format!("{:x}", Sha256::digest(text.as_bytes())),
+            redacted_sha256: lower_hex(Sha256::digest(text.as_bytes())),
             returned_bytes: text.len(),
-            returned_sha256: format!("{:x}", Sha256::digest(text.as_bytes())),
+            returned_sha256: lower_hex(Sha256::digest(text.as_bytes())),
             truncated: false,
             tail: false,
             redacted: false,
@@ -524,7 +531,7 @@ mod tests {
             assert_eq!(bounded.returned_bytes, bounded.text.len());
             assert_eq!(
                 bounded.returned_sha256,
-                format!("{:x}", Sha256::digest(bounded.text.as_bytes()))
+                lower_hex(Sha256::digest(bounded.text.as_bytes()))
             );
             if tail {
                 assert!(text.ends_with(&bounded.text));
@@ -670,7 +677,7 @@ mod tests {
         assert_eq!(result.returned_bytes, result.text.len());
         assert_eq!(
             result.returned_sha256,
-            format!("{:x}", Sha256::digest(result.text.as_bytes()))
+            lower_hex(Sha256::digest(result.text.as_bytes()))
         );
         assert_eq!(
             server.join().unwrap()[2],

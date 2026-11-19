@@ -49,6 +49,7 @@ mod approval;
 mod commit_manifest;
 mod content_staging;
 mod forgejo;
+mod hex;
 mod pr_queue;
 #[cfg(test)]
 mod pr_queue_tests;

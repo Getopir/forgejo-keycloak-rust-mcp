@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+use crate::hex::lower_hex;
 use base64::Engine as _;
 use reqwest::StatusCode;
 use semver::Version;
@@ -6279,7 +6280,7 @@ fn git_blob_oid(content: &[u8]) -> String {
     use sha1::Digest as _;
     hasher.update(header.as_bytes());
     hasher.update(content);
-    format!("{:x}", hasher.finalize())
+    lower_hex(hasher.finalize())
 }
 
 fn request_message_is_ambiguous_transport(message: &str) -> bool {
