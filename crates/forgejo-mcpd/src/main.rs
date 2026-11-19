@@ -55,6 +55,8 @@ mod pr_queue;
 mod pr_queue_tests;
 mod principal;
 mod rate_limit;
+#[cfg(test)]
+mod reqwest_tls_tests;
 mod workflow_dispatch_route;
 
 use rate_limit::{AgentRateLimiter, RateLimitDecision};

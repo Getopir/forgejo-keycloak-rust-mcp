@@ -7959,6 +7959,112 @@ mod tests {
         assert!(transport_error_is_ambiguous(&err));
     }
 
+    fn read_http_request(stream: &mut std::net::TcpStream) -> (String, String) {
+        use std::io::Read as _;
+
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut request_line = String::new();
+        reader.read_line(&mut request_line).unwrap();
+        let mut content_length = 0usize;
+        loop {
+            let mut header = String::new();
+            reader.read_line(&mut header).unwrap();
+            if header == "\r\n" || header.is_empty() {
+                break;
+            }
+            if let Some((name, value)) = header.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                content_length = value.trim().parse().unwrap_or(0);
+            }
+        }
+        let mut body = vec![0u8; content_length];
+        reader.read_exact(&mut body).unwrap();
+        (request_line, String::from_utf8(body).unwrap())
+    }
+
+    #[tokio::test]
+    async fn transport_error_is_ambiguous_covers_a_read_timeout() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (_stream, _) = listener.accept().unwrap();
+            std::thread::sleep(Duration::from_millis(500));
+        });
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_millis(100),
+        )
+        .unwrap();
+        let err = client
+            .artifact_http
+            .get(format!("http://{address}/stalled"))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(err.is_timeout(), "{err}");
+        assert!(transport_error_is_ambiguous(&err));
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn main_client_follows_default_limited_redirects_for_a_mutating_request() {
+        let target_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_address = target_listener.local_addr().unwrap();
+        let target = std::thread::spawn(move || {
+            let (mut stream, _) = target_listener.accept().unwrap();
+            let request = read_http_request(&mut stream);
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+            )
+            .unwrap();
+            request
+        });
+        let redirect_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let redirect_address = redirect_listener.local_addr().unwrap();
+        let location = format!("http://{target_address}/api/v1/target");
+        let redirect = std::thread::spawn(move || {
+            let (mut stream, _) = redirect_listener.accept().unwrap();
+            let request = read_http_request(&mut stream);
+            write!(
+                stream,
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            request
+        });
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{redirect_address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let response = client
+            .http
+            .post(format!("http://{redirect_address}/api/v1/source"))
+            .body("payload")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            redirect.join().unwrap(),
+            (
+                "POST /api/v1/source HTTP/1.1\r\n".to_string(),
+                "payload".to_string()
+            )
+        );
+        assert_eq!(
+            target.join().unwrap(),
+            (
+                "POST /api/v1/target HTTP/1.1\r\n".to_string(),
+                "payload".to_string()
+            )
+        );
+    }
+
     #[tokio::test]
     async fn change_files_wrong_blob_rejects_readback_with_matching_metadata() {
         let branch_body = serde_json::json!({
