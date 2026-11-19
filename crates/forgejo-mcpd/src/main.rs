@@ -17,10 +17,10 @@ use forgejo::{
     CreateBranchOptions, CreateIssueOptions, CreateOrganizationTeamOptions,
     CreatePullRequestOptions, CreateReleaseOptions, ForgejoClient, ForgejoError,
     MergePullRequestOptions, NumberedTarget, PageRequest, REQUIRED_FORGEJO_VERSION,
-    RepositoryFileTarget, RepositoryFileWriteOptions, RepositoryMetadata, RepositoryTarget,
-    RequestReviewersOptions, UpdateBranchProtectionOptions, UpdateIssueStateOptions,
-    UpdatePullRequestBranchOptions, UpdatePullRequestOptions, UpdateRepositoryOptions,
-    UploadReleaseAssetOptions, WikiPageOptions,
+    REVIEWER_SELECTION_RULE, RepositoryFileTarget, RepositoryFileWriteOptions, RepositoryMetadata,
+    RepositoryTarget, RequestReviewersOptions, UpdateBranchProtectionOptions,
+    UpdateIssueStateOptions, UpdatePullRequestBranchOptions, UpdatePullRequestOptions,
+    UpdateRepositoryOptions, UploadReleaseAssetOptions, WikiPageOptions,
 };
 use identity::JwtValidator;
 use policy::OperationRegistry;
@@ -7291,7 +7291,7 @@ fn forgejo_error_response(
 /// Name the missing Forgejo role when a mapped identity may not choose reviewers.
 fn reviewer_selection_denied_message(mapped_login: &str, repository: &str) -> String {
     format!(
-        "Forgejo pull-request mutation failed: mapped principal {mapped_login} lacks the grant required to choose reviewers on {repository}; the doer must be the pull-request poster, the repository owner, a collaborator, or a member of an organization team with at least Read on the Pull Requests unit (or request reviewers from an identity that holds that grant)"
+        "Forgejo pull-request mutation failed: mapped principal {mapped_login} lacks the grant required to choose reviewers on {repository}; {REVIEWER_SELECTION_RULE} (or request reviewers from an identity that holds that grant)"
     )
 }
 
