@@ -1509,7 +1509,7 @@ pub enum ForgejoError {
     )]
     ReviewerIsAuthor { number: u64, reviewer: String },
     #[error(
-        "Forgejo refused reviewer selection on {repository}: the mapped identity lacks the repository role required to choose reviewers"
+        "Forgejo refused reviewer selection on {repository}: the mapped identity is not the pull-request poster, the repository owner, a collaborator, or a member of an organization team with at least Read on the Pull Requests unit"
     )]
     ReviewerSelectionDenied { repository: String },
     #[error(
@@ -3248,13 +3248,7 @@ impl ForgejoClient {
         let response_body = read_bounded_body(response, Self::MAX_STATUS_RESPONSE_BYTES).await?;
         if !status.is_success() {
             let body = bounded_utf8(&response_body, 4096);
-            if matches!(
-                status,
-                StatusCode::UNPROCESSABLE_ENTITY | StatusCode::FORBIDDEN
-            ) && body
-                .to_ascii_lowercase()
-                .contains("doer can't choose reviewer")
-            {
+            if is_reviewer_selection_denial(status, &body) {
                 return Err(ForgejoError::ReviewerSelectionDenied {
                     repository: format!("{}/{}", target.repository.owner, target.repository.repo),
                 });
@@ -3329,15 +3323,9 @@ impl ForgejoClient {
             if !review_status.is_success() {
                 let body = review_response.text().await.unwrap_or_default();
                 reviewer_request_error = Some(
-                    if matches!(
-                        review_status,
-                        StatusCode::UNPROCESSABLE_ENTITY | StatusCode::FORBIDDEN
-                    ) && body
-                        .to_ascii_lowercase()
-                        .contains("doer can't choose reviewer")
-                    {
+                    if is_reviewer_selection_denial(review_status, &body) {
                         format!(
-                            "Forgejo refused reviewer selection on {}/{}: the mapped identity lacks the grant required to choose reviewers (PR poster, repository owner, collaborator, or a team with at least Read on the Pull Requests unit)",
+                            "Forgejo refused reviewer selection on {}/{}: {REVIEWER_SELECTION_RULE}",
                             target.owner, target.repo
                         )
                     } else {
@@ -5153,6 +5141,31 @@ impl RequestReviewersOptions {
         }
         Ok(())
     }
+}
+
+/// The Forgejo rule that decides whether the mapped identity may choose reviewers.
+///
+/// Forgejo's `CanDoerChangeReviewRequests` admits the pull-request poster, the
+/// repository owner, a collaborator, or a member of an organization team with at
+/// least Read on the Pull Requests unit. Every refusal message names this rule
+/// instead of guessing a wider role such as repository Write.
+pub(crate) const REVIEWER_SELECTION_RULE: &str = "the doer must be the pull-request poster, the repository owner, a collaborator, or a member of an organization team with at least Read on the Pull Requests unit";
+
+/// Classify the exact Forgejo refusal that means "the doer may not choose reviewers".
+///
+/// Forgejo maps `ErrNotValidReviewRequest{Reason: "Doer can't choose reviewer"}`
+/// to `422 Unprocessable Entity` (`apiReviewRequest` in
+/// `routers/api/v1/repo/pull_review.go`). That measured status is the primary
+/// class; a `403` carrying the same reason text is accepted as a bounded
+/// compatibility branch. Any other status or message keeps its own error class
+/// and body: a server error must never be reported as a missing reviewer grant.
+fn is_reviewer_selection_denial(status: StatusCode, body: &str) -> bool {
+    matches!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY | StatusCode::FORBIDDEN
+    ) && body
+        .to_ascii_lowercase()
+        .contains("doer can't choose reviewer")
 }
 
 fn valid_reviewer_name(value: &str) -> bool {
@@ -9477,6 +9490,50 @@ mod tests {
                 "POST /api/v1/repos/rawholding/example/pulls/42/requested_reviewers HTTP/1.1\r\n"
             ]
         );
+    }
+
+    #[test]
+    fn reviewer_denial_predicate_matches_only_the_measured_forgejo_class() {
+        // Measured 2026-11-17T20:32Z on Rawholding/Punch#907: Forgejo maps
+        // ErrNotValidReviewRequest{Reason: "Doer can't choose reviewer"} to 422.
+        assert!(is_reviewer_selection_denial(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            r#"{"message":"Doer can't choose reviewer [user_id: 56, repo_id: 137]"}"#
+        ));
+        // A 403 with the same reason text is accepted as a compatibility branch.
+        assert!(is_reviewer_selection_denial(
+            StatusCode::FORBIDDEN,
+            r#"{"message":"Doer can't choose reviewer [user_id: 56, repo_id: 137]"}"#
+        ));
+        // Any other rejection keeps its own class; a server error must never be
+        // reported as a missing reviewer grant.
+        assert!(!is_reviewer_selection_denial(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            r#"{"message":"reviewer is not a collaborator"}"#
+        ));
+        assert!(!is_reviewer_selection_denial(
+            StatusCode::FORBIDDEN,
+            r#"{"message":"permission reduction prevented review request change"}"#
+        ));
+        assert!(!is_reviewer_selection_denial(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Doer can't choose reviewer"
+        ));
+        assert!(!is_reviewer_selection_denial(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            ""
+        ));
+    }
+
+    #[test]
+    fn reviewer_denial_message_names_the_real_forgejo_rule() {
+        let message = ForgejoError::ReviewerSelectionDenied {
+            repository: "Rawholding/Punch".to_string(),
+        }
+        .to_string();
+        assert!(message.contains("Rawholding/Punch"));
+        assert!(message.contains("Read on the Pull Requests unit"));
+        assert!(!message.contains("repository role"));
     }
 
     fn pull_response(number: u64, title: &str, draft: bool) -> String {
