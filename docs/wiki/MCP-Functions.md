@@ -141,7 +141,7 @@ Phase 2 baseline tools:
 - `list_repository_assignees`: bounded list of logins assignable to issues in `owner/repository` (max 50).
 - `list_issue_comments`: one bounded conversation page for an issue or pull request (`owner/repository#number`), returning author, body, `created_at`, `updated_at`, and an explicit body-truncation marker; `next_cursor` means more comments remain.
 - `create_issue`: additive issue creation for `owner/repository`.
-- `create_issue_comment`: additive issue or pull-request comment for `owner/repository#number`.
+- `create_issue_comment`: additive issue or pull-request comment for `owner/repository#number` or `owner/repository#pull/<number>`; an issue and a pull request share one index, so both spellings post to the same comment endpoint.
 - `list_pull_requests`: bounded pull-request summaries.
 - `create_pull_request`: PR creation from a pushed branch through mapped identity, with optional assignee and reviewer request inputs. Successful responses return the normalized PR at `result.pull_request`. Configured repository queues reserve capacity atomically across shared-store writers and return `result.queue_admission`; reopen through `update_pull_request` uses the same gate. Dry runs explicitly do not reserve capacity.
 - `update_pull_request`: updates supported PR fields. `draft` sets draft state through the configured work-in-progress title prefix and is verified on readback; pass `draft_prefix` when the instance overrides the default `WIP:` / `[WIP]` pair.

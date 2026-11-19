@@ -484,6 +484,12 @@ The gateway SHALL expose stable resource URI identifiers for returned Forgejo re
 - **WHEN** a numbered target is supplied as `forgejo://issue/{owner}/{repo}/{number}` or `forgejo://pull/{owner}/{repo}/{number}`
 - **THEN** the gateway SHALL resolve it as the same numbered target as `owner/repo#number`.
 
+#### Scenario: Explicit pull-request numbered target
+
+- **WHEN** a numbered target is supplied as `owner/repo#pull/{number}`
+- **THEN** the gateway SHALL resolve it as the same numbered target as `owner/repo#<number>`, because an issue and a pull request share one index in Forgejo
+- **AND** an operation that addresses a conversation SHALL post to or read the same endpoint for both spellings.
+
 #### Scenario: CLI token handling
 
 - **WHEN** `forgejo-mcpctl` invokes a curated MCP operation
