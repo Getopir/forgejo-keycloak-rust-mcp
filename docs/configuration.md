@@ -83,6 +83,7 @@ For the current release, useful scopes are:
 - `forgejo:issue:read`
 - `forgejo:issue:write`
 - `forgejo:pr:read`
+- `forgejo:pr:review`
 - `forgejo:pr:write`
 - `forgejo:pr:merge`
 - `forgejo:release:read`
@@ -91,12 +92,15 @@ For the current release, useful scopes are:
 - `forgejo:org:admin`
 - `forgejo:approval:grant`
 
-Use the already provisioned `forgejo:pr:write` capability for repository
-reviewers that submit `COMMENT` or `REQUEST_CHANGES`. A future dedicated
-review scope may replace this compatibility mapping once the governed
-Keycloak integration can assign client scopes. Do not grant
-`forgejo:approval:grant` as an ordinary-review workaround; that stronger scope
-remains required for an `APPROVED` verdict and for `create_approval`.
+Repository reviewers use `forgejo:pr:review` for `COMMENT`,
+`REQUEST_CHANGES`, and `APPROVED`. It authorizes only
+`submit_pull_request_review`; it does not authorize `create_approval`, merge,
+branch, PR-write, or repository administration. The deprecated
+`forgejo:pr:write` and `forgejo:approval:grant` scopes remain accepted for
+compatibility, but new reviewer clients should request
+`forgejo:pr:review`. The caller must also pass the exact 40-character head
+`commit_id`. Do not grant `forgejo:approval:grant` as an ordinary-review
+workaround; that scope remains the authority for `create_approval`.
 
 ## Principal Mapping
 

@@ -8,10 +8,13 @@ const FORGEJO_API_SPEC_JSON: &str =
 const FORGEJO_API_SPEC_SHA256: &str =
     "dc84d216e852f0eed59b29db80e0bcebd91e7b127d62ba31ebd0ed9432a60bc3";
 
-// Ordinary reviews use the already provisioned PR-write capability until the
-// governed Keycloak integration can assign a dedicated review client scope.
-// APPROVED remains separated behind APPROVAL_GRANT_SCOPE.
-pub const PULL_REQUEST_REVIEW_SCOPE: &str = "forgejo:pr:write";
+// `forgejo:pr:review` is the dedicated review scope. It only authorizes
+// `submit_pull_request_review`, so a reviewer cannot create approval records,
+// merge, push branches, or administer a repository. The older `pr:write` and
+// `approval:grant` scopes remain accepted as deprecated compatibility
+// alternatives for review submission until a later major release.
+pub const PULL_REQUEST_REVIEW_SCOPE: &str = "forgejo:pr:review";
+pub const PULL_REQUEST_REVIEW_LEGACY_SCOPE: &str = "forgejo:pr:write";
 pub const APPROVAL_GRANT_SCOPE: &str = "forgejo:approval:grant";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -331,7 +334,7 @@ impl OperationRegistry {
                 scope: PULL_REQUEST_REVIEW_SCOPE,
                 risk: RiskClass::WriteMutating,
                 approval_required: false,
-                description: "Submit an evidence-backed pull-request comment or change request as the mapped reviewer identity; approval verdicts require approval-grant authority.",
+                description: "Submit an evidence-backed pull-request review pinned to one exact head commit id as the mapped reviewer identity.",
             },
             Operation {
                 name: "get_pull_request_diff",
@@ -536,16 +539,32 @@ impl OperationRegistry {
     ) -> Result<PolicyDecision, PolicyError> {
         let operation = self.operation("submit_pull_request_review")?;
         let normalized = normalize_pull_request_review_state(state)?;
-        let required_scope = if normalized == "APPROVED" {
-            APPROVAL_GRANT_SCOPE
+        let (allowed, required_scope, reason) = if scopes.contains(PULL_REQUEST_REVIEW_SCOPE) {
+            (
+                true,
+                PULL_REQUEST_REVIEW_SCOPE,
+                format!("required scope present for {normalized} review"),
+            )
+        } else if normalized == "APPROVED" && scopes.contains(APPROVAL_GRANT_SCOPE) {
+            (
+                true,
+                APPROVAL_GRANT_SCOPE,
+                format!("legacy approval-grant scope present for {normalized} review"),
+            )
+        } else if normalized != "APPROVED" && scopes.contains(PULL_REQUEST_REVIEW_LEGACY_SCOPE) {
+            (
+                true,
+                PULL_REQUEST_REVIEW_LEGACY_SCOPE,
+                format!("legacy PR-write scope present for {normalized} review"),
+            )
         } else {
-            PULL_REQUEST_REVIEW_SCOPE
-        };
-        let allowed = scopes.contains(required_scope);
-        let reason = if allowed {
-            format!("required scope present for {normalized} review")
-        } else {
-            format!("missing required scope {required_scope} for {normalized} review")
+            (
+                false,
+                PULL_REQUEST_REVIEW_SCOPE,
+                format!(
+                    "missing required scope {PULL_REQUEST_REVIEW_SCOPE} for {normalized} review"
+                ),
+            )
         };
         Ok(PolicyDecision {
             allowed,
@@ -921,13 +940,19 @@ mod tests {
     }
 
     #[test]
-    fn pull_request_review_submission_uses_provisioned_state_specific_scope() {
+    fn pull_request_review_submission_uses_the_dedicated_scope_for_every_state() {
         let registry = OperationRegistry::current();
-        assert_eq!(PULL_REQUEST_REVIEW_SCOPE, "forgejo:pr:write");
+        assert_eq!(PULL_REQUEST_REVIEW_SCOPE, "forgejo:pr:review");
+        assert_eq!(PULL_REQUEST_REVIEW_LEGACY_SCOPE, "forgejo:pr:write");
         let review_scopes = BTreeSet::from([PULL_REQUEST_REVIEW_SCOPE.to_string()]);
-        let approval_scopes = BTreeSet::from([APPROVAL_GRANT_SCOPE.to_string()]);
 
-        for state in ["COMMENT", "commented", "REQUEST_CHANGES"] {
+        for state in [
+            "COMMENT",
+            "commented",
+            "REQUEST_CHANGES",
+            "APPROVED",
+            "approve",
+        ] {
             let decision = registry
                 .decide_pull_request_review(state, &review_scopes)
                 .unwrap();
@@ -935,29 +960,75 @@ mod tests {
             assert_eq!(decision.required_scope, PULL_REQUEST_REVIEW_SCOPE);
             assert!(!decision.approval_required);
         }
-        assert!(
-            !registry
-                .decide_pull_request_review("APPROVED", &review_scopes)
-                .unwrap()
-                .allowed
-        );
-        let approval = registry
-            .decide_pull_request_review("approve", &approval_scopes)
+    }
+
+    #[test]
+    fn legacy_review_scopes_remain_accepted_and_state_specific() {
+        let registry = OperationRegistry::current();
+        let legacy_pr_write = BTreeSet::from([PULL_REQUEST_REVIEW_LEGACY_SCOPE.to_string()]);
+        let legacy_approval = BTreeSet::from([APPROVAL_GRANT_SCOPE.to_string()]);
+
+        for state in ["COMMENT", "REQUEST_CHANGES"] {
+            let decision = registry
+                .decide_pull_request_review(state, &legacy_pr_write)
+                .unwrap();
+            assert!(decision.allowed);
+            assert_eq!(decision.required_scope, PULL_REQUEST_REVIEW_LEGACY_SCOPE);
+        }
+        let approved_with_pr_write = registry
+            .decide_pull_request_review("APPROVED", &legacy_pr_write)
             .unwrap();
-        assert!(approval.allowed);
-        assert_eq!(approval.required_scope, APPROVAL_GRANT_SCOPE);
-        assert!(!approval.approval_required);
-        assert!(
-            !registry
-                .decide_pull_request_review("REQUEST_CHANGES", &approval_scopes)
-                .unwrap()
-                .allowed
+        assert!(!approved_with_pr_write.allowed);
+        assert_eq!(
+            approved_with_pr_write.required_scope,
+            PULL_REQUEST_REVIEW_SCOPE
         );
+
+        let approved_with_approval = registry
+            .decide_pull_request_review("APPROVED", &legacy_approval)
+            .unwrap();
+        assert!(approved_with_approval.allowed);
+        assert_eq!(approved_with_approval.required_scope, APPROVAL_GRANT_SCOPE);
+        for state in ["COMMENT", "REQUEST_CHANGES"] {
+            assert!(
+                !registry
+                    .decide_pull_request_review(state, &legacy_approval)
+                    .unwrap()
+                    .allowed
+            );
+        }
         assert!(
             registry
-                .decide_pull_request_review("dismissed", &review_scopes)
+                .decide_pull_request_review("dismissed", &legacy_pr_write)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn review_scope_does_not_authorize_any_other_operation() {
+        let registry = OperationRegistry::current();
+        let review_scopes = BTreeSet::from([PULL_REQUEST_REVIEW_SCOPE.to_string()]);
+        for operation in registry
+            .operations()
+            .filter(|operation| operation.name != "submit_pull_request_review")
+        {
+            let decision = registry.decide(operation.name, &review_scopes).unwrap();
+            assert!(
+                !decision.allowed,
+                "{PULL_REQUEST_REVIEW_SCOPE} must not authorize {}",
+                operation.name
+            );
+            assert_ne!(decision.required_scope, PULL_REQUEST_REVIEW_SCOPE);
+        }
+
+        let create_approval = registry
+            .decide(
+                "create_approval",
+                &BTreeSet::from([APPROVAL_GRANT_SCOPE.to_string()]),
+            )
+            .unwrap();
+        assert!(create_approval.allowed);
+        assert_eq!(create_approval.required_scope, APPROVAL_GRANT_SCOPE);
     }
 
     #[test]

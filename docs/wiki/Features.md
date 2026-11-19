@@ -61,10 +61,12 @@ listening and exposes the required and verified versions in `/health`.
 - `merge_pull_request`
 - `update_pull_request_branch`
 
-Pull-request reviewers use the provisioned `forgejo:pr:write` for `COMMENT` and
-`REQUEST_CHANGES`. Only an `APPROVED` verdict requires
-`forgejo:approval:grant`; review submission itself is not routed through
-`create_approval`.
+Pull-request reviewers use `forgejo:pr:review` for `COMMENT`,
+`REQUEST_CHANGES`, and `APPROVED`. The deprecated `forgejo:pr:write` and
+`forgejo:approval:grant` scopes remain accepted for compatibility. The caller
+must pass the exact 40-character head `commit_id`; the gateway sends `event`
+and `commit_id` in one create call and verifies state and commit id on
+readback. Review submission is not routed through `create_approval`.
 
 ## Approval Gates
 

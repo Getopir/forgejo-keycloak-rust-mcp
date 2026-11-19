@@ -89,10 +89,14 @@ With a valid token, test these operation decisions:
 | `list_repository_assignees` | no `forgejo:issue:read` | `403 allowed=false` before Forgejo access |
 | `list_action_run_artifacts` | `forgejo:repo:read` | `200 allowed=true approval_required=false`; returned metadata contains gateway URLs only |
 | `get_branch_status` | no `forgejo:repo:read` | `403 allowed=false` before Forgejo access |
-| `submit_pull_request_review` with `COMMENT` or `REQUEST_CHANGES` | `forgejo:pr:write` | `200 allowed=true approval_required=false` |
-| `submit_pull_request_review` with `APPROVED` | only `forgejo:pr:write` | `403 allowed=false`; approval authority is not implied |
-| `submit_pull_request_review` with `APPROVED` | `forgejo:approval:grant` | `200 allowed=true approval_required=false` |
-| `submit_pull_request_review` with `dry_run=true` | state-appropriate scope | `200 allowed=true result.would_execute=false`; no Forgejo review is submitted |
+| `submit_pull_request_review` with `COMMENT` or `REQUEST_CHANGES` | `forgejo:pr:review` | `200 allowed=true approval_required=false` |
+| `submit_pull_request_review` with `COMMENT` or `REQUEST_CHANGES` | legacy `forgejo:pr:write` | `200 allowed=true approval_required=false` |
+| `submit_pull_request_review` with `APPROVED` | `forgejo:pr:review` | `200 allowed=true approval_required=false` |
+| `submit_pull_request_review` with `APPROVED` | only `forgejo:pr:write` | `403 allowed=false`; the review scope is required |
+| `submit_pull_request_review` with `APPROVED` | legacy `forgejo:approval:grant` | `200 allowed=true approval_required=false` |
+| `submit_pull_request_review` without `commit_id` | state-appropriate scope | `400` before Forgejo access |
+| `submit_pull_request_review` with `dry_run=true` | state-appropriate scope and exact `commit_id` | `200 allowed=true result.would_execute=false`; no Forgejo review is submitted |
+| `create_approval` | `forgejo:pr:review` | `403 allowed=false`; review scope never grants approval authority |
 | `create_pull_request` | `forgejo:pr:write` | `200 allowed=true approval_required=false` |
 | `merge_pull_request` | `forgejo:pr:merge` | `200 allowed=true approval_required=true` |
 | `delete_repository` | `forgejo:org:admin` | `200 allowed=true approval_required=true` |

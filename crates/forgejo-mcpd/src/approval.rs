@@ -504,6 +504,7 @@ mod tests {
             limit: None,
             cursor: None,
             state: None,
+            commit_id: None,
             body: Some("ship it".to_string()),
             approval_id: None,
             dry_run: false,
@@ -618,6 +619,7 @@ mod tests {
             limit: None,
             cursor: None,
             state: None,
+            commit_id: None,
             body: Some(
                 r#"{"branch":"fix/pr5","sha":"17ed8217bd16637f20f62d82223acc58ce30858d","content_sha256":"43d172d808ab82ec24ed10f2fe90d0f329284664020a02a05c48392c0c2fa107","staging_id":"01932f4a-7b6e-7000-8000-000000000001","message":"update uv.lock"}"#.to_string(),
             ),
@@ -763,6 +765,7 @@ mod tests {
             limit: None,
             cursor: None,
             state: None,
+            commit_id: None,
             body: Some(
                 r#"{"branch":"fix/pr5","sha":"17ed8217bd16637f20f62d82223acc58ce30858d","message":"bulk update","files":[{"operation":"update","path":"uv.lock","sha":"blob123","staging_id":"01932f4a-7b6e-7000-8000-000000000001","content_sha256":"43d172d808ab82ec24ed10f2fe90d0f329284664020a02a05c48392c0c2fa107"}]}"#.to_string(),
             ),
@@ -810,6 +813,7 @@ mod tests {
             limit: None,
             cursor: None,
             state: None,
+            commit_id: None,
             body: Some(
                 r#"{"branch":"main","sha":"17ed8217bd16637f20f62d82223acc58ce30858d","message":"bulk update","files":[{"operation":"delete","path":"old.txt","sha":"blob123"}]}"#.to_string(),
             ),

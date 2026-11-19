@@ -25,6 +25,7 @@ Clean-room Rust MCP gateway for Forgejo with Keycloak identity and Forgejo ACL e
 | `4.8.0` | Stable Forgejo `16.0.x` and `17.0.x` from `17.0.1`; same-event rerun requires the reviewed `17.0.1` API |
 | `4.9.0` | Same compatibility line; adds bounded issue/pull-request conversation reads and draft-state translation into the work-in-progress title prefix |
 | `4.10.0` | Stable Forgejo `16.0.x` and `17.0.x` from `17.0.1`; adds the governed pull-request branch update |
+| `4.11.0` | Same compatibility line; adds the dedicated `forgejo:pr:review` scope and exact-head review submission |
 
 Version `4.3.0` adds bounded action-run artifact metadata and an authenticated gateway download stream that never exposes the mapped Forgejo credential or artifact bytes through MCP. Version `4.0.0` makes final MCP `2026-07-28` the primary stateless protocol,
 adds `server/discover` and Streamable HTTP metadata validation, and retains the
@@ -120,7 +121,7 @@ includes:
 - Deletes non-default feature branches through mapped identity; repository updates, repository deletion, and branch-protection changes retain exact-payload approval.
 - Builds trusted reverse-proxy identity headers from the mapped principal for deployments that use Forgejo reverse-proxy authentication.
 - Rejects duplicate or malformed principal-map entries and caller-supplied trusted identity headers.
-- Lists bounded issue, pull-request, pull-request review, release, and notification summaries, and submits evidence-backed PR reviews as the mapped reviewer identity. `COMMENT` and `REQUEST_CHANGES` use the already provisioned `forgejo:pr:write` capability; `APPROVED` retains `forgejo:approval:grant`.
+- Lists bounded issue, pull-request, pull-request review, release, and notification summaries, and submits evidence-backed PR reviews as the mapped reviewer identity. `forgejo:pr:review` covers `COMMENT`, `REQUEST_CHANGES`, and `APPROVED`; the deprecated `forgejo:pr:write` and `forgejo:approval:grant` remain accepted for compatibility. Reviews require an exact 40-character head `commit_id`.
 - Reads bounded pull-request metadata, changed-file summaries, and diff text for independent review without exposing a Forgejo token to the caller.
 - Creates additive issue or pull-request comments through the mapped Forgejo principal.
 - Creates pull requests through mapped identity and returns a normalized PR directly at `result.pull_request`.
