@@ -1429,6 +1429,12 @@ fn mcp_operation_input_schema(operation: &str) -> serde_json::Value {
             | "rerun_failed_action_job" => {
                 "owner/repository#<API run id> using list_action_runs id, not the PR number or index_in_repo shown in UI URLs."
             }
+            // A pull request shares the issue index, so one numbered target form
+            // addresses both conversations; name the pull-request spelling here so
+            // a caller never has to guess it from an error message.
+            "create_issue_comment" => {
+                "Conversation target: owner/repository#number (an issue and a pull request share one index), owner/repository#pull/<number>, or forgejo://pull/owner/repository/<number>."
+            }
             _ => "Typed Forgejo target for this operation.",
         };
         add(
@@ -7213,7 +7219,7 @@ fn parse_numbered_target(
         return Err(error_response(
             StatusCode::BAD_REQUEST,
             request_id,
-            "numbered target is required",
+            "target is required: owner/repository#number (an issue and a pull request share one index) or owner/repository#pull/<number>",
         ));
     };
     NumberedTarget::parse(target)
@@ -7638,6 +7644,97 @@ mod tests {
     include!("workflow_dispatch_route_tests.rs");
     include!("action_rerun_route_tests.rs");
     include!("action_identifier_tests.rs");
+
+    #[test]
+    fn create_issue_comment_schema_names_the_pull_request_target_form() {
+        let tools = mcp_tool_descriptors(
+            &OperationRegistry::current(),
+            &BTreeSet::from(["forgejo:issue:write".to_string()]),
+        );
+        let tool = tools
+            .iter()
+            .find(|tool| tool["name"] == "create_issue_comment")
+            .expect("create_issue_comment is in the governed catalog");
+        let description = tool["inputSchema"]["properties"]["target"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(description.contains("owner/repository#pull/<number>"));
+        assert!(description.contains("owner/repository#number"));
+    }
+
+    fn issue_comment_response() -> (u16, &'static str, String) {
+        (
+            201,
+            "application/json",
+            serde_json::json!({
+                "id": 91,
+                "body": "Evidence-backed comment.",
+                "user": {"login": "sa4"},
+                "html_url": "https://forgejo.example/rawholding/example/issues/44#issuecomment-91",
+                "created_at": "2026-11-19T00:00:00Z",
+                "updated_at": "2026-11-19T00:00:00Z"
+            })
+            .to_string(),
+        )
+    }
+
+    #[tokio::test]
+    async fn create_issue_comment_addresses_a_pull_request_for_every_accepted_target_form() {
+        // Regression for Rawholding/Punch#859: a pull request shares the issue
+        // index, so the plain and the pull-explicit spellings must post to the
+        // same comment endpoint instead of producing contradictory parse errors.
+        for target in [
+            "rawholding/example#44",
+            "rawholding/example#pull/44",
+            "forgejo://pull/rawholding/example/44",
+        ] {
+            let fixture = ActionDispatcherFixture::with_scope(
+                vec![issue_comment_response()],
+                2048,
+                "forgejo:issue:write",
+            );
+            let (status, bytes, requests, _, _) = fixture
+                .call_arguments(
+                    "create_issue_comment",
+                    serde_json::json!({"target": target, "body": "Evidence-backed comment."}),
+                    false,
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "target {target}");
+            assert_eq!(requests.len(), 1, "target {target}");
+            assert_eq!(
+                requests[0].0, "POST /api/v1/repos/rawholding/example/issues/44/comments HTTP/1.1",
+                "target {target}"
+            );
+            assert!(requests[0].1, "target {target}");
+            let result: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(result["result"]["id"], 91, "target {target}");
+            assert_eq!(
+                result["result"]["resource_uri"],
+                "forgejo://issue-comment/rawholding/example/44/91",
+                "target {target}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn create_issue_comment_names_the_accepted_target_forms_when_target_is_missing() {
+        let fixture = ActionDispatcherFixture::with_scope(vec![], 2048, "forgejo:issue:write");
+        let (status, bytes, requests, events, _) = fixture
+            .call_arguments(
+                "create_issue_comment",
+                serde_json::json!({"body": "Evidence-backed comment."}),
+                false,
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(requests.is_empty());
+        assert!(events.is_empty());
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("target is required"), "{text}");
+        assert!(text.contains("owner/repository#number"), "{text}");
+        assert!(text.contains("owner/repository#pull/<number>"), "{text}");
+    }
 
     fn action_run_response() -> (u16, &'static str, String) {
         (200, "application/json", serde_json::json!({"id":44,"commit_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","repository":{"id":9,"full_name":"rawholding/example"}}).to_string())

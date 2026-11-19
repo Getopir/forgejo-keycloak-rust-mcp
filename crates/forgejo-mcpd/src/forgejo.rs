@@ -1402,7 +1402,9 @@ pub fn normalize_review_commit_id(value: &str) -> Result<String, ForgejoError> {
 pub enum ForgejoError {
     #[error("repository target must be owner/repository")]
     InvalidTarget,
-    #[error("numbered target must be owner/repository#number")]
+    #[error(
+        "numbered target must be owner/repository#number or owner/repository#pull/<number>; forgejo://issue/owner/repository/<number> and forgejo://pull/owner/repository/<number> are also accepted"
+    )]
     InvalidNumberedTarget,
     #[error(
         "branch target must be owner/repository@branch or forgejo://branch/owner/repository/branch"
@@ -5565,6 +5567,12 @@ impl NumberedTarget {
             return Self::parse_owner_repo_number_parts(target);
         }
         if let Some((repo_target, number)) = value.rsplit_once('#') {
+            // An issue and a pull request share one index in Forgejo, so
+            // `owner/repository#<number>` already addresses a pull request.
+            // `owner/repository#pull/<number>` is the explicit spelling a caller
+            // writes when it wants to say "pull request" out loud; it resolves to
+            // the same numbered target instead of a contradictory parse error.
+            let number = number.strip_prefix("pull/").unwrap_or(number);
             return Ok(Self {
                 repository: RepositoryTarget::parse(repo_target)?,
                 number: parse_positive_number(number)?,
@@ -8716,7 +8724,18 @@ mod tests {
         assert_eq!(target.repository.owner, "rawholding");
         assert_eq!(target.repository.repo, "example");
         assert_eq!(target.number, 8);
+
+        // A pull request shares the issue index, so the explicit pull spelling
+        // must resolve to the same numbered target as the plain one.
+        let plain = NumberedTarget::parse("rawholding/example#9").unwrap();
+        let explicit = NumberedTarget::parse("rawholding/example#pull/9").unwrap();
+        assert_eq!(explicit.repository.owner, plain.repository.owner);
+        assert_eq!(explicit.repository.repo, plain.repository.repo);
+        assert_eq!(explicit.number, plain.number);
+
         assert!(NumberedTarget::parse("rawholding/example#0").is_err());
+        assert!(NumberedTarget::parse("rawholding/example#pull/0").is_err());
+        assert!(NumberedTarget::parse("rawholding/example#pull/").is_err());
         assert!(NumberedTarget::parse("rawholding/example/not-a-number").is_err());
     }
 
