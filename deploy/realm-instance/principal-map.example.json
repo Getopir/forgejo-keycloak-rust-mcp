@@ -1,0 +1,15 @@
+{
+  "mappings": [
+    {
+      "issuer": "https://sso.example.org/realms/agents",
+      "subject": "00000000-0000-0000-0000-000000000001",
+      "forgejo_login": "agent-one",
+      "forgejo_user_id": 42,
+      "forgejo_email": "agent-one@example.org",
+      "forgejo_full_name": "Agent One",
+      "enabled": true,
+      "principal_type": "agent",
+      "api_token_env": "FORGEJO_AGENT_ONE_TOKEN"
+    }
+  ]
+}
