@@ -32,6 +32,11 @@ def patch_sources(root: Path, lock: dict) -> dict[str, str]:
         "\treturn db.ListOptions{\n\t\tPage:     ctx.FormInt(\"page\"),\n\t\tPageSize: convert.ToCorrectPageSize(ctx.FormInt(\"limit\")),\n\t}\n",
         "\tlistOptions := db.ListOptions{\n\t\tPage:     ctx.FormInt(\"page\"),\n\t\tPageSize: convert.ToCorrectPageSize(ctx.FormInt(\"limit\")),\n\t}\n\tlistOptions.SetDefaultValues()\n\treturn listOptions\n")
 
+    name = "models/db/list.go"
+    sources[name] = replace_once(sources[name],
+        "\tpage, pageSize := opts.GetPage(), opts.GetPageSize()\n\tif !opts.IsListAll() && pageSize > 0 && page >= 1 {\n\t\tsess.Limit(pageSize, (page-1)*pageSize)\n\t}\n",
+        "\tpage, pageSize := opts.GetPage(), opts.GetPageSize()\n\tif page < 1 {\n\t\tpage = 1\n\t}\n\tif !opts.IsListAll() && pageSize > 0 {\n\t\tsess.Limit(pageSize, (page-1)*pageSize)\n\t}\n")
+
     name = "routers/api/v1/repo/patch.go"
     sources[name] = replace_once(sources[name], 'import (\n', 'import (\n\t"encoding/hex"\n')
     sources[name] += '''
@@ -133,6 +138,10 @@ def prepare(archive: Path, destination: Path, lock: dict) -> dict:
     if test.exists():
         raise ValueError("upstream already owns the actions pagination regression test path")
     shutil.copyfile(Path(__file__).with_name("actions_pagination_test.go"), test)
+    test = root / "models/db/find_and_count_page_test.go"
+    if test.exists():
+        raise ValueError("upstream already owns the FindAndCount page regression test path")
+    shutil.copyfile(Path(__file__).with_name("find_and_count_page_test.go"), test)
     return {"version": lock["version"], "archiveSha256": lock["sha256"], "files": files}
 
 
