@@ -27,6 +27,11 @@ def patch_sources(root: Path, lock: dict) -> dict[str, str]:
             raise ValueError(f"unreviewed Forgejo source: {name}")
         sources[name] = data.decode("utf-8")
 
+    name = "routers/api/v1/utils/page.go"
+    sources[name] = replace_once(sources[name],
+        "\treturn db.ListOptions{\n\t\tPage:     ctx.FormInt(\"page\"),\n\t\tPageSize: convert.ToCorrectPageSize(ctx.FormInt(\"limit\")),\n\t}\n",
+        "\tlistOptions := db.ListOptions{\n\t\tPage:     ctx.FormInt(\"page\"),\n\t\tPageSize: convert.ToCorrectPageSize(ctx.FormInt(\"limit\")),\n\t}\n\tlistOptions.SetDefaultValues()\n\treturn listOptions\n")
+
     name = "routers/api/v1/repo/patch.go"
     sources[name] = replace_once(sources[name], 'import (\n', 'import (\n\t"encoding/hex"\n')
     sources[name] += '''
@@ -124,6 +129,10 @@ def prepare(archive: Path, destination: Path, lock: dict) -> dict:
     if test.exists():
         raise ValueError("upstream already owns the attachment HTTP regression test path")
     shutil.copyfile(Path(__file__).with_name("actions_attachment_http_test.go"), test)
+    test = root / "routers/api/v1/repo/actions_pagination_test.go"
+    if test.exists():
+        raise ValueError("upstream already owns the actions pagination regression test path")
+    shutil.copyfile(Path(__file__).with_name("actions_pagination_test.go"), test)
     return {"version": lock["version"], "archiveSha256": lock["sha256"], "files": files}
 
 
