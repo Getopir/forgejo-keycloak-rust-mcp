@@ -7,6 +7,8 @@ This adapter adds an authenticated `/diffpatch-cas` route to the hash-pinned For
 
 The ordinary upstream route is not a compatibility fallback. A stock or rolled-back backend has no `/diffpatch-cas` route and cannot perform these writes. The `X-Forgejo-Diffpatch-CAS: commit-sha-v1` response header advertises support; the unique route and reference lease enforce it. The backend reports its real build version.
 
+The adapter also normalizes API list pagination: a missing, zero or negative `page` becomes page 1, and an absent `limit` uses the documented default page size. Without that normalization `GET /repos/{owner}/{repo}/actions/runs` and `.../actions/tasks` skipped the query limit and scanned the whole action table, loading attributes for every row until the request timed out. The image build runs a regression test for both endpoints with an absent, zero and negative page and with an absent limit.
+
 Readback returns the actual tree object ID from the tree API and includes file-type changes in the commit's modified-file list. Acceptance independently reconstructs the complete root tree digest and compares the exact changed paths, modes and blob bytes; a commit ID presented as a tree ID or an omitted type change fails acceptance.
 
 ## Build and acceptance
