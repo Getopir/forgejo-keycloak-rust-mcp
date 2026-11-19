@@ -800,6 +800,29 @@ pub struct CommitStatusSummary {
     pub description: Option<String>,
 }
 
+/// One pull-request check plus the identity of the action run behind it.
+///
+/// A check's `target_url` is a browser path (`.../actions/runs/<index>/jobs/<n>`);
+/// its run segment is `index_in_repo`, never the API run id. Resolving each
+/// distinct run here lets a caller fetch the exact jobs and log without paging
+/// the repository-wide run history, and distinguishes a retained run from one
+/// the forge no longer has.
+#[derive(Debug, Clone, Serialize)]
+pub struct PullRequestCheckSummary {
+    pub context: Option<String>,
+    pub status: Option<String>,
+    pub target_url: Option<String>,
+    pub url: Option<String>,
+    pub description: Option<String>,
+    /// The `index_in_repo` parsed from `target_url`, when the status names an action run.
+    pub run_number: Option<u64>,
+    /// The API run id resolved for `run_number`; absent when unresolved or no longer retained.
+    pub run_id: Option<u64>,
+    /// True when the status names an action run that the repository no longer retains,
+    /// so no job log can be fetched for it. False when the run is present or not referenced.
+    pub log_unavailable: bool,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct PullRequestChecksSummary {
     pub resource_uri: String,
@@ -810,7 +833,7 @@ pub struct PullRequestChecksSummary {
     pub total_status_count: usize,
     pub returned_status_count: usize,
     pub statuses_truncated: bool,
-    pub statuses: Vec<CommitStatusSummary>,
+    pub statuses: Vec<PullRequestCheckSummary>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2990,15 +3013,59 @@ impl ForgejoClient {
                 Self::MAX_STATUS_RESPONSE_BYTES,
             )
             .await?;
-        Ok((
-            PullRequestChecksSummary::from_combined_status(
-                combined,
-                target,
-                &pull.resource_uri,
-                head_sha,
-            ),
-            pull_status,
-        ))
+        let mut summary = PullRequestChecksSummary::from_combined_status(
+            combined,
+            target,
+            &pull.resource_uri,
+            head_sha.clone(),
+        );
+        for run_number in summary.unresolved_run_numbers() {
+            let run = self
+                .action_run_by_number(token, &target.repository, &head_sha, run_number)
+                .await?;
+            summary.resolve_run(run_number, run.map(|run| run.id));
+        }
+        Ok((summary, pull_status))
+    }
+
+    /// Reads the one action run that reported `run_number` for `head_sha`.
+    ///
+    /// Forgejo filters on repository-wide `index_in_repo` here, so a single
+    /// bounded request turns a check's browser run number into its API run id
+    /// without paging the complete run history. `None` means the repository no
+    /// longer retains a run with that number at this head.
+    async fn action_run_by_number(
+        &self,
+        token: &str,
+        target: &RepositoryTarget,
+        head_sha: &str,
+        run_number: u64,
+    ) -> Result<Option<ActionRunSummary>, ForgejoError> {
+        let url = format!(
+            "{}/api/v1/repos/{}/{}/actions/runs",
+            self.base_url, target.owner, target.repo
+        );
+        let query = [
+            ("head_sha", head_sha.to_string()),
+            ("run_number", run_number.to_string()),
+            ("limit", "1".to_string()),
+        ];
+        let (response, _) = self
+            .get_json_bounded::<ForgejoActionRunList>(
+                token,
+                url,
+                &query,
+                Self::MAX_STATUS_RESPONSE_BYTES,
+            )
+            .await?;
+        // Both pinned Forgejo contracts filter on repository-wide
+        // `run_number`; `index_in_repo` is undocumented and may be absent, so
+        // the filtered first row is authoritative.
+        Ok(response
+            .workflow_runs
+            .into_iter()
+            .next()
+            .map(|run| ActionRunSummary::from_run(run, target)))
     }
 
     pub async fn get_pull_request_by_branch(
@@ -5684,7 +5751,60 @@ impl CommitStatusReadiness {
     }
 }
 
+impl PullRequestCheckSummary {
+    fn from_status_bounded(value: ForgejoCommitStatus) -> Self {
+        let summary = CommitStatusSummary::from_status_bounded(value);
+        let run_number = summary.target_url.as_deref().and_then(ui_run_number);
+        Self {
+            context: summary.context,
+            status: summary.status,
+            target_url: summary.target_url,
+            url: summary.url,
+            description: summary.description,
+            run_number,
+            run_id: None,
+            log_unavailable: false,
+        }
+    }
+}
+
+/// Parses the run segment out of a browser action path such as
+/// `/Rawholding/Punch/actions/runs/5134/jobs/1`. The segment is
+/// `index_in_repo`; it is not an API run id.
+fn ui_run_number(target_url: &str) -> Option<u64> {
+    let (_, after_marker) = target_url.split_once("/actions/runs/")?;
+    let digits = after_marker.split('/').next()?;
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
 impl PullRequestChecksSummary {
+    /// Distinct run numbers still awaiting an API run id, in first-seen order.
+    fn unresolved_run_numbers(&self) -> Vec<u64> {
+        let mut numbers = Vec::new();
+        for status in &self.statuses {
+            if let Some(run_number) = status.run_number
+                && status.run_id.is_none()
+                && !numbers.contains(&run_number)
+            {
+                numbers.push(run_number);
+            }
+        }
+        numbers
+    }
+
+    fn resolve_run(&mut self, run_number: u64, run_id: Option<u64>) {
+        for status in &mut self.statuses {
+            if status.run_number != Some(run_number) {
+                continue;
+            }
+            status.run_id = run_id;
+            status.log_unavailable = run_id.is_none();
+        }
+    }
+
     fn from_combined_status(
         combined: ForgejoCombinedStatus,
         target: &NumberedTarget,
@@ -5699,7 +5819,7 @@ impl PullRequestChecksSummary {
             .statuses
             .unwrap_or_default()
             .into_iter()
-            .map(CommitStatusSummary::from_status_bounded)
+            .map(PullRequestCheckSummary::from_status_bounded)
             .collect::<Vec<_>>();
         let observed_total = statuses.len();
         let total_status_count = declared_total.unwrap_or(observed_total).max(observed_total);
@@ -8418,6 +8538,141 @@ mod tests {
                 "GET /api/v1/repos/rawholding/example/commits/abc123/status HTTP/1.1\r\n"
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn pull_request_checks_resolves_ui_run_number_to_api_run_id() {
+        let pull = serde_json::json!({
+            "number": 42,
+            "title": "Ready",
+            "state": "open",
+            "html_url": "https://forgejo.example/rawholding/example/pulls/42",
+            "head": {"ref": "feature", "sha": "abc123"},
+            "base": {"ref": "main", "sha": "def456"}
+        })
+        .to_string();
+        let combined = serde_json::json!({
+            "sha": "abc123",
+            "state": "failure",
+            "total_count": 2,
+            "statuses": [
+                {
+                    "context": "Punch validation / source validation",
+                    "status": "failure",
+                    "target_url": "/Rawholding/Example/actions/runs/5134/jobs/1",
+                    "description": "Failing after 7m50s"
+                },
+                {
+                    "context": "Punch validation / validate",
+                    "status": "failure",
+                    "target_url": "/Rawholding/Example/actions/runs/5134/jobs/0",
+                    "description": "Failing after 2s"
+                }
+            ]
+        })
+        .to_string();
+        let runs = serde_json::json!({
+            "total_count": 1,
+            "workflow_runs": [{
+                "id": 17833,
+                "index_in_repo": 5134,
+                "commit_sha": "abc123",
+                "event": "pull_request",
+                "status": "failure"
+            }]
+        })
+        .to_string();
+        let (address, server) = spawn_json_sequence(vec![
+            ("200 OK", pull),
+            ("200 OK", combined),
+            ("200 OK", runs),
+        ]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let target = NumberedTarget::parse("rawholding/example#42").unwrap();
+
+        let (summary, _) = client.pull_request_checks("token", &target).await.unwrap();
+
+        for status in &summary.statuses {
+            assert_eq!(status.run_number, Some(5134));
+            assert_eq!(status.run_id, Some(17833));
+            assert!(!status.log_unavailable);
+        }
+        assert_eq!(
+            server.join().unwrap(),
+            vec![
+                "GET /api/v1/repos/rawholding/example/pulls/42 HTTP/1.1\r\n",
+                "GET /api/v1/repos/rawholding/example/commits/abc123/status HTTP/1.1\r\n",
+                "GET /api/v1/repos/rawholding/example/actions/runs?head_sha=abc123&run_number=5134&limit=1 HTTP/1.1\r\n"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn pull_request_checks_marks_a_retired_run_as_log_unavailable() {
+        let pull = serde_json::json!({
+            "number": 42,
+            "title": "Ready",
+            "state": "open",
+            "html_url": "https://forgejo.example/rawholding/example/pulls/42",
+            "head": {"ref": "feature", "sha": "abc123"},
+            "base": {"ref": "main", "sha": "def456"}
+        })
+        .to_string();
+        let combined = serde_json::json!({
+            "sha": "abc123",
+            "state": "failure",
+            "total_count": 1,
+            "statuses": [{
+                "context": "Punch validation / source validation",
+                "status": "failure",
+                "target_url": "/Rawholding/Example/actions/runs/4001/jobs/1",
+                "description": "Failing after 7m50s"
+            }]
+        })
+        .to_string();
+        let runs = serde_json::json!({"total_count": 0, "workflow_runs": []}).to_string();
+        let (address, server) = spawn_json_sequence(vec![
+            ("200 OK", pull),
+            ("200 OK", combined),
+            ("200 OK", runs),
+        ]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let target = NumberedTarget::parse("rawholding/example#42").unwrap();
+
+        let (summary, _) = client.pull_request_checks("token", &target).await.unwrap();
+
+        assert_eq!(summary.statuses[0].run_number, Some(4001));
+        assert_eq!(summary.statuses[0].run_id, None);
+        assert!(summary.statuses[0].log_unavailable);
+        assert_eq!(server.join().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn keeps_only_actions_run_numbers_from_target_urls() {
+        assert_eq!(
+            ui_run_number("/Rawholding/Punch/actions/runs/5134/jobs/1"),
+            Some(5134)
+        );
+        assert_eq!(
+            ui_run_number("https://forgejo.example/owner/repo/actions/runs/17/jobs/0/attempt/2"),
+            Some(17)
+        );
+        assert_eq!(
+            ui_run_number("/owner/repo/actions/runs/not-a-number/jobs/0"),
+            None
+        );
+        assert_eq!(ui_run_number("/owner/repo/statuses/123"), None);
+        assert_eq!(ui_run_number(""), None);
     }
 
     #[tokio::test]

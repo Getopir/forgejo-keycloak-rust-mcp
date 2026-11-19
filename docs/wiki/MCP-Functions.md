@@ -7,7 +7,7 @@ both `required_forgejo_version` and `verified_forgejo_version`.
 
 The current release exposes:
 
-CI diagnostic targets use `list_action_runs.id`, which differs from the browser's `index_in_repo` and the PR number. The [diagnostic reference](../mcp-functions.md#exact-attempt-ci-diagnostics) describes the run-to-job lookup before reading a log.
+`get_pr_checks` resolves each check's browser run number to the API `run_id` and sets `log_unavailable` when the repository no longer retains that run. Elsewhere, CI diagnostic targets use `list_action_runs.id`, which differs from the browser's `index_in_repo` and the PR number. The [diagnostic reference](../mcp-functions.md#exact-attempt-ci-diagnostics) describes the run-to-job lookup before reading a log.
 
 The gateway also provides exact-head `list_action_run_jobs` and terminal-attempt `get_action_job_logs` under `forgejo:repo:read`. Their typed JSON bodies require `expected_head_sha`; log reads also require the real `job_id` and `attempt`. The gateway verifies run/repository/job identity before and after transfer, rejects partial/redirect/error responses, redacts before bounding text, and reports completeness and redacted-byte digests. It never forwards upstream credentials or error bodies. Use the [full diagnostic reference](../mcp-functions.md#exact-attempt-ci-diagnostics) for fields and limits. Review summaries include upstream `commit_id`, full body, login-string `user`, and dismissal/staleness flags; no state is converted into a PASS verdict.
 

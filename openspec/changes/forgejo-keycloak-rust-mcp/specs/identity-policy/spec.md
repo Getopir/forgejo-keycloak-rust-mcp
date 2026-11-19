@@ -281,9 +281,16 @@ The gateway SHALL provide a curated set of named Forgejo tools instead of arbitr
 
 - **WHEN** a mapped principal calls `get_pr_checks` for `owner/repository#number` with `forgejo:pr:read`
 - **THEN** the gateway SHALL resolve the pull request head SHA and retrieve its combined status through the mapped principal
-- **AND** SHALL return at most 50 bounded check summaries with truncation metadata
+- **AND** SHALL resolve each distinct action-run number named by a check's `target_url` to its API `run_id` through one bounded repository-scoped run read per distinct number
+- **AND** SHALL return at most 50 bounded check summaries with truncation metadata, each carrying `run_number`, `run_id` and `log_unavailable`
 - **AND** SHALL enforce fixed downstream response-byte and request-timeout limits
 - **AND** SHALL require no approval because the operation is read-only
+
+#### Scenario: Retired pull-request check run
+
+- **WHEN** a returned check names an action run that the repository no longer retains
+- **THEN** the gateway SHALL set that summary's `log_unavailable` to `true` and return no `run_id`
+- **AND** SHALL return the remaining check summaries instead of failing the read
 
 #### Scenario: Invalid pull-request check input
 
