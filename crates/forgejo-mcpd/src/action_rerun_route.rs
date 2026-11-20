@@ -17,7 +17,7 @@ pub(super) async fn rerun_response(
     audit_body.approval_id = None;
     let record = |body: &McpProbeRequest, mapping: Option<&PrincipalMapping>, verdict, status| {
         (state.action_audit_recorder)(&decision_audit_event(
-            request_id, &principal, mapping, body, &decision, verdict, status,
+            request_id, &principal, mapping, body, &decision, verdict, status, None,
         ));
     };
     let parsed = (|| {

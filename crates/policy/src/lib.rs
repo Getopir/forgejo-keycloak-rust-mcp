@@ -245,7 +245,7 @@ impl OperationRegistry {
                 scope: "forgejo:org:admin",
                 risk: RiskClass::WriteMutating,
                 approval_required: true,
-                description: "Set branch approval and CI requirements, optionally creating an absent main rule, after independent exact-payload approval.",
+                description: "Set branch approval, CI, push/merge whitelist, stale-approval and rejected-review requirements, optionally creating an absent main rule, after independent exact-payload approval.",
             },
             Operation {
                 name: "grant_repository_collaborator_access",
@@ -1668,6 +1668,28 @@ mod tests {
         assert_eq!(token.scope, ACTION_RUNNER_ADMIN_SCOPE);
         assert_eq!(token.risk, RiskClass::Secret);
         assert!(!token.approval_required);
+    }
+
+    #[test]
+    fn branch_protection_changes_only_use_the_explicit_approval_gated_operation() {
+        assert_eq!(
+            semantic_operation("PATCH", "/repos/{owner}/{repo}/branch_protections/{name}"),
+            Some("update_branch_protection")
+        );
+        let registry = OperationRegistry::current();
+        let operation = registry.operation("update_branch_protection").unwrap();
+        assert_eq!(operation.scope, "forgejo:org:admin");
+        assert!(operation.approval_required);
+        let catalog = ForgejoApiCatalog::current().unwrap();
+        let endpoint = catalog
+            .endpoints
+            .iter()
+            .find(|endpoint| {
+                endpoint.method == "PATCH"
+                    && endpoint.path == "/repos/{owner}/{repo}/branch_protections/{name}"
+            })
+            .expect("the branch-protection PATCH endpoint is catalogued");
+        assert_eq!(endpoint.exposure, EndpointExposure::SemanticOverlay);
     }
 
     #[test]
