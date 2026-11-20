@@ -26,6 +26,7 @@ Clean-room Rust MCP gateway for Forgejo with Keycloak identity and Forgejo ACL e
 | `4.9.0` | Same compatibility line; adds bounded issue/pull-request conversation reads and draft-state translation into the work-in-progress title prefix |
 | `4.10.0` | Stable Forgejo `16.0.x` and `17.0.x` from `17.0.1`; adds the governed pull-request branch update |
 | `4.11.0` | Same compatibility line; adds the dedicated `forgejo:pr:review` scope and exact-head review submission |
+| `4.12.0` | Same compatibility line; adds governed per-pull-request merge reservations |
 
 Version `4.3.0` adds bounded action-run artifact metadata and an authenticated gateway download stream that never exposes the mapped Forgejo credential or artifact bytes through MCP. Version `4.0.0` makes final MCP `2026-07-28` the primary stateless protocol,
 adds `server/discover` and Streamable HTTP metadata validation, and retains the

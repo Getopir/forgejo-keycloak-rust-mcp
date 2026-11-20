@@ -94,6 +94,8 @@ High-risk operations use file-backed, single-use approval records:
 - executor and approver must be different mapped principals;
 - approvals are consumed before Forgejo mutation calls.
 
+With `FORGEJO_MCPD_REQUIRE_MERGE_RESERVATION`, a merge approval is additionally the pull request's single integration reservation: the ordered open/unmerged, exact-head, independent-approval and required-check answers are recorded on it, a second principal is refused while it is active, an active takeover needs a bounded justification, expiry is explicit, and an already-merged pull request settles without error while revoking the unused record.
+
 Protected-branch merge and destructive repository administration retain approval. Ordinary file, branch, pull-request, release, release-asset, and wiki work relies on mapped identity, scopes, Forgejo ACLs, and audit records without requiring a second principal. `upload_release_asset` consumes an at-most-8-MiB hash-bound staged payload only after Forgejo accepts the multipart upload. Successful `create_pull_request` responses return a normalized PR directly at `result.pull_request` and a richer `result.readback`; sparse Forgejo create responses trigger authoritative base/head or open-PR readback. Merge reads back the PR by number, reports exact failing check contexts, and closes open no-diff PRs as stale with a comment.
 
 ## Generated API Coverage

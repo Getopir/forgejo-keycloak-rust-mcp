@@ -25,6 +25,7 @@ Configure the daemon with these values:
 - Maximum page limit for bounded list responses.
 - Approval store path for short-lived high-risk operation approvals.
 - Approval TTL in seconds.
+- Merge reservations: `FORGEJO_MCPD_REQUIRE_MERGE_RESERVATION` makes one merge approval the pull request's single reservation, admitted only after the ordered open/unmerged, exact-head, independent-review and required-check observations. Off by default; an active reservation expires with the approval TTL and may be taken over only with a bounded `takeover_reason`.
 - Runner registration-token staging: `FORGEJO_MCPD_RUNNER_TOKEN_DIR` (default `runner-tokens` beside the approval store) and `FORGEJO_MCPD_RUNNER_TOKEN_TTL_SECONDS` (default `900`, accepted 60–3600). The MCP response returns only a reference, consume path, and expiry; a bounded host step with filesystem access reads the mode-0600 token file and removes it.
 - Durable audit JSONL path through `FORGEJO_MCPD_AUDIT_LOG` or `--audit-log`.
 - Per-agent token-bucket capacity, refill window, and maximum tracked-agent count.
