@@ -156,5 +156,8 @@ review before implementation starts.
 ## What this document is not
 
 Not an implementation, not an approval, not a claim that either path is
-already available, and not a change to any public behavior. The Research ↔
-Plan project setup in `Rawholding/Punch-plugins#137` remains HOLD.
+already available, and not a change to any public behavior. This proposal
+does not authorize, start, or deliver the Research ↔ Plan project setup;
+that separate delivery (`Rawholding/Punch-plugins#137`–`#143`) has its own
+owner start instruction (`Rawholding/Punch-plugins#144`), its own owners,
+and its own acceptance, outside this document.
