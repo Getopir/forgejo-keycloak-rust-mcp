@@ -29,6 +29,8 @@
 | `--approval-store` | `FORGEJO_MCPD_APPROVAL_STORE` | No | Path to an append-only JSONL file for short-lived approval records. Required to validate approval IDs for high-risk gates. |
 | `--audit-log` | `FORGEJO_MCPD_AUDIT_LOG` | No | Path to an append-only JSONL file that receives structured audit events. |
 | `--approval-ttl-seconds` | `FORGEJO_MCPD_APPROVAL_TTL_SECONDS` | No | Approval lifetime in seconds. Defaults to `900`. |
+| `--runner-token-dir` | `FORGEJO_MCPD_RUNNER_TOKEN_DIR` | No | Directory for mode-0600 staged runner registration-token files. Defaults to `runner-tokens` beside the approval store. Required for `get_action_runner_registration_token`; configure it beneath a volume the bounded host step can read. |
+| `--runner-token-ttl-seconds` | `FORGEJO_MCPD_RUNNER_TOKEN_TTL_SECONDS` | No | Lifetime of a staged runner registration-token file in seconds. Defaults to `900`; accepted range is 60 through 3600. |
 | `--agent-rate-limit-requests` | `FORGEJO_MCPD_AGENT_RATE_LIMIT_REQUESTS` | No | Token-bucket capacity for each enabled mapped agent. Defaults to `600`. |
 | `--agent-rate-limit-window-seconds` | `FORGEJO_MCPD_AGENT_RATE_LIMIT_WINDOW_SECONDS` | No | Time in seconds for a full per-agent bucket refill. Defaults to `60`. |
 | `--agent-rate-limit-max-agents` | `FORGEJO_MCPD_AGENT_RATE_LIMIT_MAX_AGENTS` | No | Maximum agent identities tracked in memory. Defaults to `10000`; new identities fail closed when the bound is full. |
@@ -90,6 +92,8 @@ For the current release, useful scopes are:
 - `forgejo:release:write`
 - `forgejo:notification:read`
 - `forgejo:org:admin`
+- `forgejo:runner:read`
+- `forgejo:runner:admin`
 - `forgejo:approval:grant`
 
 Repository reviewers use `forgejo:pr:review` for `COMMENT`,
@@ -216,6 +220,8 @@ export FORGEJO_MCPD_APPROVAL_TTL_SECONDS=900
 The approval file is append-only JSONL. Store it on a filesystem readable and writable only by the gateway service account. Do not place it inside the public repository, a web root, or a shared workspace.
 
 Approval-backed execution requires a different mapped principal from the one that created the approval. For example, a human maintainer can create an approval and an identified agent can execute it, or one service principal can approve and another service principal can execute. Reusing the same mapped Forgejo login for both roles is denied.
+
+`get_action_runner_registration_token` stages short-lived tokens outside model context. Set `FORGEJO_MCPD_RUNNER_TOKEN_DIR` to a directory beneath the gateway service account's filesystem boundary that the bounded host step can read. Files are created with mode 0600, contain only the token value, and are purged when older than `FORGEJO_MCPD_RUNNER_TOKEN_TTL_SECONDS` (default 900; 60–3600). The MCP response returns the reference, consume path, and expiry, never the token. `delete_action_runner` remains an approval-gated destructive operation and requires `forgejo:runner:admin`.
 
 ## Durable Audit Export
 

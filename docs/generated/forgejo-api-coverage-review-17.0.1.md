@@ -14,7 +14,10 @@ endpoint adds four optional filters (`step`, `q`, `qi`, `format`); the gateway
 does not expose them and retains the existing plaintext attempt request.
 The 119 reachable DTO/response references lose no fields or existing field
 types. Existing operation authorization remains covered by the policy and
-authenticated dispatcher tests.
+authenticated dispatcher tests. Nine runner endpoints that already existed in
+`16.0.0` are now reviewed semantic overlays for `list_action_runners`,
+`get_action_runner_registration_token`, and `delete_action_runner`; they add no
+new routes.
 
 | Added method | Path | Operation ID | Exposure |
 | --- | --- | --- | --- |

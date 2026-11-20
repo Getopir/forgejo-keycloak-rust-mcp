@@ -1010,6 +1010,248 @@ pub struct ActionRunPage {
     pub next_cursor: Option<String>,
 }
 
+/// One reviewed runner-registration scope. The admin scope is explicit so a
+/// bare organization name can never silently widen to the whole instance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunnerScopeTarget {
+    Repository(RepositoryTarget),
+    Organization(String),
+    Admin,
+}
+
+impl RunnerScopeTarget {
+    pub fn parse(value: &str) -> Result<Self, ForgejoError> {
+        let value = value.trim();
+        if value.is_empty() {
+            return Err(ForgejoError::InvalidRunnerTarget);
+        }
+        if value == "forgejo://admin" {
+            return Ok(Self::Admin);
+        }
+        if let Some(organization) = value.strip_prefix("forgejo://organization/") {
+            return Self::organization(organization);
+        }
+        if let Some(repository) = value
+            .strip_prefix("forgejo://repository/")
+            .or_else(|| value.strip_prefix("forgejo://repo/"))
+        {
+            return RepositoryTarget::parse(repository).map(Self::Repository);
+        }
+        if value.contains('/') {
+            return RepositoryTarget::parse(value).map(Self::Repository);
+        }
+        Self::organization(value)
+    }
+
+    fn organization(value: &str) -> Result<Self, ForgejoError> {
+        let organization = value.trim().trim_end_matches('/');
+        if !valid_repository_segment(organization) {
+            return Err(ForgejoError::InvalidRunnerTarget);
+        }
+        Ok(Self::Organization(organization.to_string()))
+    }
+
+    pub fn is_admin(&self) -> bool {
+        matches!(self, Self::Admin)
+    }
+
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Repository(_) => "repository",
+            Self::Organization(_) => "organization",
+            Self::Admin => "admin",
+        }
+    }
+
+    pub fn resource_uri(&self) -> String {
+        match self {
+            Self::Repository(target) => target.resource_uri(),
+            Self::Organization(organization) => {
+                format!("forgejo://organization/{organization}")
+            }
+            Self::Admin => "forgejo://admin".to_string(),
+        }
+    }
+
+    fn path(&self) -> String {
+        match self {
+            Self::Repository(target) => {
+                format!("/repos/{}/{}/actions/runners", target.owner, target.repo)
+            }
+            Self::Organization(organization) => format!(
+                "/orgs/{}/actions/runners",
+                percent_encode_path_segment(organization)
+            ),
+            Self::Admin => "/admin/actions/runners".to_string(),
+        }
+    }
+
+    fn runner_path(&self, runner_id: u64) -> String {
+        format!("{}/{runner_id}", self.path())
+    }
+
+    fn registration_token_path(&self) -> String {
+        format!("{}/registration-token", self.path())
+    }
+
+    fn visible_query(&self) -> (&'static str, String) {
+        // Repository and organization inventory must prove directly owned
+        // registrations. Admin inventory intentionally includes every visible
+        // runner so a split pool can be verified from one readback.
+        match self {
+            Self::Admin => ("visible", "true".to_string()),
+            Self::Repository(_) | Self::Organization(_) => ("visible", "false".to_string()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ActionRunnerSummary {
+    pub resource_uri: String,
+    pub id: u64,
+    pub uuid: String,
+    pub name: String,
+    pub labels: Vec<String>,
+    pub labels_truncated: bool,
+    pub status: Option<String>,
+    /// Forgejo reports `active` while a task is executing on that
+    /// registration; `idle` means online and unoccupied.
+    pub busy: bool,
+    pub version: Option<String>,
+    pub ephemeral: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ActionRunnerPage {
+    pub items: Vec<ActionRunnerSummary>,
+    pub limit: u32,
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ForgejoActionRunner {
+    id: u64,
+    #[serde(default)]
+    uuid: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    labels: Vec<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    version: Option<String>,
+    #[serde(default)]
+    ephemeral: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteActionRunnerOptions {
+    pub runner_id: u64,
+    pub expected_uuid: String,
+}
+
+impl DeleteActionRunnerOptions {
+    pub fn from_body(body: Option<&str>) -> Result<Self, ForgejoError> {
+        let Some(body) = body.map(str::trim).filter(|body| !body.is_empty()) else {
+            return Err(ForgejoError::InvalidRunnerDeleteOptions);
+        };
+        let options: Self =
+            serde_json::from_str(body).map_err(|_| ForgejoError::InvalidRunnerDeleteOptions)?;
+        options.validate()?;
+        Ok(options)
+    }
+
+    fn validate(&self) -> Result<(), ForgejoError> {
+        if self.runner_id == 0 || !valid_runner_uuid(&self.expected_uuid) {
+            return Err(ForgejoError::InvalidRunnerDeleteOptions);
+        }
+        Ok(())
+    }
+
+    pub fn normalized_uuid(&self) -> String {
+        self.expected_uuid.trim().to_ascii_lowercase()
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ForgejoRegistrationToken {
+    #[serde(default)]
+    token: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DeleteActionRunnerResult {
+    pub resource_uri: String,
+    pub runner_id: u64,
+    pub uuid: String,
+    pub deleted: bool,
+    pub already_absent: bool,
+}
+
+impl ActionRunnerSummary {
+    fn from_runner(runner: ForgejoActionRunner, target: &RunnerScopeTarget) -> Self {
+        let mut labels_truncated = runner.labels.len() > 50;
+        let labels = runner
+            .labels
+            .into_iter()
+            .take(50)
+            .map(|label| bounded_runner_text(label, 255, Some(&mut labels_truncated)))
+            .collect::<Vec<_>>();
+        let status = runner
+            .status
+            .map(|status| bounded_runner_text(status, 32, None));
+        Self {
+            resource_uri: runner_resource_uri(target, runner.id),
+            id: runner.id,
+            uuid: bounded_runner_text(runner.uuid, 64, None),
+            name: bounded_runner_text(runner.name, 255, None),
+            labels,
+            labels_truncated,
+            busy: status.as_deref() == Some("active"),
+            status,
+            version: runner
+                .version
+                .map(|version| bounded_runner_text(version, 128, None)),
+            ephemeral: runner.ephemeral,
+        }
+    }
+}
+
+fn bounded_runner_text(value: String, max_chars: usize, truncated: Option<&mut bool>) -> String {
+    if value.chars().count() <= max_chars {
+        return value;
+    }
+    if let Some(truncated) = truncated {
+        *truncated = true;
+    }
+    value.chars().take(max_chars).collect()
+}
+
+fn runner_resource_uri(target: &RunnerScopeTarget, runner_id: u64) -> String {
+    match target {
+        RunnerScopeTarget::Repository(repository) => format!(
+            "forgejo://action-runner/repository/{}/{}/{}",
+            repository.owner, repository.repo, runner_id
+        ),
+        RunnerScopeTarget::Organization(organization) => format!(
+            "forgejo://action-runner/organization/{}/{}",
+            organization, runner_id
+        ),
+        RunnerScopeTarget::Admin => format!("forgejo://action-runner/admin/{runner_id}"),
+    }
+}
+
+fn valid_runner_uuid(value: &str) -> bool {
+    let value = value.trim();
+    value.len() == 36
+        && value.bytes().enumerate().all(|(index, byte)| match index {
+            8 | 13 | 18 | 23 => byte == b'-',
+            _ => byte.is_ascii_hexdigit(),
+        })
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct ForgejoActionArtifact {
     id: u64,
@@ -1518,6 +1760,20 @@ pub enum ForgejoError {
     InvalidActionRunStatus,
     #[error("action run and artifact IDs must be positive integers")]
     InvalidArtifactId,
+    #[error(
+        "runner target must be owner/repository, an organization name, forgejo://organization/name, or forgejo://admin"
+    )]
+    InvalidRunnerTarget,
+    #[error("runner delete body must contain a positive runner_id and a UUID expected_uuid")]
+    InvalidRunnerDeleteOptions,
+    #[error("runner {runner_id} uuid mismatch: expected {expected}, got {actual}")]
+    RunnerIdentityMismatch {
+        runner_id: u64,
+        expected: String,
+        actual: String,
+    },
+    #[error("Forgejo returned an invalid runner registration token")]
+    InvalidRunnerRegistrationToken,
     #[error("artifact does not belong to the requested action run")]
     ArtifactNotInRun,
     #[error("artifact has expired")]
@@ -2504,6 +2760,131 @@ impl ForgejoClient {
                 next_cursor,
             },
             forgejo_status,
+        ))
+    }
+
+    pub async fn list_action_runners(
+        &self,
+        token: &str,
+        target: &RunnerScopeTarget,
+        page: PageRequest,
+    ) -> Result<(ActionRunnerPage, u16), ForgejoError> {
+        let url = format!("{}/api/v1{}", self.base_url, target.path());
+        let mut query = page.query();
+        let (visible_name, visible_value) = target.visible_query();
+        query.push((visible_name, visible_value));
+        let (runners, status) = self
+            .get_json_bounded::<Vec<ForgejoActionRunner>>(
+                token,
+                url,
+                &query,
+                Self::MAX_STATUS_RESPONSE_BYTES,
+            )
+            .await?;
+        let returned_count = runners.len();
+        let items = runners
+            .into_iter()
+            .take(page.limit as usize)
+            .map(|runner| ActionRunnerSummary::from_runner(runner, target))
+            .collect::<Vec<_>>();
+        let next_cursor = (returned_count == page.limit as usize)
+            .then(|| page.page.saturating_add(1).to_string());
+        Ok((
+            ActionRunnerPage {
+                items,
+                limit: page.limit,
+                next_cursor,
+            },
+            status,
+        ))
+    }
+
+    /// The token is returned only to the trusted caller so it can be staged;
+    /// it must never be serialized into an MCP response or audit event.
+    pub async fn get_action_runner_registration_token(
+        &self,
+        token: &str,
+        target: &RunnerScopeTarget,
+    ) -> Result<(String, u16), ForgejoError> {
+        let url = format!(
+            "{}/api/v1{}",
+            self.base_url,
+            target.registration_token_path()
+        );
+        let (response, status) = self
+            .get_json_bounded::<ForgejoRegistrationToken>(
+                token,
+                url,
+                &[],
+                Self::MAX_STATUS_RESPONSE_BYTES,
+            )
+            .await?;
+        let registration_token = response.token.trim().to_string();
+        if registration_token.is_empty()
+            || registration_token.len() > 4096
+            || !registration_token
+                .bytes()
+                .all(|byte| byte.is_ascii_graphic())
+        {
+            return Err(ForgejoError::InvalidRunnerRegistrationToken);
+        }
+        Ok((registration_token, status))
+    }
+
+    pub async fn delete_action_runner(
+        &self,
+        token: &str,
+        target: &RunnerScopeTarget,
+        options: &DeleteActionRunnerOptions,
+    ) -> Result<(DeleteActionRunnerResult, u16), ForgejoError> {
+        let expected_uuid = options.normalized_uuid();
+        let resource_uri = runner_resource_uri(target, options.runner_id);
+        let url = format!(
+            "{}/api/v1{}",
+            self.base_url,
+            target.runner_path(options.runner_id)
+        );
+        let Some((runner, _)) = self
+            .get_json_optional::<ForgejoActionRunner>(token, url.clone(), &[])
+            .await?
+        else {
+            // Deleting an absent registration is the idempotent success the
+            // split procedure needs before it registers a replacement.
+            return Ok((
+                DeleteActionRunnerResult {
+                    resource_uri,
+                    runner_id: options.runner_id,
+                    uuid: expected_uuid,
+                    deleted: false,
+                    already_absent: true,
+                },
+                StatusCode::NOT_FOUND.as_u16(),
+            ));
+        };
+        let actual_uuid = runner.uuid.trim().to_ascii_lowercase();
+        if actual_uuid != expected_uuid {
+            return Err(ForgejoError::RunnerIdentityMismatch {
+                runner_id: options.runner_id,
+                expected: expected_uuid,
+                actual: if actual_uuid.is_empty() {
+                    "missing".to_string()
+                } else {
+                    actual_uuid
+                },
+            });
+        }
+        let status = self
+            .empty_mutation(token, reqwest::Method::DELETE, url)
+            .await?;
+        Ok((
+            DeleteActionRunnerResult {
+                resource_uri,
+                runner_id: options.runner_id,
+                uuid: expected_uuid,
+                deleted: true,
+                already_absent: false,
+            },
+            status,
         ))
     }
 
@@ -6642,6 +7023,103 @@ impl IssueCommentSummary {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runner_targets_distinguish_repository_organization_and_admin() {
+        assert_eq!(
+            RunnerScopeTarget::parse("Rawholding/Punch").unwrap(),
+            RunnerScopeTarget::Repository(RepositoryTarget {
+                owner: "Rawholding".to_string(),
+                repo: "Punch".to_string(),
+            })
+        );
+        assert_eq!(
+            RunnerScopeTarget::parse("forgejo://organization/Rawholding").unwrap(),
+            RunnerScopeTarget::Organization("Rawholding".to_string())
+        );
+        assert_eq!(
+            RunnerScopeTarget::parse("Rawholding").unwrap(),
+            RunnerScopeTarget::Organization("Rawholding".to_string())
+        );
+        assert_eq!(
+            RunnerScopeTarget::parse("forgejo://admin").unwrap(),
+            RunnerScopeTarget::Admin
+        );
+        assert_eq!(
+            RunnerScopeTarget::parse("admin").unwrap(),
+            RunnerScopeTarget::Organization("admin".to_string())
+        );
+        assert!(RunnerScopeTarget::parse("../Punch").is_err());
+        assert!(RunnerScopeTarget::parse("").is_err());
+    }
+
+    #[test]
+    fn runner_delete_options_bind_positive_id_and_exact_uuid() {
+        let options = DeleteActionRunnerOptions::from_body(Some(
+            r#"{"runner_id":21,"expected_uuid":"A2DCB055-4BA9-44F7-AFB1-DE531BC124B1"}"#,
+        ))
+        .unwrap();
+        assert_eq!(options.runner_id, 21);
+        assert_eq!(
+            options.normalized_uuid(),
+            "a2dcb055-4ba9-44f7-afb1-de531bc124b1"
+        );
+
+        for body in [
+            r#"{"runner_id":0,"expected_uuid":"a2dcb055-4ba9-44f7-afb1-de531bc124b1"}"#,
+            r#"{"runner_id":21,"expected_uuid":"not-a-uuid"}"#,
+            r#"{"runner_id":21}"#,
+            r#"{"runner_id":21,"expected_uuid":"a2dcb055-4ba9-44f7-afb1-de531bc124b1","extra":1}"#,
+        ] {
+            assert!(DeleteActionRunnerOptions::from_body(Some(body)).is_err());
+        }
+        assert!(DeleteActionRunnerOptions::from_body(None).is_err());
+    }
+
+    #[test]
+    fn runner_summary_derives_busy_and_bounds_output() {
+        let target = RunnerScopeTarget::parse("Rawholding/Punch").unwrap();
+        let summary = ActionRunnerSummary::from_runner(
+            ForgejoActionRunner {
+                id: 21,
+                uuid: "a2dcb055-4ba9-44f7-afb1-de531bc124b1".to_string(),
+                name: "ci1".to_string(),
+                labels: vec!["docker".to_string()],
+                status: Some("active".to_string()),
+                version: Some("13.2.0".to_string()),
+                ephemeral: Some(false),
+            },
+            &target,
+        );
+        assert_eq!(summary.id, 21);
+        assert_eq!(summary.name, "ci1");
+        assert!(summary.busy);
+        assert_eq!(
+            summary.resource_uri,
+            "forgejo://action-runner/repository/Rawholding/Punch/21"
+        );
+
+        let mut labels = (0..60)
+            .map(|index| format!("label-{index}"))
+            .collect::<Vec<_>>();
+        labels.push("x".repeat(300));
+        let summary = ActionRunnerSummary::from_runner(
+            ForgejoActionRunner {
+                id: 22,
+                uuid: "b2dcb055-4ba9-44f7-afb1-de531bc124b1".to_string(),
+                name: "n".repeat(300),
+                labels,
+                status: Some("idle".to_string()),
+                version: None,
+                ephemeral: None,
+            },
+            &target,
+        );
+        assert!(!summary.busy);
+        assert_eq!(summary.labels.len(), 50);
+        assert!(summary.labels_truncated);
+        assert_eq!(summary.name.chars().count(), 255);
+    }
 
     #[test]
     fn create_organization_team_accepts_an_explicit_team_body() {

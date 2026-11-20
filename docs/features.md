@@ -70,6 +70,9 @@ Enabled mapped agents use bounded in-memory token buckets keyed by normalized Ke
 - `upload_release_asset`
 - `merge_pull_request`
 - `update_pull_request_branch`
+- `list_action_runners`
+- `get_action_runner_registration_token`
+- `delete_action_runner`
 
 List tools use server-capped `limit` and page-token `cursor` values. Summaries return stable `forgejo://...` resource URIs.
 
@@ -95,7 +98,7 @@ Protected-branch merge and destructive repository administration retain approval
 
 ## Generated API Coverage
 
-The gateway pins the public Forgejo `17.0.1` Swagger document and classifies all 512 operations. The `16.0.0` pin is retained. Six endpoints are added, none removed; the reviewed `rerun_action_run` and `rerun_failed_action_job` overlays are executable, and the other four additions remain disabled.
+The gateway pins the public Forgejo `17.0.1` Swagger document and classifies all 512 operations. The `16.0.0` pin is retained. Six endpoints are added, none removed; the reviewed runner operations, `rerun_action_run`, `rerun_failed_action_job`, and `create_organization_team` overlays are executable, and the remaining additions stay disabled.
 
 `get_branch_status` accepts `owner/repository@branch` or a stable
 `forgejo://branch/owner/repository/branch` URI. It returns one branch, at most

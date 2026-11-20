@@ -277,6 +277,9 @@ Resource summaries include `resource_uri` values. Current forms are:
 | `get_pull_request_diff` | `forgejo:pr:read` | Read private | No | Reads pull-request metadata (including `author` when Forgejo returns it), bounded changed-file summaries, and diff text for `owner/repository#number`. `limit` caps returned changed files at the server maximum; `FORGEJO_MCPD_MAX_DIFF_BYTES` caps diff text. |
 | `get_pr_checks` | `forgejo:pr:read` | Read private | No | Returns at most 50 bounded check summaries for the PR head SHA. Each summary resolves the browser `target_url` run number to the API `run_id` and reports `log_unavailable` when the repository no longer retains that run. |
 | `list_action_runs` | `forgejo:repo:read` | Read private | No | Lists at most 50 bounded action-run summaries with pagination and an optional status filter. |
+| `list_action_runners` | `forgejo:runner:read` (`forgejo:runner:admin` for `forgejo://admin`) | Read private | No | Lists bounded runner registrations for a repository, organization, or instance. Returns `id`, `uuid`, `name`, `labels`, `status`, and a derived `busy` flag. A bare target is an organization; `forgejo://admin` is required for instance scope. |
+| `get_action_runner_registration_token` | `forgejo:runner:admin` | Secret | No | Obtains one short-lived runner registration token and stages it in a mode-0600 host-readable file. Returns only `registration_token_reference`, `consume_path`, and expiry. The token value never appears in the MCP response or audit log. |
+| `delete_action_runner` | `forgejo:runner:admin` | Destructive | Yes | Deletes one exact runner by API `runner_id` and `expected_uuid` after different-principal exact-payload approval. An absent registration succeeds idempotently; a uuid mismatch refuses the delete. |
 | `list_action_run_artifacts` | `forgejo:repo:read` | Read private | No | Lists bounded metadata for `owner/repository#run_id`; each item contains a gateway download URL, never an upstream URL or credential. |
 | `list_action_run_jobs` | `forgejo:repo:read` | Read private | No | Lists jobs for `owner/repository#run_id` after checking `body.expected_head_sha`; returns real attempt numbers and opaque handle digests. |
 | `get_action_job_logs` | `forgejo:repo:read` | Read private | No | Reads one exact terminal job attempt, checks the current candidate before and after transfer, and returns bounded redacted text with explicit completeness and SHA-256 metadata. |
@@ -638,6 +641,49 @@ gateway sends one issue edit and then requires the returned issue to report the
 requested state; a different state is a visible readback failure. Closing a pull
 request through this path is rejected by Forgejo, so pull-request state still
 changes only through `update_pull_request` or `merge_pull_request`.
+
+## Action Runner Registrations
+
+Runner inventory targets use one of three explicit scopes:
+
+- `owner/repository` or `forgejo://repository/owner/repository` for repository runners;
+- a bare organization name or `forgejo://organization/<name>` for organization runners;
+- `forgejo://admin` for instance-wide inventory. A bare name is never treated as admin, and the admin target additionally requires `forgejo:runner:admin`.
+
+`list_action_runners` is a bounded read with `limit`/`cursor`. Repository and organization targets request only directly owned registrations; the admin target requests all visible runners. Each item returns the stable `id` and `uuid` that must be used for later operations, `name`, bounded `labels`, Forgejo `status` (`offline`, `idle`, or `active`), a derived `busy` flag (`status == "active"`), and optional `version`/`ephemeral`.
+
+Example:
+
+```json
+{
+  "operation": "list_action_runners",
+  "target": "Rawholding/Punch",
+  "limit": 50
+}
+```
+
+`get_action_runner_registration_token` obtains a short-lived Forgejo registration token for the same target and requires `forgejo:runner:admin`. The token value is staged in the configured runner-token directory (mode 0600) and is never returned through MCP:
+
+```json
+{
+  "operation": "get_action_runner_registration_token",
+  "target": "Rawholding/Punch"
+}
+```
+
+The response contains `registration_token_reference`, `consume_path`, `expires_at_epoch`, `scope`, and `scope_kind`. A bounded host step with filesystem access to the gateway's staging directory reads the file, passes its single token value to the reviewed runner registration command, and removes the file. Do not print the token, include it in model context, or copy the file to a shared workspace. Expired files are purged on later token requests; `FORGEJO_MCPD_RUNNER_TOKEN_TTL_SECONDS` defaults to `900` and accepts 60 through 3600 seconds. `FORGEJO_MCPD_RUNNER_TOKEN_DIR` defaults to `runner-tokens` beside the configured approval store.
+
+`delete_action_runner` is approval-gated and destructive. The body binds both the API runner id and the exact uuid:
+
+```json
+{
+  "operation": "delete_action_runner",
+  "target": "Rawholding/Punch",
+  "body": "{\"runner_id\":21,\"expected_uuid\":\"a2dcb055-4ba9-44f7-afb1-de531bc124b1\"}"
+}
+```
+
+Create an approval with `create_approval` for the same operation, target, and body, then execute with a different mapped principal and the returned `approval_id`. The gateway re-reads the runner, refuses the delete when the id now carries a different uuid, and treats an already absent registration as idempotent success (`already_absent: true`). This is the supported way to clean up a registration before re-registering the same slot.
 
 ## Approval Store
 

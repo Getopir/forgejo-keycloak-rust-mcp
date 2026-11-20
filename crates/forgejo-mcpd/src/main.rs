@@ -15,10 +15,10 @@ use content_staging::{ContentStagingError, ContentStagingStore};
 use forgejo::{
     ActionLogError, ActionLogLimits, ActionLogRequest, ActionRunJobsRequest, BranchTarget,
     CreateBranchOptions, CreateIssueOptions, CreateOrganizationTeamOptions,
-    CreatePullRequestOptions, CreateReleaseOptions, ForgejoClient, ForgejoError,
-    MergePullRequestOptions, NumberedTarget, PageRequest, REQUIRED_FORGEJO_VERSION,
+    CreatePullRequestOptions, CreateReleaseOptions, DeleteActionRunnerOptions, ForgejoClient,
+    ForgejoError, MergePullRequestOptions, NumberedTarget, PageRequest, REQUIRED_FORGEJO_VERSION,
     REVIEWER_SELECTION_RULE, RepositoryFileTarget, RepositoryFileWriteOptions, RepositoryMetadata,
-    RepositoryTarget, RequestReviewersOptions, UpdateBranchProtectionOptions,
+    RepositoryTarget, RequestReviewersOptions, RunnerScopeTarget, UpdateBranchProtectionOptions,
     UpdateIssueStateOptions, UpdatePullRequestBranchOptions, UpdatePullRequestOptions,
     UpdateRepositoryOptions, UploadReleaseAssetOptions, WikiPageOptions,
 };
@@ -57,9 +57,11 @@ mod principal;
 mod rate_limit;
 #[cfg(test)]
 mod reqwest_tls_tests;
+mod runner_tokens;
 mod workflow_dispatch_route;
 
 use rate_limit::{AgentRateLimiter, RateLimitDecision};
+use runner_tokens::RunnerTokenStore;
 
 #[derive(Debug, Parser)]
 struct Args {
@@ -166,6 +168,14 @@ struct Args {
     approval_ttl_seconds: u64,
     #[arg(long, env = "FORGEJO_MCPD_CONTENT_STAGING_DIR")]
     content_staging_dir: Option<PathBuf>,
+    #[arg(long, env = "FORGEJO_MCPD_RUNNER_TOKEN_DIR")]
+    runner_token_dir: Option<PathBuf>,
+    #[arg(
+        long,
+        env = "FORGEJO_MCPD_RUNNER_TOKEN_TTL_SECONDS",
+        default_value_t = runner_tokens::DEFAULT_RUNNER_TOKEN_TTL_SECONDS
+    )]
+    runner_token_ttl_seconds: u64,
     #[arg(long, env = "FORGEJO_MCPD_PR_QUEUE_DIR")]
     pr_queue_dir: Option<PathBuf>,
     #[arg(long, env = "FORGEJO_MCPD_PR_QUEUE_LIMITS", value_delimiter = ',')]
@@ -208,6 +218,7 @@ struct AppState {
     max_pr_diagnostic_input_bytes: usize,
     approval_store: Option<ApprovalStore>,
     content_staging_store: Option<ContentStagingStore>,
+    runner_token_store: Option<RunnerTokenStore>,
     pr_queue: PrQueueStore,
     agent_rate_limiter: AgentRateLimiter,
 }
@@ -360,6 +371,21 @@ fn content_staging_store_from_args(
     })
 }
 
+fn runner_token_store_from_args(
+    runner_token_dir: Option<&PathBuf>,
+    approval_store: Option<&PathBuf>,
+    ttl_seconds: u64,
+) -> Option<RunnerTokenStore> {
+    if let Some(path) = runner_token_dir {
+        return Some(RunnerTokenStore::new(path.clone(), ttl_seconds));
+    }
+    approval_store.and_then(|approval_path| {
+        approval_path
+            .parent()
+            .map(|parent| RunnerTokenStore::new(parent.join("runner-tokens"), ttl_seconds))
+    })
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -399,6 +425,13 @@ async fn main() -> anyhow::Result<()> {
     ensure!(
         args.max_pr_diagnostic_input_bytes > 0,
         "Pull-request diagnostic input limit must be positive"
+    );
+    ensure!(
+        (runner_tokens::MIN_RUNNER_TOKEN_TTL_SECONDS..=runner_tokens::MAX_RUNNER_TOKEN_TTL_SECONDS)
+            .contains(&args.runner_token_ttl_seconds),
+        "runner registration-token TTL must be between {} and {} seconds",
+        runner_tokens::MIN_RUNNER_TOKEN_TTL_SECONDS,
+        runner_tokens::MAX_RUNNER_TOKEN_TTL_SECONDS
     );
     let discovery_url = args.discovery_url.clone().unwrap_or_else(|| {
         format!(
@@ -443,6 +476,11 @@ async fn main() -> anyhow::Result<()> {
         args.content_staging_dir.as_ref(),
         args.approval_store.as_ref(),
     );
+    let runner_token_store = runner_token_store_from_args(
+        args.runner_token_dir.as_ref(),
+        args.approval_store.as_ref(),
+        args.runner_token_ttl_seconds,
+    );
     let state = AppState {
         validator: Arc::new(validator),
         registry: OperationRegistry::current(),
@@ -467,6 +505,7 @@ async fn main() -> anyhow::Result<()> {
             .as_ref()
             .map(|path| ApprovalStore::new(path.clone(), args.approval_ttl_seconds)),
         content_staging_store,
+        runner_token_store,
         pr_queue,
         agent_rate_limiter: AgentRateLimiter::new(
             args.agent_rate_limit_requests,
@@ -1078,6 +1117,8 @@ fn mcp_tool_descriptors(
                 || (operation.name == "submit_pull_request_review"
                     && (scopes.contains(policy::PULL_REQUEST_REVIEW_LEGACY_SCOPE)
                         || scopes.contains(policy::APPROVAL_GRANT_SCOPE)))
+                || (operation.name == "list_action_runners"
+                    && scopes.contains(policy::ACTION_RUNNER_ADMIN_SCOPE))
         })
         .map(|operation| {
             let mut descriptor = serde_json::json!({
@@ -1100,6 +1141,13 @@ fn mcp_tool_descriptors(
                     "COMMENT": [policy::PULL_REQUEST_REVIEW_LEGACY_SCOPE],
                     "REQUEST_CHANGES": [policy::PULL_REQUEST_REVIEW_LEGACY_SCOPE],
                     "APPROVED": [policy::APPROVAL_GRANT_SCOPE]
+                });
+            }
+            if operation.name == "list_action_runners" {
+                descriptor["_meta"]["forgejo/targetScopes"] = serde_json::json!({
+                    "repository": policy::ACTION_RUNNER_READ_SCOPE,
+                    "organization": policy::ACTION_RUNNER_READ_SCOPE,
+                    "admin": policy::ACTION_RUNNER_ADMIN_SCOPE
                 });
             }
             if matches!(
@@ -1169,6 +1217,15 @@ fn structured_body_schema(operation: &str) -> Option<serde_json::Value> {
                 "content": string(), "content_sha256": string(), "content_encoding": string()
             }),
             &["content"],
+        )),
+        "delete_action_runner" => Some(body_object_schema(
+            serde_json::json!({
+                "runner_id": {"type": "integer", "minimum": 1,
+                    "description": "Exact API runner id from list_action_runners."},
+                "expected_uuid": {"type": "string", "minLength": 36, "maxLength": 36,
+                    "description": "Exact runner uuid from list_action_runners; the delete is refused when the id now names a different registration."}
+            }),
+            &["runner_id", "expected_uuid"],
         )),
         "dispatch_workflow" => Some(body_object_schema(
             serde_json::json!({
@@ -1411,6 +1468,9 @@ fn mcp_operation_input_schema(operation: &str) -> serde_json::Value {
         "get_pull_request_diff",
         "list_releases",
         "list_action_runs",
+        "list_action_runners",
+        "get_action_runner_registration_token",
+        "delete_action_runner",
         "list_action_run_jobs",
         "get_action_job_logs",
         "list_action_run_artifacts",
@@ -1436,6 +1496,11 @@ fn mcp_operation_input_schema(operation: &str) -> serde_json::Value {
             // a caller never has to guess it from an error message.
             "create_issue_comment" => {
                 "Conversation target: owner/repository#number (an issue and a pull request share one index), owner/repository#pull/<number>, or forgejo://pull/owner/repository/<number>."
+            }
+            "list_action_runners"
+            | "get_action_runner_registration_token"
+            | "delete_action_runner" => {
+                "owner/repository or forgejo://repository/owner/repository for repository scope, a bare organization name or forgejo://organization/<name> for organization scope, or forgejo://admin for instance-wide scope. A bare name is never admin."
             }
             _ => "Typed Forgejo target for this operation.",
         };
@@ -1519,6 +1584,7 @@ fn mcp_operation_input_schema(operation: &str) -> serde_json::Value {
         "list_pull_request_reviews",
         "list_releases",
         "list_action_runs",
+        "list_action_runners",
         "list_action_run_artifacts",
         "list_notifications",
         "list_wiki_pages",
@@ -1585,6 +1651,7 @@ fn mcp_operation_input_schema(operation: &str) -> serde_json::Value {
         "update_pull_request_branch",
         "update_issue_state",
         "create_organization_team",
+        "delete_action_runner",
     ];
     if approval_operations.contains(&operation) {
         add(
@@ -1616,6 +1683,7 @@ fn mcp_operation_input_schema(operation: &str) -> serde_json::Value {
         "update_pull_request_branch",
         "update_issue_state",
         "create_organization_team",
+        "delete_action_runner",
     ];
     if dry_run_operations.contains(&operation) {
         add(
@@ -1660,6 +1728,13 @@ fn policy_decision_for_request(
 ) -> Result<policy::PolicyDecision, policy::PolicyError> {
     if body.operation == "submit_pull_request_review" {
         registry.decide_pull_request_review(body.state.as_deref().unwrap_or("COMMENT"), scopes)
+    } else if body.operation == "list_action_runners" {
+        let admin_scope = body
+            .target
+            .as_deref()
+            .and_then(|target| RunnerScopeTarget::parse(target).ok())
+            .is_some_and(|target| target.is_admin());
+        registry.decide_action_runner_list(admin_scope, scopes)
     } else {
         registry.decide(&body.operation, scopes)
     }
@@ -2232,7 +2307,8 @@ async fn execute_mcp_operation_for_principal(
             | "update_branch_protection"
             | "update_repository"
             | "delete_repository"
-            | "create_organization_team" => {
+            | "create_organization_team"
+            | "delete_action_runner" => {
                 return repository_mutation_response(request_id, state, principal, body, decision)
                     .await;
             }
@@ -2293,6 +2369,16 @@ async fn execute_mcp_operation_for_principal(
             "list_action_run_jobs" | "get_action_job_logs" => {
                 return action_diagnostic_response(request_id, state, principal, body, decision)
                     .await;
+            }
+            "list_action_runners" => {
+                return list_action_runners_response(request_id, state, principal, body, decision)
+                    .await;
+            }
+            "get_action_runner_registration_token" => {
+                return runner_registration_token_response(
+                    request_id, state, principal, body, decision,
+                )
+                .await;
             }
             "dispatch_workflow" => {
                 return workflow_dispatch_route::dispatch_response(
@@ -2697,6 +2783,7 @@ enum RepositoryMutation {
     UpdateRepository(RepositoryTarget, UpdateRepositoryOptions),
     DeleteRepository(RepositoryTarget),
     CreateOrganizationTeam(String, CreateOrganizationTeamOptions),
+    DeleteActionRunner(RunnerScopeTarget, DeleteActionRunnerOptions),
 }
 
 fn resolve_repository_mutation_staging(
@@ -2995,6 +3082,30 @@ async fn repository_mutation_response(
             Ok(target) => RepositoryMutation::DeleteRepository(target),
             Err(response) => return response,
         },
+        "delete_action_runner" => {
+            if let Some(error) = delete_action_runner_request_error(&body) {
+                return error_response(StatusCode::BAD_REQUEST, request_id, error);
+            }
+            let Some(target) = body.target.as_deref() else {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    request_id,
+                    "runner target is required",
+                );
+            };
+            let target = match RunnerScopeTarget::parse(target) {
+                Ok(target) => target,
+                Err(err) => {
+                    return error_response(StatusCode::BAD_REQUEST, request_id, &err.to_string());
+                }
+            };
+            match DeleteActionRunnerOptions::from_body(body.body.as_deref()) {
+                Ok(options) => RepositoryMutation::DeleteActionRunner(target, options),
+                Err(err) => {
+                    return error_response(StatusCode::BAD_REQUEST, request_id, &err.to_string());
+                }
+            }
+        }
         _ => unreachable!("only registered repository mutations call this handler"),
     };
     if body.dry_run {
@@ -3223,6 +3334,11 @@ async fn repository_mutation_response(
             .delete_repository(&access.token, &target)
             .await
             .map(|status| (serde_json::json!({"deleted": true}), status)),
+        RepositoryMutation::DeleteActionRunner(target, options) => access
+            .forgejo
+            .delete_action_runner(&access.token, &target, &options)
+            .await
+            .map(|(result, status)| (serde_json::to_value(result).unwrap_or_default(), status)),
     };
     let (result, forgejo_status) = match executed {
         Ok(result) => result,
@@ -5217,6 +5333,206 @@ async fn repository_metadata_response(
         .into_response()
 }
 
+async fn list_action_runners_response(
+    request_id: Uuid,
+    state: AppState,
+    principal: identity::Principal,
+    body: McpProbeRequest,
+    decision: policy::PolicyDecision,
+) -> axum::response::Response {
+    let mapping = state
+        .principal_mapper
+        .as_ref()
+        .and_then(|mapper| mapper.resolve(&principal).ok());
+    if let Some(error) = runner_list_request_error(&body) {
+        audit_decision(
+            request_id,
+            &principal,
+            mapping,
+            &body,
+            &decision,
+            AuditDecision::Deny,
+            None,
+        );
+        return error_response(StatusCode::BAD_REQUEST, request_id, error);
+    }
+    let page =
+        match PageRequest::from_cursor(body.cursor.as_deref(), body.limit, state.max_page_limit) {
+            Ok(page) => page,
+            Err(err) => {
+                return error_response(StatusCode::BAD_REQUEST, request_id, &err.to_string());
+            }
+        };
+    let Some(target_text) = body.target.as_deref() else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            request_id,
+            "runner target is required",
+        );
+    };
+    let target = match RunnerScopeTarget::parse(target_text) {
+        Ok(target) => target,
+        Err(err) => return error_response(StatusCode::BAD_REQUEST, request_id, &err.to_string()),
+    };
+    let access = match forgejo_access(&state, &principal, request_id) {
+        Ok(access) => access,
+        Err(response) => return response,
+    };
+    let (page, forgejo_status) = match access
+        .forgejo
+        .list_action_runners(&access.token, &target, page)
+        .await
+    {
+        Ok(result) => result,
+        Err(err) => {
+            return forgejo_error_response(request_id, "Forgejo runner list failed", err);
+        }
+    };
+    audit_success(
+        request_id,
+        &principal,
+        &access.mapping,
+        &body,
+        &decision,
+        forgejo_status,
+    );
+    let limit = page.limit;
+    let next_cursor = page.next_cursor.clone();
+    (
+        StatusCode::OK,
+        Json(McpResponse {
+            request_id,
+            subject: principal.subject,
+            oauth_client: principal.oauth_client,
+            preferred_username: principal.preferred_username,
+            forgejo_login: Some(access.mapping.forgejo_login.clone()),
+            forgejo_user_id: access.mapping.forgejo_user_id,
+            trusted_delegation_headers: state.trusted_headers.delegated_headers(&access.mapping),
+            operation: body.operation,
+            allowed: true,
+            reason: "required scope present and bounded Forgejo runner list returned".to_string(),
+            required_scope: decision.required_scope.to_string(),
+            approval_required: decision.approval_required,
+            target: body.target,
+            repository: None,
+            result: Some(serde_json::to_value(&page).unwrap_or_default()),
+            limit: Some(limit),
+            next_cursor,
+        }),
+    )
+        .into_response()
+}
+
+async fn runner_registration_token_response(
+    request_id: Uuid,
+    state: AppState,
+    principal: identity::Principal,
+    body: McpProbeRequest,
+    decision: policy::PolicyDecision,
+) -> axum::response::Response {
+    let mapping = state
+        .principal_mapper
+        .as_ref()
+        .and_then(|mapper| mapper.resolve(&principal).ok());
+    if let Some(error) = runner_token_request_error(&body) {
+        audit_decision(
+            request_id,
+            &principal,
+            mapping,
+            &body,
+            &decision,
+            AuditDecision::Deny,
+            None,
+        );
+        return error_response(StatusCode::BAD_REQUEST, request_id, error);
+    }
+    let Some(target_text) = body.target.as_deref() else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            request_id,
+            "runner target is required",
+        );
+    };
+    let target = match RunnerScopeTarget::parse(target_text) {
+        Ok(target) => target,
+        Err(err) => return error_response(StatusCode::BAD_REQUEST, request_id, &err.to_string()),
+    };
+    let Some(store) = state.runner_token_store.as_ref() else {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            request_id,
+            &runner_tokens::RunnerTokenError::NotConfigured.to_string(),
+        );
+    };
+    let access = match forgejo_access(&state, &principal, request_id) {
+        Ok(access) => access,
+        Err(response) => return response,
+    };
+    let (token, forgejo_status) = match access
+        .forgejo
+        .get_action_runner_registration_token(&access.token, &target)
+        .await
+    {
+        Ok(result) => result,
+        Err(err) => {
+            return forgejo_error_response(
+                request_id,
+                "Forgejo runner registration-token request failed",
+                err,
+            );
+        }
+    };
+    let grant = match store.stage(&token) {
+        Ok(grant) => grant,
+        Err(err) => {
+            return error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                request_id,
+                &err.to_string(),
+            );
+        }
+    };
+    audit_success(
+        request_id,
+        &principal,
+        &access.mapping,
+        &body,
+        &decision,
+        forgejo_status,
+    );
+    (
+        StatusCode::OK,
+        Json(McpResponse {
+            request_id,
+            subject: principal.subject,
+            oauth_client: principal.oauth_client,
+            preferred_username: principal.preferred_username,
+            forgejo_login: Some(access.mapping.forgejo_login.clone()),
+            forgejo_user_id: access.mapping.forgejo_user_id,
+            trusted_delegation_headers: state.trusted_headers.delegated_headers(&access.mapping),
+            operation: body.operation,
+            allowed: true,
+            reason:
+                "registration token staged server-side; only a host-consumable reference is returned"
+                    .to_string(),
+            required_scope: decision.required_scope.to_string(),
+            approval_required: decision.approval_required,
+            target: body.target,
+            repository: None,
+            result: Some(serde_json::json!({
+                "scope": target.resource_uri(),
+                "scope_kind": target.kind(),
+                "registration_token_reference": grant.registration_token_reference,
+                "consume_path": grant.consume_path,
+                "expires_at_epoch": grant.expires_at_epoch,
+            })),
+            limit: None,
+            next_cursor: None,
+        }),
+    )
+        .into_response()
+}
+
 async fn branch_status_response(
     request_id: Uuid,
     state: AppState,
@@ -6386,6 +6702,42 @@ fn action_artifacts_request_error(body: &McpProbeRequest) -> Option<&'static str
         || body.dry_run
         || !body.unknown_fields.is_empty())
     .then_some("list_action_run_artifacts accepts only operation, target, limit, and cursor fields")
+}
+
+fn runner_list_request_error(body: &McpProbeRequest) -> Option<&'static str> {
+    (body.requested_operation.is_some()
+        || body.query.is_some()
+        || body.state.is_some()
+        || body.body.is_some()
+        || body.approval_id.is_some()
+        || body.dry_run
+        || !body.unknown_fields.is_empty())
+    .then_some("list_action_runners accepts only operation, target, limit, and cursor fields")
+}
+
+fn runner_token_request_error(body: &McpProbeRequest) -> Option<&'static str> {
+    (body.requested_operation.is_some()
+        || body.query.is_some()
+        || body.limit.is_some()
+        || body.cursor.is_some()
+        || body.state.is_some()
+        || body.body.is_some()
+        || body.approval_id.is_some()
+        || body.dry_run
+        || !body.unknown_fields.is_empty())
+    .then_some("get_action_runner_registration_token accepts only operation and target fields")
+}
+
+fn delete_action_runner_request_error(body: &McpProbeRequest) -> Option<&'static str> {
+    (body.requested_operation.is_some()
+        || body.query.is_some()
+        || body.limit.is_some()
+        || body.cursor.is_some()
+        || body.state.is_some()
+        || !body.unknown_fields.is_empty())
+    .then_some(
+        "delete_action_runner accepts only operation, target, body, approval_id, and dry_run fields",
+    )
 }
 
 async fn pull_request_diff_response(
@@ -8008,6 +8360,256 @@ mod tests {
     }
 
     #[test]
+    fn runner_tools_are_discoverable_by_their_scopes() {
+        let registry = OperationRegistry::current();
+        let read = mcp_tool_descriptors(
+            &registry,
+            &BTreeSet::from(["forgejo:runner:read".to_string()]),
+        );
+        assert!(
+            read.iter()
+                .any(|tool| tool["name"] == "list_action_runners")
+        );
+        assert!(
+            !read
+                .iter()
+                .any(|tool| tool["name"] == "get_action_runner_registration_token")
+        );
+        assert!(
+            !read
+                .iter()
+                .any(|tool| tool["name"] == "delete_action_runner")
+        );
+        let list = read
+            .iter()
+            .find(|tool| tool["name"] == "list_action_runners")
+            .unwrap();
+        assert_eq!(
+            list["_meta"]["forgejo/targetScopes"]["admin"],
+            "forgejo:runner:admin"
+        );
+
+        let admin = mcp_tool_descriptors(
+            &registry,
+            &BTreeSet::from(["forgejo:runner:admin".to_string()]),
+        );
+        for name in [
+            "list_action_runners",
+            "get_action_runner_registration_token",
+            "delete_action_runner",
+        ] {
+            assert!(admin.iter().any(|tool| tool["name"] == name), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn runner_list_returns_stable_registration_identity() {
+        let fixture = ActionDispatcherFixture::with_scope(
+            vec![(
+                200,
+                "application/json",
+                serde_json::json!([
+                    {"id":21,"uuid":"a2dcb055-4ba9-44f7-afb1-de531bc124b1","name":"ci1-slot1",
+                     "labels":["docker","ci-ci1"],"status":"idle","version":"13.2.0","ephemeral":false}
+                ])
+                .to_string(),
+            )],
+            2048,
+            "forgejo:runner:read",
+        );
+        let (status, bytes, requests, _events, _audit) = fixture
+            .call_arguments(
+                "list_action_runners",
+                serde_json::json!({"target":"Rawholding/Punch","limit":50}),
+                false,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let payload = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap();
+        assert_eq!(payload["result"]["items"][0]["id"], 21);
+        assert_eq!(
+            payload["result"]["items"][0]["uuid"],
+            "a2dcb055-4ba9-44f7-afb1-de531bc124b1"
+        );
+        assert_eq!(payload["result"]["items"][0]["busy"], false);
+        assert_eq!(
+            payload["result"]["items"][0]["resource_uri"],
+            "forgejo://action-runner/repository/Rawholding/Punch/21"
+        );
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0]
+                .0
+                .contains("/api/v1/repos/Rawholding/Punch/actions/runners")
+        );
+    }
+
+    #[tokio::test]
+    async fn runner_registration_token_returns_only_a_reference_and_host_path() {
+        let directory = std::env::temp_dir().join(format!("runner-token-mcp-{}", Uuid::now_v7()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let mut fixture = ActionDispatcherFixture::with_scope(
+            vec![(
+                200,
+                "application/json",
+                serde_json::json!({"token":"fixture-registration-secret"}).to_string(),
+            )],
+            2048,
+            "forgejo:runner:admin",
+        );
+        fixture.state.runner_token_store = Some(crate::runner_tokens::RunnerTokenStore::new(
+            directory.clone(),
+            60,
+        ));
+        let (status, bytes, _requests, _events, audit) = fixture
+            .call_arguments(
+                "get_action_runner_registration_token",
+                serde_json::json!({"target":"Rawholding/Punch"}),
+                false,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(!text.contains("fixture-registration-secret"));
+        assert!(!audit.contains("fixture-registration-secret"));
+        let payload = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap();
+        let reference = payload["result"]["registration_token_reference"]
+            .as_str()
+            .unwrap();
+        Uuid::parse_str(reference).unwrap();
+        let path = payload["result"]["consume_path"].as_str().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            "fixture-registration-secret"
+        );
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[tokio::test]
+    async fn runner_delete_binds_exact_identity_and_needs_a_different_approver() {
+        let runner_uuid = "a2dcb055-4ba9-44f7-afb1-de531bc124b1";
+        let approval_path =
+            std::env::temp_dir().join(format!("runner-delete-approval-{}.jsonl", Uuid::now_v7()));
+        let fixture = ActionDispatcherFixture::with_scope(
+            vec![
+                (
+                    200,
+                    "application/json",
+                    serde_json::json!({
+                        "id":21,"uuid":runner_uuid,"name":"ci1-slot1","labels":["docker"],
+                        "status":"idle","version":"13.2.0","ephemeral":false
+                    })
+                    .to_string(),
+                ),
+                (204, "application/json", String::new()),
+            ],
+            2048,
+            "forgejo:runner:admin",
+        );
+        let mut state = fixture.state.clone();
+        state.approval_store = Some(ApprovalStore::new(approval_path.clone(), 60));
+        let exact_body = format!(r#"{{"runner_id":21,"expected_uuid":"{runner_uuid}"}}"#);
+        let approver = Principal {
+            issuer: TEST_ISSUER.to_string(),
+            subject: TEST_SUBJECT.to_string(),
+            oauth_client: Some("runner-approver".to_string()),
+            scopes: BTreeSet::from([
+                "forgejo:runner:admin".to_string(),
+                policy::APPROVAL_GRANT_SCOPE.to_string(),
+            ]),
+            preferred_username: Some("review-agent".to_string()),
+        };
+        let executor = Principal {
+            issuer: TEST_ISSUER.to_string(),
+            subject: "merge-executor".to_string(),
+            oauth_client: Some("runner-executor".to_string()),
+            scopes: BTreeSet::from(["forgejo:runner:admin".to_string()]),
+            preferred_username: Some("merge-executor".to_string()),
+        };
+        let create_request = McpProbeRequest {
+            operation: "create_approval".to_string(),
+            requested_operation: Some("delete_action_runner".to_string()),
+            target: Some("Rawholding/Punch".to_string()),
+            query: None,
+            limit: None,
+            cursor: None,
+            state: None,
+            commit_id: None,
+            body: Some(exact_body.clone()),
+            approval_id: None,
+            dry_run: false,
+            unknown_fields: Default::default(),
+        };
+        let create_decision =
+            policy_decision_for_request(&state.registry, &create_request, &approver.scopes)
+                .unwrap();
+        let response = create_approval_response(
+            Uuid::now_v7(),
+            state.clone(),
+            approver.clone(),
+            create_request,
+            create_decision,
+        );
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 1_048_576).await.unwrap();
+        let payload = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap();
+        let approval_id = payload["result"]["approval_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let delete_request = McpProbeRequest {
+            operation: "delete_action_runner".to_string(),
+            requested_operation: None,
+            target: Some("Rawholding/Punch".to_string()),
+            query: None,
+            limit: None,
+            cursor: None,
+            state: None,
+            commit_id: None,
+            body: Some(exact_body.clone()),
+            approval_id: Some(approval_id.clone()),
+            dry_run: false,
+            unknown_fields: Default::default(),
+        };
+        let response = execute_mcp_operation_for_principal(
+            Uuid::now_v7(),
+            state.clone(),
+            approver.clone(),
+            delete_request.clone(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(fixture.requests.lock().unwrap().is_empty());
+
+        let response =
+            execute_mcp_operation_for_principal(Uuid::now_v7(), state, executor, delete_request)
+                .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 1_048_576).await.unwrap();
+        let payload = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap();
+        assert_eq!(payload["result"]["result"]["runner_id"], 21);
+        assert_eq!(payload["result"]["result"]["uuid"], runner_uuid);
+        assert_eq!(payload["result"]["result"]["deleted"], true);
+        assert_eq!(payload["result"]["result"]["already_absent"], false);
+
+        fixture.server.join().unwrap();
+        let requests = fixture.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].0.starts_with("GET "));
+        assert!(requests[1].0.starts_with("DELETE "));
+        assert!(
+            requests[1]
+                .0
+                .contains("/api/v1/repos/Rawholding/Punch/actions/runners/21")
+        );
+        let _ = std::fs::remove_file(&approval_path);
+        let mut lock_path = approval_path.as_os_str().to_os_string();
+        lock_path.push(".lock");
+        let _ = std::fs::remove_file(lock_path);
+    }
+
+    #[test]
     fn artifact_download_limit_must_be_positive() {
         assert!(validate_artifact_config(1).is_ok());
         assert!(validate_artifact_config(0).is_err());
@@ -8242,6 +8844,7 @@ mod tests {
             action_audit_recorder: Arc::new(super::record_audit),
             approval_store: None,
             content_staging_store: None,
+            runner_token_store: None,
             pr_queue: crate::pr_queue::PrQueueStore::default(),
             agent_rate_limiter: AgentRateLimiter::new(100, Duration::from_secs(60), 100),
         }
