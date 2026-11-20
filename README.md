@@ -116,6 +116,7 @@ includes:
 - Creates one validated branch from a named existing branch through the mapped principal.
 - Reads bounded required checks, pull-request checks, repository files, and action runs.
 - Lists bounded metadata for one action run's artifacts and returns gateway URLs whose downloads repeat Keycloak, scope, principal-map, Forgejo ACL, and byte-limit enforcement.
+- Lists bounded action-runner registrations for repository, organization, or instance scope, stages short-lived registration tokens outside model context, and deletes exact `runner_id`/`uuid` registrations after different-principal approval.
 - Creates and updates repository files as mapped-identity server-side commits.
 - Updates pull requests and requests reviewers through the mapped identity.
 - Deletes non-default feature branches through mapped identity; repository updates, repository deletion, and branch-protection changes retain exact-payload approval.

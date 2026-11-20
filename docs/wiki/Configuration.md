@@ -25,6 +25,7 @@ Configure the daemon with these values:
 - Maximum page limit for bounded list responses.
 - Approval store path for short-lived high-risk operation approvals.
 - Approval TTL in seconds.
+- Runner registration-token staging: `FORGEJO_MCPD_RUNNER_TOKEN_DIR` (default `runner-tokens` beside the approval store) and `FORGEJO_MCPD_RUNNER_TOKEN_TTL_SECONDS` (default `900`, accepted 60–3600). The MCP response returns only a reference, consume path, and expiry; a bounded host step with filesystem access reads the mode-0600 token file and removes it.
 - Durable audit JSONL path through `FORGEJO_MCPD_AUDIT_LOG` or `--audit-log`.
 - Per-agent token-bucket capacity, refill window, and maximum tracked-agent count.
 
@@ -73,6 +74,8 @@ Records include Forgejo status metadata where available but exclude response
 bodies, bearer tokens, and mapped Forgejo credentials.
 
 Approval-backed execution requires a different mapped principal from the approving principal. Do not reuse the same mapped Forgejo login for both roles.
+
+Runner registration reads use `forgejo:runner:read`; token issuance and deletion use `forgejo:runner:admin`. `list_action_runners` treats a bare target as organization scope and requires `forgejo://admin` plus runner-admin authority for instance scope. `delete_action_runner` binds the exact `runner_id` and `expected_uuid` through the approval body and refuses a mismatched id. Keep the runner-token directory outside the repository and web root, limited to the gateway service account and the bounded host step.
 
 Outbound Forgejo calls use `FORGEJO_MCPD_FORGEJO_CONNECT_TIMEOUT_SECONDS=5` and `FORGEJO_MCPD_FORGEJO_REQUEST_TIMEOUT_SECONDS=30` by default. Both values must be positive. Confirm remote state before retrying a mutation whose response timed out.
 

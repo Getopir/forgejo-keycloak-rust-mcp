@@ -55,6 +55,9 @@ enum Command {
     CreateRelease(CreateReleaseArgs),
     Notifications(NotificationArgs),
     ActionRuns(ListTargetArgs),
+    ActionRunners(ActionRunnerListArgs),
+    RunnerRegistrationToken(TargetArgs),
+    DeleteActionRunner(DeleteActionRunnerArgs),
     ActionRunJobs(ActionRunJobsArgs),
     RerunActionRun(ActionRerunArgs),
     /// Retry a failed PR job and dependents, including successful ones; invalidates ALL run artifacts.
@@ -68,6 +71,32 @@ enum Command {
 #[derive(Debug, Parser)]
 struct TargetArgs {
     target: String,
+}
+
+#[derive(Debug, Parser)]
+struct ActionRunnerListArgs {
+    /// owner/repository, organization name (or forgejo://organization/name), or forgejo://admin.
+    target: String,
+    #[arg(long)]
+    limit: Option<u32>,
+    #[arg(long)]
+    cursor: Option<String>,
+}
+
+#[derive(Debug, Parser)]
+struct DeleteActionRunnerArgs {
+    /// owner/repository, organization name (or forgejo://organization/name), or forgejo://admin.
+    target: String,
+    /// Exact API runner id from action-runners.
+    #[arg(long)]
+    runner_id: u64,
+    /// Exact runner uuid from action-runners.
+    #[arg(long)]
+    expected_uuid: String,
+    #[arg(long)]
+    approval_id: Option<String>,
+    #[arg(long)]
+    dry_run: bool,
 }
 
 #[derive(Debug, Parser)]
@@ -669,6 +698,34 @@ impl Command {
                 args.limit,
                 args.cursor,
             ),
+            Command::ActionRunners(args) => list_request(
+                "list_action_runners",
+                Some(args.target),
+                None,
+                args.limit,
+                args.cursor,
+            ),
+            Command::RunnerRegistrationToken(args) => {
+                target_request("get_action_runner_registration_token", args.target)
+            }
+            Command::DeleteActionRunner(args) => McpRequest {
+                operation: "delete_action_runner",
+                requested_operation: None,
+                target: Some(args.target),
+                query: None,
+                limit: None,
+                cursor: None,
+                state: None,
+                body: Some(
+                    serde_json::json!({
+                        "runner_id": args.runner_id,
+                        "expected_uuid": args.expected_uuid,
+                    })
+                    .to_string(),
+                ),
+                approval_id: args.approval_id,
+                dry_run: args.dry_run,
+            },
             Command::ActionRunJobs(args) => {
                 let mut request = target_request("list_action_run_jobs", args.target);
                 request.body = Some(

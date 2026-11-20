@@ -60,6 +60,15 @@ SEMANTIC_OVERLAY = {
     ("GET", "/repos/{owner}/{repo}/actions/runs/{run_id}/artifacts"): "list_action_run_artifacts",
     ("GET", "/repos/{owner}/{repo}/actions/artifacts/{artifact_id}"): "download_action_artifact",
     ("GET", "/repos/{owner}/{repo}/actions/artifacts/{artifact_id}/zip"): "download_action_artifact",
+    ("GET", "/repos/{owner}/{repo}/actions/runners"): "list_action_runners",
+    ("GET", "/orgs/{org}/actions/runners"): "list_action_runners",
+    ("GET", "/admin/actions/runners"): "list_action_runners",
+    ("GET", "/repos/{owner}/{repo}/actions/runners/registration-token"): "get_action_runner_registration_token",
+    ("GET", "/orgs/{org}/actions/runners/registration-token"): "get_action_runner_registration_token",
+    ("GET", "/admin/actions/runners/registration-token"): "get_action_runner_registration_token",
+    ("DELETE", "/repos/{owner}/{repo}/actions/runners/{runner_id}"): "delete_action_runner",
+    ("DELETE", "/orgs/{org}/actions/runners/{runner_id}"): "delete_action_runner",
+    ("DELETE", "/admin/actions/runners/{runner_id}"): "delete_action_runner",
     ("POST", "/repos/{owner}/{repo}/releases"): "create_release",
     ("POST", "/repos/{owner}/{repo}/releases/{id}/assets"): "upload_release_asset",
     ("GET", "/repos/{owner}/{repo}/wiki/pages"): "list_wiki_pages",
@@ -143,7 +152,15 @@ def endpoints(spec: dict) -> list[dict]:
                     "operation_id": op_id,
                     "target_type": kind,
                     "risk": risk_name,
-                    "approval_required": semantic not in {"dispatch_workflow", "rerun_action_run", "rerun_failed_action_job"} and approval_required(risk_name),
+                    "approval_required": semantic
+                    not in {
+                        "dispatch_workflow",
+                        "rerun_action_run",
+                        "rerun_failed_action_job",
+                        "list_action_runners",
+                        "get_action_runner_registration_token",
+                    }
+                    and approval_required(risk_name),
                     "exposure": "semantic_overlay" if semantic else "disabled",
                     "semantic_operation": semantic or "",
                 }

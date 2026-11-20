@@ -7,9 +7,9 @@ Generated from the pinned Forgejo Swagger document.
 - SHA-256: `dc84d216e852f0eed59b29db80e0bcebd91e7b127d62ba31ebd0ed9432a60bc3`
 - Refresh review: `docs/generated/forgejo-api-coverage-review-17.0.1.md`
 - Total operations: `512`
-- Semantic overlay operations: `49`
-- Disabled metadata-only operations: `463`
-- Approval-required operations: `284`
+- Semantic overlay operations: `58`
+- Disabled metadata-only operations: `454`
+- Approval-required operations: `280`
 - Destructive operations: `75`
 - Admin operations: `51`
 
@@ -52,7 +52,13 @@ scope, risk class, output limit, and approval policy.
 
 | MCP operation | Method | Path | Forgejo operationId | Risk | Approval |
 | --- | --- | --- | --- | --- | --- |
+| `list_action_runners` | `GET` | `/admin/actions/runners` | `getAdminRunners` | `site_admin` | `no` |
+| `get_action_runner_registration_token` | `GET` | `/admin/actions/runners/registration-token` | `adminGetRunnerRegistrationToken` | `site_admin` | `no` |
+| `delete_action_runner` | `DELETE` | `/admin/actions/runners/{runner_id}` | `deleteAdminRunner` | `site_admin` | `yes` |
 | `list_notifications` | `GET` | `/notifications` | `notifyGetList` | `read_private` | `no` |
+| `list_action_runners` | `GET` | `/orgs/{org}/actions/runners` | `getOrgRunners` | `read_private` | `no` |
+| `get_action_runner_registration_token` | `GET` | `/orgs/{org}/actions/runners/registration-token` | `orgGetRunnerRegistrationToken` | `secret` | `no` |
+| `delete_action_runner` | `DELETE` | `/orgs/{org}/actions/runners/{runner_id}` | `deleteOrgRunner` | `destructive` | `yes` |
 | `create_organization_team` | `POST` | `/orgs/{org}/teams` | `orgCreateTeam` | `write_mutating` | `yes` |
 | `delete_repository` | `DELETE` | `/repos/{owner}/{repo}` | `repoDelete` | `destructive` | `yes` |
 | `list_repository_metadata` | `GET` | `/repos/{owner}/{repo}` | `repoGet` | `read_private` | `no` |
@@ -61,6 +67,9 @@ scope, risk class, output limit, and approval policy.
 | `download_action_artifact` | `GET` | `/repos/{owner}/{repo}/actions/artifacts/{artifact_id}/zip` | `DownloadActionArtifact` | `read_private` | `no` |
 | `get_action_job_logs` | `GET` | `/repos/{owner}/{repo}/actions/jobs/{job_id}/logs` | `repoGetActionJobLogs` | `read_private` | `no` |
 | `rerun_failed_action_job` | `POST` | `/repos/{owner}/{repo}/actions/jobs/{job_id}/rerun` | `repoRerunActionJob` | `write_mutating` | `no` |
+| `list_action_runners` | `GET` | `/repos/{owner}/{repo}/actions/runners` | `getRepoRunners` | `read_private` | `no` |
+| `get_action_runner_registration_token` | `GET` | `/repos/{owner}/{repo}/actions/runners/registration-token` | `repoGetRunnerRegistrationToken` | `secret` | `no` |
+| `delete_action_runner` | `DELETE` | `/repos/{owner}/{repo}/actions/runners/{runner_id}` | `deleteRepoRunner` | `destructive` | `yes` |
 | `list_action_runs` | `GET` | `/repos/{owner}/{repo}/actions/runs` | `ListActionRuns` | `read_private` | `no` |
 | `list_action_run_jobs` | `GET` | `/repos/{owner}/{repo}/actions/runs/{run_id}` | `ActionRun` | `read_private` | `no` |
 | `list_action_run_artifacts` | `GET` | `/repos/{owner}/{repo}/actions/runs/{run_id}/artifacts` | `ListActionRunArtifacts` | `read_private` | `no` |

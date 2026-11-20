@@ -16,6 +16,8 @@ const FORGEJO_API_SPEC_SHA256: &str =
 pub const PULL_REQUEST_REVIEW_SCOPE: &str = "forgejo:pr:review";
 pub const PULL_REQUEST_REVIEW_LEGACY_SCOPE: &str = "forgejo:pr:write";
 pub const APPROVAL_GRANT_SCOPE: &str = "forgejo:approval:grant";
+pub const ACTION_RUNNER_READ_SCOPE: &str = "forgejo:runner:read";
+pub const ACTION_RUNNER_ADMIN_SCOPE: &str = "forgejo:runner:admin";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -386,6 +388,27 @@ impl OperationRegistry {
                 description: "List a bounded page of repository action-run summaries through mapped Forgejo identity.",
             },
             Operation {
+                name: "list_action_runners",
+                scope: ACTION_RUNNER_READ_SCOPE,
+                risk: RiskClass::ReadPrivate,
+                approval_required: false,
+                description: "List bounded action-runner registrations for a repository or organization, or for the instance when the admin target additionally holds forgejo:runner:admin. Returns stable id, uuid, name, labels, status, and a derived busy flag.",
+            },
+            Operation {
+                name: "get_action_runner_registration_token",
+                scope: ACTION_RUNNER_ADMIN_SCOPE,
+                risk: RiskClass::Secret,
+                approval_required: false,
+                description: "Obtain one short-lived action-runner registration token and stage it server-side. Returns only an opaque reference and a host-only consume path; the token value never enters an MCP response.",
+            },
+            Operation {
+                name: "delete_action_runner",
+                scope: ACTION_RUNNER_ADMIN_SCOPE,
+                risk: RiskClass::Destructive,
+                approval_required: true,
+                description: "Delete one exact action-runner registration by id and uuid after independent exact-payload approval, making re-registration idempotent.",
+            },
+            Operation {
                 name: "list_action_run_artifacts",
                 scope: "forgejo:repo:read",
                 risk: RiskClass::ReadPrivate,
@@ -574,6 +597,34 @@ impl OperationRegistry {
             approval_required: operation.approval_required,
         })
     }
+
+    /// Admin-scoped runner inventory is instance-wide and requires the admin
+    /// scope; repository- and organization-scoped inventory only needs read.
+    pub fn decide_action_runner_list(
+        &self,
+        admin_scope: bool,
+        scopes: &BTreeSet<String>,
+    ) -> Result<PolicyDecision, PolicyError> {
+        let operation = self.operation("list_action_runners")?;
+        let required_scope = if admin_scope {
+            ACTION_RUNNER_ADMIN_SCOPE
+        } else {
+            ACTION_RUNNER_READ_SCOPE
+        };
+        let allowed = scopes.contains(required_scope);
+        let reason = if allowed {
+            "required scope present".to_string()
+        } else {
+            format!("missing required scope {required_scope}")
+        };
+        Ok(PolicyDecision {
+            allowed,
+            reason,
+            required_scope,
+            risk: operation.risk,
+            approval_required: operation.approval_required,
+        })
+    }
 }
 
 pub fn normalize_pull_request_review_state(state: &str) -> Result<&'static str, PolicyError> {
@@ -749,7 +800,13 @@ fn classify_endpoint(
     let risk = classify_risk(&method, path, operation_id.as_deref(), target_type);
     let approval_required = !matches!(
         semantic_operation.as_deref(),
-        Some("dispatch_workflow" | "rerun_action_run" | "rerun_failed_action_job")
+        Some(
+            "dispatch_workflow"
+                | "rerun_action_run"
+                | "rerun_failed_action_job"
+                | "list_action_runners"
+                | "get_action_runner_registration_token"
+        )
     ) && matches!(
         risk,
         RiskClass::WriteMutating
@@ -900,6 +957,23 @@ fn semantic_operation(method: &str, path: &str) -> Option<&'static str> {
         ("GET", "/repos/{owner}/{repo}/actions/artifacts/{artifact_id}/zip") => {
             Some("download_action_artifact")
         }
+        ("GET", "/repos/{owner}/{repo}/actions/runners") => Some("list_action_runners"),
+        ("GET", "/orgs/{org}/actions/runners") => Some("list_action_runners"),
+        ("GET", "/admin/actions/runners") => Some("list_action_runners"),
+        ("GET", "/repos/{owner}/{repo}/actions/runners/registration-token") => {
+            Some("get_action_runner_registration_token")
+        }
+        ("GET", "/orgs/{org}/actions/runners/registration-token") => {
+            Some("get_action_runner_registration_token")
+        }
+        ("GET", "/admin/actions/runners/registration-token") => {
+            Some("get_action_runner_registration_token")
+        }
+        ("DELETE", "/repos/{owner}/{repo}/actions/runners/{runner_id}") => {
+            Some("delete_action_runner")
+        }
+        ("DELETE", "/orgs/{org}/actions/runners/{runner_id}") => Some("delete_action_runner"),
+        ("DELETE", "/admin/actions/runners/{runner_id}") => Some("delete_action_runner"),
         ("POST", "/repos/{owner}/{repo}/releases") => Some("create_release"),
         ("POST", "/repos/{owner}/{repo}/releases/{id}/assets") => Some("upload_release_asset"),
         ("GET", "/repos/{owner}/{repo}/wiki/pages") => Some("list_wiki_pages"),
@@ -1304,7 +1378,7 @@ mod tests {
             .iter()
             .filter(|endpoint| endpoint.exposure == EndpointExposure::SemanticOverlay)
             .count();
-        assert_eq!(semantic, 49);
+        assert_eq!(semantic, 58);
         assert!(
             catalog
                 .endpoints
@@ -1337,8 +1411,59 @@ mod tests {
                 .endpoints
                 .iter()
                 .filter(|endpoint| endpoint.target_type == EndpointTargetType::Admin)
+                .filter(|endpoint| {
+                    !matches!(
+                        (endpoint.method.as_str(), endpoint.path.as_str()),
+                        ("GET", "/admin/actions/runners")
+                            | ("GET", "/admin/actions/runners/registration-token")
+                            | ("DELETE", "/admin/actions/runners/{runner_id}")
+                    )
+                })
                 .all(|endpoint| endpoint.approval_required
                     && endpoint.exposure == EndpointExposure::Disabled)
+        );
+
+        let admin_runners = catalog
+            .endpoints
+            .iter()
+            .find(|endpoint| endpoint.method == "GET" && endpoint.path == "/admin/actions/runners")
+            .unwrap();
+        assert_eq!(admin_runners.risk, RiskClass::SiteAdmin);
+        assert!(!admin_runners.approval_required);
+        assert_eq!(admin_runners.exposure, EndpointExposure::SemanticOverlay);
+        assert_eq!(
+            admin_runners.semantic_operation.as_deref(),
+            Some("list_action_runners")
+        );
+
+        let registration_token = catalog
+            .endpoints
+            .iter()
+            .find(|endpoint| {
+                endpoint.method == "GET"
+                    && endpoint.path == "/orgs/{org}/actions/runners/registration-token"
+            })
+            .unwrap();
+        assert_eq!(registration_token.risk, RiskClass::Secret);
+        assert!(!registration_token.approval_required);
+        assert_eq!(
+            registration_token.semantic_operation.as_deref(),
+            Some("get_action_runner_registration_token")
+        );
+
+        let delete_runner = catalog
+            .endpoints
+            .iter()
+            .find(|endpoint| {
+                endpoint.method == "DELETE"
+                    && endpoint.path == "/repos/{owner}/{repo}/actions/runners/{runner_id}"
+            })
+            .unwrap();
+        assert_eq!(delete_runner.risk, RiskClass::Destructive);
+        assert!(delete_runner.approval_required);
+        assert_eq!(
+            delete_runner.semantic_operation.as_deref(),
+            Some("delete_action_runner")
         );
     }
 
@@ -1357,6 +1482,8 @@ mod tests {
             "update_wiki_page",
             "create_release",
             "upload_release_asset",
+            "list_action_runners",
+            "get_action_runner_registration_token",
         ] {
             assert!(!registry.operation(operation).unwrap().approval_required);
         }
@@ -1367,9 +1494,55 @@ mod tests {
             "update_branch_protection",
             "delete_repository",
             "update_pull_request_branch",
+            "delete_action_runner",
         ] {
             assert!(registry.operation(operation).unwrap().approval_required);
         }
+    }
+
+    #[test]
+    fn runner_list_requires_admin_scope_only_for_admin_targets() {
+        let registry = OperationRegistry::current();
+        let read = BTreeSet::from([ACTION_RUNNER_READ_SCOPE.to_string()]);
+        let admin = BTreeSet::from([ACTION_RUNNER_ADMIN_SCOPE.to_string()]);
+
+        let repository = registry.decide_action_runner_list(false, &read).unwrap();
+        assert!(repository.allowed);
+        assert_eq!(repository.required_scope, ACTION_RUNNER_READ_SCOPE);
+        assert!(!repository.approval_required);
+
+        let organization = registry.decide_action_runner_list(false, &read).unwrap();
+        assert!(organization.allowed);
+        assert_eq!(organization.required_scope, ACTION_RUNNER_READ_SCOPE);
+        assert!(
+            !registry
+                .decide_action_runner_list(false, &admin)
+                .unwrap()
+                .allowed
+        );
+
+        let admin_target = registry.decide_action_runner_list(true, &read).unwrap();
+        assert!(!admin_target.allowed);
+        assert_eq!(admin_target.required_scope, ACTION_RUNNER_ADMIN_SCOPE);
+
+        assert!(
+            registry
+                .decide_action_runner_list(true, &admin)
+                .unwrap()
+                .allowed
+        );
+
+        let delete = registry.operation("delete_action_runner").unwrap();
+        assert_eq!(delete.scope, ACTION_RUNNER_ADMIN_SCOPE);
+        assert_eq!(delete.risk, RiskClass::Destructive);
+        assert!(delete.approval_required);
+
+        let token = registry
+            .operation("get_action_runner_registration_token")
+            .unwrap();
+        assert_eq!(token.scope, ACTION_RUNNER_ADMIN_SCOPE);
+        assert_eq!(token.risk, RiskClass::Secret);
+        assert!(!token.approval_required);
     }
 
     #[test]
@@ -1408,11 +1581,13 @@ mod tests {
             "create_repository_file",
             "create_wiki_page",
             "delete_branch",
+            "delete_action_runner",
             "delete_repository",
             "download_action_artifact",
             "dispatch_workflow",
             "rerun_action_run",
             "rerun_failed_action_job",
+            "get_action_runner_registration_token",
             "get_pull_request_diff",
             "get_repository_file",
             "get_branch_status",
@@ -1420,6 +1595,7 @@ mod tests {
             "list_notifications",
             "list_action_run_artifacts",
             "list_action_runs",
+            "list_action_runners",
             "list_action_run_jobs",
             "get_action_job_logs",
             "list_pull_request_reviews",
@@ -1517,7 +1693,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(seen.len(), 123);
+        assert_eq!(seen.len(), 127);
         let catalog = ForgejoApiCatalog::current().unwrap();
         let mut added = 0;
         for endpoint in &catalog.endpoints {
