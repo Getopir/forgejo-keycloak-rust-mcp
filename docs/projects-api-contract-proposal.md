@@ -31,8 +31,13 @@ for this document.
 
 ## Semantic model
 
-The following distinctions follow the real Forgejo data model as used by its
-web UI, not GitHub Projects assumptions:
+The following distinctions are a **proposed** semantic model for the gateway
+contract, following the repository-project concepts used by the Forgejo web
+UI rather than GitHub Projects assumptions. They are **proposed to be
+verified against the pinned native Forgejo source (web routes and models)
+before implementation** and are not asserted as observed fact; the only
+observed fact here is the absence of project endpoints in the pinned v1
+Swagger documented above.
 
 - **Repository project**: a project board owned by one repository. First
   delivery scope per #83; org/user projects are out of scope.
@@ -52,7 +57,10 @@ The `[x]` rows copied into the issue bodies are requirements, not
 acceptance proof. Nothing below is claimed complete.
 
 - #83: contract matrix with source/version and classification (this
-  document plus the prior bridge matrix); typed read operations;
+  document plus the prior bridge matrix, `Rawholding/Punch#1173` comment
+  26487, unit `mcp-project83-backend-contract-r38`, including the
+  CEO-confirmed 326-path correction for the `16.0.0` swagger in comment
+  26516); typed read operations;
   path-encoding, cross-repo-ID, ACL/scope/mapping, pagination, empty,
   large-response and unsupported-backend tests; `/capabilities`/MCP-schema
   agreement; documentation updates.
@@ -88,9 +96,10 @@ authenticated public repository-project **read** API to the existing
   digest verification and `verify.py` corruption rejection;
 - runs Go regression tests inside the image build before compiling the
   server, with the unprivileged `forgejo-build` identity;
-- advertises support through a unique capability header
+- advertises diffpatch-CAS support through a unique capability header
   (`X-Forgejo-Diffpatch-CAS: commit-sha-v1`) so the gateway fails closed on
-  a stock backend;
+  a stock backend; this header advertises the CAS overlay only and is
+  unrelated to any future project-read capability;
 - records source archive digest, adapter input hashes and image digest for
   every build, and promotes only through isolated acceptance with rollback.
 
@@ -106,9 +115,17 @@ fact.
   for upstream; reuses reviewed provenance, build gates and promotion.
 - Costs: backend divergence to review and carry; upstream API may later
   supersede it; feature negotiation and rollback must be designed up front.
-- Version/feature negotiation: gateway reads the backend-reported build
-  version and the capability header; absent header means reads report
-  `unsupported`, never fallback to scraping.
+- Version/feature negotiation: project-read capability negotiation MUST be
+  distinct from `X-Forgejo-Diffpatch-CAS` — that header advertises the CAS
+  overlay only, never project support. A separate project-read capability
+  contract (a dedicated capability header and/or an explicit project-support
+  build-version marker) is to be defined and reviewed before any
+  implementation; no such header or route exists today, and none is claimed.
+  A backend that is CAS-capable, or a rolled-back CAS image without the
+  project-read route, reports `unsupported`: the gateway must never enable
+  project reads from the CAS header, and must never interpret a 404 as proof
+  of or against project support. Absent project capability means reads
+  report `unsupported`, never fallback to scraping.
 - Binding and authorization, server-side: every read validates
   repository→project→column→item binding inside the backend; cross-repo
   project IDs, foreign org/user projects, and missing scopes fail with the
@@ -129,9 +146,10 @@ fact.
 
 ## Recommendation
 
-Path B is the only path with a bounded calendar, but it is heavier to
-review and carry. Path A is cleaner but unbounded. Decide by review, not by
-default: this proposal requires independent review (SA6) before any API
+Path B may offer a bounded calendar, contingent on feasibility, the
+required authorized resources and review capacity; Path A has no known
+upstream date. Path B is heavier to review and carry. Decide by review, not
+by default: this proposal requires independent review (SA6) before any API
 write admission, and Path B additionally requires a full overlay design
 review before implementation starts.
 
