@@ -35,6 +35,10 @@ pub struct ApprovalCheck {
 /// cannot be read as if the preconditions had not been observed.
 #[derive(Debug, Clone, Default)]
 pub struct MergeReservationContext {
+    /// Canonical pull-request identity (`owner/repository#number`, lowercased)
+    /// derived from the parsed target, so every accepted spelling of one pull
+    /// request maps to the same reservation.
+    pub reservation_key: String,
     pub head: Option<String>,
     pub base: Option<String>,
     pub checks: Vec<ApprovalCheck>,
@@ -96,6 +100,10 @@ pub struct ApprovalRecord {
     pub consumed_at_epoch: Option<u64>,
     /// Exact merge head the reservation was admitted for. Absent on records
     /// created for other operations, and on legacy records read after upgrade.
+    /// Canonical pull-request identity the reservation is keyed on. Legacy
+    /// records read after an upgrade fall back to their exact target string.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reservation_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -252,7 +260,11 @@ impl ApprovalStore {
         let mut takeover_reason = None;
         if let Some(context) = context {
             let reason = normalize_takeover_reason(context.takeover_reason.as_deref())?;
-            let active = self.active_merge_record_locked(request.target.as_deref(), now)?;
+            let active = self.active_merge_record_locked(
+                &context.reservation_key,
+                request.target.as_deref(),
+                now,
+            )?;
             if let Some(existing) = active {
                 let same_owner =
                     existing.issuer == principal.issuer && existing.subject == principal.subject;
@@ -283,7 +295,11 @@ impl ApprovalStore {
             }
             // A record whose lease ran out is explicitly closed instead of
             // silently lingering until its next reader misreads it as active.
-            self.revoke_expired_merge_records_locked(request.target.as_deref(), now)?;
+            self.revoke_expired_merge_records_locked(
+                &context.reservation_key,
+                request.target.as_deref(),
+                now,
+            )?;
         }
         let record = ApprovalRecord {
             approval_id: Uuid::now_v7(),
@@ -307,6 +323,7 @@ impl ApprovalStore {
             consumed_by_oauth_client: None,
             consumed_by_forgejo_login: None,
             consumed_at_epoch: None,
+            reservation_key: context.map(|context| context.reservation_key.clone()),
             head: context.and_then(|context| context.head.clone()),
             base: context.and_then(|context| context.base.clone()),
             takeover_of,
@@ -332,10 +349,11 @@ impl ApprovalStore {
     /// no live reservation exists.
     pub fn active_merge_record(
         &self,
+        reservation_key: &str,
         target: Option<&str>,
     ) -> Result<Option<ApprovalRecord>, ApprovalError> {
         let now = now_epoch();
-        self.active_merge_record_locked(target, now)
+        self.active_merge_record_locked(reservation_key, target, now)
     }
 
     /// Explicitly revoke one record, for example when the merge it was bound to
@@ -350,6 +368,7 @@ impl ApprovalStore {
     /// unused grant cannot outlive the operation it was minted for.
     pub fn revoke_other_merge_records(
         &self,
+        reservation_key: &str,
         target: Option<&str>,
         keep: Uuid,
         reason: &str,
@@ -362,7 +381,7 @@ impl ApprovalStore {
             if record.approval_id == keep || record.operation != "merge_pull_request" {
                 continue;
             }
-            if record.target.as_deref() != target {
+            if !record_matches_reservation(&record, reservation_key, target) {
                 continue;
             }
             if !matches!(
@@ -379,12 +398,15 @@ impl ApprovalStore {
 
     fn active_merge_record_locked(
         &self,
+        reservation_key: &str,
         target: Option<&str>,
         now: u64,
     ) -> Result<Option<ApprovalRecord>, ApprovalError> {
         let mut newest: Option<ApprovalRecord> = None;
         for record in self.latest_records()?.into_values() {
-            if record.operation != "merge_pull_request" || record.target.as_deref() != target {
+            if record.operation != "merge_pull_request"
+                || !record_matches_reservation(&record, reservation_key, target)
+            {
                 continue;
             }
             if !matches!(
@@ -409,11 +431,14 @@ impl ApprovalStore {
 
     fn revoke_expired_merge_records_locked(
         &self,
+        reservation_key: &str,
         target: Option<&str>,
         now: u64,
     ) -> Result<(), ApprovalError> {
         for record in self.latest_records()?.into_values() {
-            if record.operation != "merge_pull_request" || record.target.as_deref() != target {
+            if record.operation != "merge_pull_request"
+                || !record_matches_reservation(&record, reservation_key, target)
+            {
                 continue;
             }
             if !matches!(
@@ -511,7 +536,15 @@ impl ApprovalStore {
             // pull request's single reservation. A takeover revokes the old
             // record, and this check names the loss instead of letting an
             // executor merge on a reservation another actor now owns.
-            match self.active_merge_record_locked(record.target.as_deref(), now_epoch())? {
+            let reservation_key = record
+                .reservation_key
+                .clone()
+                .unwrap_or_else(|| record.target.clone().unwrap_or_default());
+            match self.active_merge_record_locked(
+                &reservation_key,
+                record.target.as_deref(),
+                now_epoch(),
+            )? {
                 Some(active) if active.approval_id == record.approval_id => {}
                 _ => return Err(ApprovalError::MergeReservationLost),
             }
@@ -733,6 +766,19 @@ impl ApprovalStore {
             records.insert(record.approval_id, record);
         }
         Ok(records)
+    }
+}
+
+/// Match a record to a reservation by its canonical key. Records written before
+/// the canonical key existed carry no key and are matched by their exact target.
+fn record_matches_reservation(
+    record: &ApprovalRecord,
+    reservation_key: &str,
+    target: Option<&str>,
+) -> bool {
+    match record.reservation_key.as_deref() {
+        Some(key) => key == reservation_key,
+        None => record.target.as_deref() == target,
     }
 }
 
@@ -1551,6 +1597,7 @@ mod merge_reservation_tests {
 
     fn reservation(head: &str) -> MergeReservationContext {
         MergeReservationContext {
+            reservation_key: "rawholding/example#7".to_string(),
             head: Some(head.to_string()),
             base: Some("main".to_string()),
             checks: vec![ApprovalCheck {
@@ -1611,13 +1658,48 @@ mod merge_reservation_tests {
             other => panic!("expected a named reservation refusal, got {other}"),
         }
         let active = store
-            .active_merge_record(request.target.as_deref())
+            .active_merge_record("rawholding/example#7", request.target.as_deref())
             .unwrap()
             .unwrap();
         assert_eq!(active.approval_id, grant.approval_id);
         assert_eq!(active.head.as_deref(), Some(HEAD_A));
         assert_eq!(active.base.as_deref(), Some("main"));
         assert_eq!(active.checks.len(), 1);
+    }
+
+    #[test]
+    fn equivalent_target_spellings_share_one_reservation() {
+        let (store, _) = temp_store(60);
+        let first = principal("approver-one");
+        let first_mapping = mapping("approver-one");
+        let second = principal("approver-two");
+        let second_mapping = mapping("approver-two");
+        let grant = store
+            .create_with_reservation(
+                "merge_pull_request",
+                &merge_request(HEAD_A),
+                &first,
+                &first_mapping,
+                &reservation(HEAD_A),
+            )
+            .unwrap();
+        let mut alternate = merge_request(HEAD_A);
+        alternate.target = Some("rawholding/example#pull/7".to_string());
+        let error = store
+            .create_with_reservation(
+                "merge_pull_request",
+                &alternate,
+                &second,
+                &second_mapping,
+                &reservation(HEAD_A),
+            )
+            .unwrap_err();
+        assert!(matches!(error, ApprovalError::MergeReservationHeld { .. }));
+        let active = store
+            .active_merge_record("rawholding/example#7", alternate.target.as_deref())
+            .unwrap()
+            .unwrap();
+        assert_eq!(active.approval_id, grant.approval_id);
     }
 
     #[test]
@@ -1716,7 +1798,7 @@ mod merge_reservation_tests {
         expire(&store, grant.approval_id);
         assert!(
             store
-                .active_merge_record(request.target.as_deref())
+                .active_merge_record("rawholding/example#7", request.target.as_deref())
                 .unwrap()
                 .is_none()
         );
@@ -1734,7 +1816,7 @@ mod merge_reservation_tests {
         assert_eq!(old.status, ApprovalStatus::Revoked);
         assert_eq!(old.revoked_reason.as_deref(), Some("reservation expired"));
         let active = store
-            .active_merge_record(request.target.as_deref())
+            .active_merge_record("rawholding/example#7", request.target.as_deref())
             .unwrap()
             .unwrap();
         assert_eq!(active.approval_id, replacement.approval_id);
@@ -1855,7 +1937,7 @@ mod merge_reservation_tests {
             .unwrap();
         let restarted = ApprovalStore::new(path, 60);
         let active = restarted
-            .active_merge_record(request.target.as_deref())
+            .active_merge_record("rawholding/example#7", request.target.as_deref())
             .unwrap()
             .unwrap();
         assert_eq!(active.approval_id, grant.approval_id);
@@ -1894,6 +1976,7 @@ mod merge_reservation_tests {
         store.append(&legacy).unwrap();
         let cleaned = store
             .revoke_other_merge_records(
+                "rawholding/example#7",
                 request.target.as_deref(),
                 grant.approval_id,
                 "merge operation completed",

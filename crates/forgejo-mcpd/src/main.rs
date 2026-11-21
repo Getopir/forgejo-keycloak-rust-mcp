@@ -21,6 +21,7 @@ use forgejo::{
     RepositoryTarget, RequestReviewersOptions, RunnerScopeTarget, UpdateBranchProtectionOptions,
     UpdateIssueStateOptions, UpdatePullRequestBranchOptions, UpdatePullRequestOptions,
     UpdateRepositoryOptions, UploadReleaseAssetOptions, WikiPageOptions,
+    blocking_required_contexts_for_checks,
 };
 use identity::JwtValidator;
 use policy::OperationRegistry;
@@ -3922,7 +3923,7 @@ async fn merge_pull_request_response(
         .as_deref()
         .and_then(|value| Uuid::parse_str(value).ok());
     if state.require_merge_reservation {
-        match store.active_merge_record(body.target.as_deref()) {
+        match store.active_merge_record(&merge_reservation_key(&target), body.target.as_deref()) {
             Ok(Some(active)) if Some(active.approval_id) != claimed_approval_id => {
                 audit_decision(
                     request_id,
@@ -4009,7 +4010,8 @@ async fn merge_pull_request_response(
         }
     };
     if state.require_merge_reservation
-        && let Ok(Some(record)) = store.active_merge_record(body.target.as_deref())
+        && let Ok(Some(record)) =
+            store.active_merge_record(&merge_reservation_key(&target), body.target.as_deref())
     {
         let Some(reserved_head) = record.head.as_deref() else {
             audit_decision(
@@ -4054,6 +4056,34 @@ async fn merge_pull_request_response(
                 released,
             );
         }
+        if let Some(reserved_base) = record.base.as_deref()
+            && let Some(live_base) = pre_merge_readback
+                .pull_request
+                .base
+                .as_ref()
+                .and_then(|base| base.ref_name.as_deref())
+            && reserved_base != live_base
+        {
+            audit_decision(
+                request_id,
+                &principal,
+                Some(&access.mapping),
+                &body,
+                &decision,
+                AuditDecision::Deny,
+                None,
+            );
+            let released = store.release_attempt(&body, &principal, &access.mapping);
+            return merge_failed_after_claim(
+                request_id,
+                "merge reservation base mismatch",
+                format!(
+                    "the reservation is bound to base {reserved_base} but the pull request base is {live_base}; a new approval is required"
+                ),
+                StatusCode::CONFLICT,
+                released,
+            );
+        }
     }
     if pre_merge_readback.merged == Some(true) {
         audit_decision(
@@ -4079,6 +4109,7 @@ async fn merge_pull_request_response(
                 }
             }
             match store.revoke_other_merge_records(
+                &merge_reservation_key(&target),
                 body.target.as_deref(),
                 keep,
                 "pull request was already merged by another party",
@@ -4297,6 +4328,7 @@ async fn merge_pull_request_response(
     let cleaned = if state.require_merge_reservation {
         store
             .revoke_other_merge_records(
+                &merge_reservation_key(&target),
                 body.target.as_deref(),
                 claimed_approval_id.unwrap_or_else(Uuid::nil),
                 "merge operation completed",
@@ -7733,6 +7765,49 @@ fn merge_reservation_check(
     }
 }
 
+/// Canonical reservation identity for one parsed pull request. Forgejo treats
+/// owner and repository case-insensitively and accepts several spellings for
+/// the same number, so every spelling must map to this one key.
+fn merge_reservation_key(target: &NumberedTarget) -> String {
+    format!(
+        "{}/{}#{}",
+        target.repository.owner.to_ascii_lowercase(),
+        target.repository.repo.to_ascii_lowercase(),
+        target.number
+    )
+}
+
+/// One admission rule for required checks, shared with the merge-readiness
+/// helper so `skipped` is terminal and non-blocking here too. A truncated
+/// status list cannot prove every required context, so it is refused explicitly
+/// instead of looking like a missing context.
+fn required_check_admission_refusal(
+    checks: &forgejo::PullRequestChecksSummary,
+    required: &forgejo::RequiredChecksSummary,
+    live_head: &str,
+) -> Option<String> {
+    if !checks.head_sha.eq_ignore_ascii_case(live_head) {
+        return Some(format!(
+            "the pull request head moved from {live_head} to {} during the pre-merge checks; no approval record was created",
+            checks.head_sha
+        ));
+    }
+    if checks.statuses_truncated {
+        return Some(format!(
+            "the check-status list at the exact head {live_head} is truncated, so every required context cannot be verified; no approval record was created"
+        ));
+    }
+    let blockers = blocking_required_contexts_for_checks(checks, &required.required_contexts);
+    if blockers.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "required checks are not green at the exact head {live_head}: {}; no approval record was created",
+            blockers.join("; ")
+        ))
+    }
+}
+
 fn governed_merge_refusal(
     request_id: Uuid,
     principal: &identity::Principal,
@@ -7809,6 +7884,7 @@ async fn governed_merge_approval_response(
     };
     if readback.merged == Some(true) {
         let cleaned = match store.revoke_other_merge_records(
+            &merge_reservation_key(&target),
             Some(&target_text),
             Uuid::nil(),
             "pull request already merged before approval",
@@ -8049,7 +8125,7 @@ async fn governed_merge_approval_response(
                 );
             }
         };
-        if !summary.head_sha.eq_ignore_ascii_case(&live_head) {
+        if let Some(refusal) = required_check_admission_refusal(&summary, &required, &live_head) {
             return governed_merge_refusal(
                 request_id,
                 &principal,
@@ -8057,48 +8133,15 @@ async fn governed_merge_approval_response(
                 &body,
                 &decision,
                 StatusCode::CONFLICT,
-                &format!(
-                    "the pull request head moved from {live_head} to {} during the pre-merge checks; no approval record was created",
-                    summary.head_sha
-                ),
-            );
-        }
-        let mut missing = Vec::new();
-        let mut not_successful = Vec::new();
-        for context in &required.required_contexts {
-            match summary
-                .statuses
-                .iter()
-                .find(|status| status.context.as_deref() == Some(context.as_str()))
-            {
-                None => missing.push(context.clone()),
-                Some(status) if status.status.as_deref() != Some("success") => {
-                    not_successful.push(format!(
-                        "{context}={}",
-                        status.status.as_deref().unwrap_or("unknown")
-                    ));
-                }
-                Some(_) => {}
-            }
-        }
-        if !missing.is_empty() || !not_successful.is_empty() {
-            return governed_merge_refusal(
-                request_id,
-                &principal,
-                &mapping,
-                &body,
-                &decision,
-                StatusCode::CONFLICT,
-                &format!(
-                    "required checks are not green at the exact head {live_head}: missing [{}]; not successful [{}]; no approval record was created",
-                    missing.join(", "),
-                    not_successful.join(", ")
-                ),
+                &refusal,
             );
         }
         checks.push(merge_reservation_check(
             "required_checks",
-            format!("{} context(s) successful", required.required_contexts.len()),
+            format!(
+                "{} required context(s) non-blocking",
+                required.required_contexts.len()
+            ),
             Some(required.required_contexts.join(", ")),
         ));
     }
@@ -8106,6 +8149,7 @@ async fn governed_merge_approval_response(
     // shortest possible time and only after every other answer was observed.
     checks.push(merge_reservation_check("reservation", "acquired", None));
     let context = approval::MergeReservationContext {
+        reservation_key: merge_reservation_key(&target),
         head: Some(live_head.clone()),
         base: Some(base_branch.clone()),
         checks: checks.clone(),
@@ -11527,6 +11571,7 @@ mod tests {
         state: AppState,
         approver_subject: &str,
         approver_login: &str,
+        target: &str,
         body: &str,
         takeover_reason: Option<&str>,
     ) -> (StatusCode, serde_json::Value) {
@@ -11541,7 +11586,7 @@ mod tests {
         let request = McpProbeRequest {
             operation: "create_approval".to_string(),
             requested_operation: Some("merge_pull_request".to_string()),
-            target: Some("Rawholding/example#7".to_string()),
+            target: Some(target.to_string()),
             query: None,
             limit: None,
             cursor: None,
@@ -11575,8 +11620,15 @@ mod tests {
         let mock = MergeMock::spawn(MergeResponse::Success);
         let state = reservation_test_state(&mock);
         let body = format!(r#"{{"head_commit_id":"{MOCK_HEAD_SHA}"}}"#);
-        let (status, payload) =
-            governed_merge_approval(state.clone(), TEST_SUBJECT, "review-agent", &body, None).await;
+        let (status, payload) = governed_merge_approval(
+            state.clone(),
+            TEST_SUBJECT,
+            "review-agent",
+            "Rawholding/example#7",
+            &body,
+            None,
+        )
+        .await;
         assert_eq!(status, StatusCode::OK);
         let approval_one = payload["result"]["approval_id"]
             .as_str()
@@ -11590,9 +11642,15 @@ mod tests {
         assert_eq!(checks[3]["name"], "required_checks");
         assert_eq!(checks[4]["name"], "reservation");
 
-        let (status, payload) =
-            governed_merge_approval(state.clone(), "approver-two", "approver-two", &body, None)
-                .await;
+        let (status, payload) = governed_merge_approval(
+            state.clone(),
+            "approver-two",
+            "approver-two",
+            "Rawholding/example#7",
+            &body,
+            None,
+        )
+        .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert!(
             payload["error"]
@@ -11605,6 +11663,7 @@ mod tests {
             state.clone(),
             "approver-two",
             "approver-two",
+            "Rawholding/example#7",
             &body,
             Some("review-agent is unavailable"),
         )
@@ -11639,8 +11698,15 @@ mod tests {
         let state = reservation_test_state(&mock);
         let other_head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
         let body = format!(r#"{{"head_commit_id":"{other_head}"}}"#);
-        let (status, payload) =
-            governed_merge_approval(state.clone(), TEST_SUBJECT, "review-agent", &body, None).await;
+        let (status, payload) = governed_merge_approval(
+            state.clone(),
+            TEST_SUBJECT,
+            "review-agent",
+            "Rawholding/example#7",
+            &body,
+            None,
+        )
+        .await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert!(payload["error"].as_str().unwrap().contains("binds head"));
         assert!(
@@ -11648,7 +11714,7 @@ mod tests {
                 .approval_store
                 .as_ref()
                 .unwrap()
-                .active_merge_record(Some("Rawholding/example#7"))
+                .active_merge_record("rawholding/example#7", Some("Rawholding/example#7"))
                 .unwrap()
                 .is_none()
         );
@@ -11659,8 +11725,15 @@ mod tests {
         let mock = MergeMock::spawn(MergeResponse::Success);
         let state = reservation_test_state(&mock);
         let body = format!(r#"{{"head_commit_id":"{MOCK_HEAD_SHA}"}}"#);
-        let (status, payload) =
-            governed_merge_approval(state.clone(), TEST_SUBJECT, "review-agent", &body, None).await;
+        let (status, payload) = governed_merge_approval(
+            state.clone(),
+            TEST_SUBJECT,
+            "review-agent",
+            "Rawholding/example#7",
+            &body,
+            None,
+        )
+        .await;
         assert_eq!(status, StatusCode::OK);
         let approval_id = payload["result"]["approval_id"]
             .as_str()
@@ -11683,7 +11756,7 @@ mod tests {
                 .approval_store
                 .as_ref()
                 .unwrap()
-                .active_merge_record(Some("Rawholding/example#7"))
+                .active_merge_record("rawholding/example#7", Some("Rawholding/example#7"))
                 .unwrap()
                 .is_none()
         );
@@ -11783,5 +11856,118 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(merged["result"]["approval"]["approval_id"], approval_id);
         assert_eq!(latest_approval_status(&approval_path), "consumed");
+    }
+
+    #[tokio::test]
+    async fn equivalent_target_spellings_share_one_reservation() {
+        let mock = MergeMock::spawn(MergeResponse::Success);
+        let state = reservation_test_state(&mock);
+        let body = format!(r#"{{"head_commit_id":"{MOCK_HEAD_SHA}"}}"#);
+        let (status, _) = governed_merge_approval(
+            state.clone(),
+            TEST_SUBJECT,
+            "review-agent",
+            "Rawholding/example#7",
+            &body,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, payload) = governed_merge_approval(
+            state.clone(),
+            "approver-two",
+            "approver-two",
+            "Rawholding/example#pull/7",
+            &body,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(
+            payload["error"]
+                .as_str()
+                .unwrap()
+                .contains("held by review-agent")
+        );
+    }
+
+    fn required_checks_summary(contexts: &[&str]) -> crate::forgejo::RequiredChecksSummary {
+        crate::forgejo::RequiredChecksSummary {
+            resource_uri: "forgejo://required-checks/Rawholding/example/main".to_string(),
+            repository_uri: "forgejo://repository/Rawholding/example".to_string(),
+            branch: "main".to_string(),
+            protected: Some(true),
+            enable_status_check: Some(true),
+            required_contexts: contexts.iter().map(|context| context.to_string()).collect(),
+            required_contexts_truncated: false,
+        }
+    }
+
+    fn checks_summary(
+        statuses: &[(&str, &str)],
+        statuses_truncated: bool,
+    ) -> crate::forgejo::PullRequestChecksSummary {
+        crate::forgejo::PullRequestChecksSummary {
+            resource_uri: "forgejo://pull/Rawholding/example/7".to_string(),
+            pull_request_uri: "forgejo://pull/Rawholding/example/7".to_string(),
+            number: 7,
+            head_sha: MOCK_HEAD_SHA.to_string(),
+            combined_state: Some("success".to_string()),
+            total_status_count: statuses.len(),
+            returned_status_count: statuses.len(),
+            statuses_truncated,
+            statuses: statuses
+                .iter()
+                .map(
+                    |(context, status)| crate::forgejo::PullRequestCheckSummary {
+                        context: Some(context.to_string()),
+                        status: Some(status.to_string()),
+                        target_url: None,
+                        url: None,
+                        description: None,
+                        run_number: None,
+                        run_id: None,
+                        log_unavailable: false,
+                    },
+                )
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn required_check_admission_treats_skipped_as_non_blocking() {
+        let required = required_checks_summary(&["ci / validate", "ci / push-only"]);
+        let checks = checks_summary(
+            &[("ci / validate", "success"), ("ci / push-only", "skipped")],
+            false,
+        );
+        assert!(
+            crate::required_check_admission_refusal(&checks, &required, MOCK_HEAD_SHA).is_none()
+        );
+    }
+
+    #[test]
+    fn required_check_admission_names_failed_and_missing_contexts() {
+        let required = required_checks_summary(&["ci / validate", "ci / missing"]);
+        let checks = checks_summary(&[("ci / validate", "failure")], false);
+        let refusal =
+            crate::required_check_admission_refusal(&checks, &required, MOCK_HEAD_SHA).unwrap();
+        assert!(
+            refusal.contains("context=ci / validate status=failure"),
+            "{refusal}"
+        );
+        assert!(
+            refusal.contains("context=ci / missing status=missing"),
+            "{refusal}"
+        );
+    }
+
+    #[test]
+    fn required_check_admission_refuses_a_truncated_status_list() {
+        let required = required_checks_summary(&["ci / validate"]);
+        let checks = checks_summary(&[("ci / validate", "success")], true);
+        let refusal =
+            crate::required_check_admission_refusal(&checks, &required, MOCK_HEAD_SHA).unwrap();
+        assert!(refusal.contains("truncated"), "{refusal}");
     }
 }
