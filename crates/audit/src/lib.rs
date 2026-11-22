@@ -21,6 +21,14 @@ pub struct AuditEvent {
     pub forgejo_login: Option<String>,
     pub tool: String,
     pub target: Option<String>,
+    /// Stable resource URI for operations whose target alone cannot identify
+    /// the affected resource, such as a webhook id. Bounded and never secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_uri: Option<String>,
+    /// Canonical validated destination URL for egress operations. Never a
+    /// secret value or an authorization header.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
     pub risk: RiskClass,
     pub decision: AuditDecision,
     pub approval_id: Option<String>,
@@ -139,6 +147,8 @@ mod tests {
             forgejo_login: Some("bot-agent".to_string()),
             tool: "gateway_probe".to_string(),
             target: None,
+            resource_uri: None,
+            url: None,
             risk: RiskClass::ReadPrivate,
             decision: AuditDecision::Allow,
             approval_id: None,

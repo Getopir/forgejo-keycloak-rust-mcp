@@ -35,6 +35,10 @@
 | `--agent-rate-limit-requests` | `FORGEJO_MCPD_AGENT_RATE_LIMIT_REQUESTS` | No | Token-bucket capacity for each enabled mapped agent. Defaults to `600`. |
 | `--agent-rate-limit-window-seconds` | `FORGEJO_MCPD_AGENT_RATE_LIMIT_WINDOW_SECONDS` | No | Time in seconds for a full per-agent bucket refill. Defaults to `60`. |
 | `--agent-rate-limit-max-agents` | `FORGEJO_MCPD_AGENT_RATE_LIMIT_MAX_AGENTS` | No | Maximum agent identities tracked in memory. Defaults to `10000`; new identities fail closed when the bound is full. |
+| `--webhook-url-allowlist` | `FORGEJO_MCPD_WEBHOOK_URL_ALLOWLIST` | No | Comma-separated webhook destination allowlist. Entries are `host`, `host:port`, or `[ipv6]:port`; a portless entry permits only the scheme default port. There is no default entry, so `create_webhook` and `update_webhook` reject every destination until an operator configures one. |
+| `--webhook-secret-dir` | `FORGEJO_MCPD_WEBHOOK_SECRET_DIR` | No | Directory for `file:` webhook secret and authorization-header references. `env:` references do not need it. Required for `file:` references; contents are never logged or returned. |
+| `--webhook-test-limit-requests` | `FORGEJO_MCPD_WEBHOOK_TEST_LIMIT_REQUESTS` | No | Per-hook `test_webhook` delivery allowance. Defaults to `3`; zero is rejected at startup. An exceeded allowance returns `429` with `Retry-After`. |
+| `--webhook-test-limit-window-seconds` | `FORGEJO_MCPD_WEBHOOK_TEST_LIMIT_WINDOW_SECONDS` | No | Refill window in seconds for the per-hook `test_webhook` allowance. Defaults to `60`; zero is rejected at startup. |
 
 ## Forgejo Compatibility Check
 

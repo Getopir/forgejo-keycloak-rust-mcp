@@ -827,18 +827,27 @@ fn bounded(value: &str, limit: usize) -> String {
 }
 
 pub fn request_body_hash(request: &McpProbeRequest) -> String {
-    let value = serde_json::to_vec(&BodyFingerprint {
-        body: canonical_approval_body(request.body.as_deref()),
-    })
-    .expect("body fingerprint serialization should not fail");
+    let body = canonical_approval_body(request);
+    let value = serde_json::to_vec(&BodyFingerprint { body: &body })
+        .expect("body fingerprint serialization should not fail");
     let digest = Sha256::digest(value);
     hex_lower(&digest)
 }
 
-fn canonical_approval_body(body: Option<&str>) -> &str {
-    match body {
-        None | Some("") => "{}",
-        Some(body) => body,
+/// The body text bound into an approval.
+///
+/// The reviewed webhook writes bind their *normalized* payload: required and
+/// defaulted values are present even when the caller omitted them, `events`
+/// are sorted, and JSON key order or whitespace does not change the hash. Every
+/// other operation keeps the byte-exact body, where an omitted or empty body is
+/// the canonical empty JSON object `{}`.
+fn canonical_approval_body(request: &McpProbeRequest) -> String {
+    if let Some(canonical) = crate::webhook_write::canonical_approval_body(request) {
+        return canonical;
+    }
+    match request.body.as_deref() {
+        None | Some("") => "{}".to_string(),
+        Some(body) => body.to_string(),
     }
 }
 
