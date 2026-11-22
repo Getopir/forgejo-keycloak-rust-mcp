@@ -337,10 +337,12 @@ struct McpProbeRequest {
     #[serde(default)]
     approval_id: Option<String>,
     /// Exact broker lease and stable operation identity for the durable
-    /// gateway receipt. Optional: a call without it keeps the legacy
-    /// behaviour, while a call that supplies it is refused unless the gateway
-    /// can persist the receipt before dispatch.
-    #[serde(default)]
+    /// gateway receipt. It is never accepted from a model-visible JSON field:
+    /// the maintained governance layer injects it through the
+    /// `X-Punch-Operation-Lease` HTTP header after real admission, and the
+    /// gateway refuses the operation unless it can persist the receipt before
+    /// dispatch.
+    #[serde(skip)]
     operation_lease: Option<OperationLease>,
     /// Explicit justification required to take over an active merge reservation
     /// for the same pull request. It is recorded on the approval record and is
@@ -351,6 +353,31 @@ struct McpProbeRequest {
     dry_run: bool,
     #[serde(flatten)]
     unknown_fields: BTreeMap<String, serde_json::Value>,
+}
+
+const OPERATION_LEASE_HEADER: &str = "x-punch-operation-lease";
+const MAX_OPERATION_LEASE_HEADER_BYTES: usize = 4_096;
+
+fn operation_lease_from_headers(headers: &HeaderMap) -> Result<Option<OperationLease>, String> {
+    let Some(value) = headers.get(OPERATION_LEASE_HEADER) else {
+        return Ok(None);
+    };
+    let raw = value
+        .to_str()
+        .map_err(|_| "X-Punch-Operation-Lease must be valid ASCII".to_string())?;
+    if raw.len() > MAX_OPERATION_LEASE_HEADER_BYTES {
+        return Err("X-Punch-Operation-Lease is too large".to_string());
+    }
+    let lease: OperationLease = serde_json::from_str(raw)
+        .map_err(|err| format!("invalid X-Punch-Operation-Lease: {err}"))?;
+    lease
+        .validate()
+        .map_err(|err| format!("invalid X-Punch-Operation-Lease: {err}"))?;
+    Ok(Some(lease))
+}
+
+fn operation_lease_model_argument_error() -> &'static str {
+    "operation_lease is not a model argument; maintained governance injects X-Punch-Operation-Lease after real admission"
 }
 
 fn canonical_json_string(value: serde_json::Value) -> Result<String, serde_json::Error> {
@@ -745,6 +772,13 @@ async fn mcp_handler(
     if body.get("jsonrpc").is_some() || body.get("method").is_some() {
         return json_rpc_handler(state, headers, body).await;
     }
+    if body.get("operation_lease").is_some() {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            Uuid::now_v7(),
+            operation_lease_model_argument_error(),
+        );
+    }
     let body = match serde_json::from_value::<McpProbeRequest>(body) {
         Ok(body) => body,
         Err(err) => {
@@ -865,6 +899,14 @@ async fn json_rpc_handler_for_principal(
                     );
                 }
             };
+            if params.arguments.contains_key("operation_lease") {
+                return json_rpc_error(
+                    id,
+                    StatusCode::OK,
+                    -32602,
+                    operation_lease_model_argument_error(),
+                );
+            }
             let operation = match mcp_operation_from_tool_call(params) {
                 Ok(operation) => operation,
                 Err(err) => return json_rpc_error(id, StatusCode::OK, -32602, err),
@@ -2081,6 +2123,11 @@ async fn execute_mcp_operation(
                 .into_response();
         }
     };
+    let mut body = body;
+    match operation_lease_from_headers(&headers) {
+        Ok(lease) => body.operation_lease = lease,
+        Err(message) => return error_response(StatusCode::BAD_REQUEST, request_id, &message),
+    }
     execute_mcp_operation_for_principal(request_id, state, principal, body).await
 }
 

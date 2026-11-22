@@ -1088,3 +1088,66 @@ async fn a_receipt_bearing_stale_refusal_settles_the_approval_before_dispatch() 
         "approved"
     );
 }
+
+#[test]
+fn the_operation_lease_is_accepted_only_from_the_governance_header() {
+    let operation_lease = lease("op-header");
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        "x-punch-operation-lease",
+        axum::http::HeaderValue::from_str(&serde_json::to_string(&operation_lease).unwrap())
+            .unwrap(),
+    );
+    assert_eq!(
+        crate::operation_lease_from_headers(&headers).unwrap(),
+        Some(operation_lease)
+    );
+
+    let mut unknown_field = axum::http::HeaderMap::new();
+    unknown_field.insert(
+        "x-punch-operation-lease",
+        axum::http::HeaderValue::from_str(
+            r#"{"operation_id":"op","lease_id":"lease","fence":1,"host_id":"h","instance_id":"i","extra":1}"#,
+        )
+        .unwrap(),
+    );
+    assert!(crate::operation_lease_from_headers(&unknown_field).is_err());
+
+    let mut oversized = axum::http::HeaderMap::new();
+    oversized.insert(
+        "x-punch-operation-lease",
+        axum::http::HeaderValue::from_str(&"x".repeat(4_097)).unwrap(),
+    );
+    assert!(crate::operation_lease_from_headers(&oversized).is_err());
+}
+
+#[tokio::test]
+async fn a_model_supplied_operation_lease_is_rejected_before_authentication() {
+    let boundary = crate::tests::RecordingForgejoBoundary::bind();
+    let state = crate::tests::review_test_state(&boundary);
+    let response = crate::mcp_handler(
+        State(state),
+        axum::http::HeaderMap::new(),
+        Json(serde_json::json!({
+            "operation": "get_branch_status",
+            "target": "Rawholding/example@main",
+            "operation_lease": {
+                "operation_id": "op",
+                "lease_id": "lease",
+                "fence": 1,
+                "host_id": "host",
+                "instance_id": "instance"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let bytes = to_bytes(response.into_body(), 65_536).await.unwrap();
+    let payload: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(
+        payload["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("not a model argument")
+    );
+}
