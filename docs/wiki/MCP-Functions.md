@@ -80,6 +80,10 @@ The endpoint validates the token and evaluates policy for these registered opera
 - `list_wiki_pages`
 - `list_webhooks`
 - `get_webhook`
+- `create_webhook`
+- `update_webhook`
+- `delete_webhook`
+- `test_webhook`
 - `get_wiki_page`
 - `create_wiki_page`
 - `update_wiki_page`
@@ -155,7 +159,9 @@ Phase 2 baseline tools:
 - `delete_action_runner`: deletes one exact `runner_id`/`expected_uuid` registration after different-principal exact-payload approval. An absent registration is idempotent success and a uuid mismatch is refused.
 - `list_releases`: bounded release summaries.
 - `list_notifications`: bounded notification summaries for the mapped Forgejo principal.
-- `list_webhooks` / `get_webhook`: repository (`owner/repository`) or organization (bare name) hook reads under the dedicated `forgejo:webhook:read` scope. Every item is rebuilt from the closed allowlist (`id`, `resource_uri`, `type`, `url`, `content_type`, `events`, `active`, `branch_filter`, timestamps); `config`, secrets, authorization headers, metadata, and unknown keys never leave the gateway. Webhook writes and `test_webhook` remain disabled.
+- `list_webhooks` / `get_webhook`: repository (`owner/repository`) or organization (bare name) hook reads under the dedicated `forgejo:webhook:read` scope. Every item is rebuilt from the closed allowlist (`id`, `resource_uri`, `type`, `url`, `content_type`, `events`, `active`, `branch_filter`, timestamps); `config`, secrets, authorization headers, metadata, and unknown keys never leave the gateway.
+- `create_webhook` / `update_webhook` / `delete_webhook`: the reviewed write surface under `forgejo:webhook:write`. Create and update are `write_mutating`; delete is `destructive`; each needs a single-use exact-payload approval from a different mapped principal. Secrets are `env:`/`file:` references only, the destination must match `FORGEJO_MCPD_WEBHOOK_URL_ALLOWLIST` with default deny, and every mutation verifies a redacted readback. Update requires `url`, `events`, `branch_filter`, and `active`; it rejects `secret_ref` rotation and preserves an omitted authorization header.
+- `test_webhook`: one bounded, per-hook rate-limited Forgejo test delivery for an existing repository hook under `forgejo:webhook:write`. The stored URL is revalidated; no caller payload, URL, events, or organization target is accepted.
 - `list_wiki_pages`: bounded wiki page metadata for `owner/repository`.
 - `get_wiki_page`: bounded wiki page metadata for `owner/repository`; pass the page name in `query`.
 - `create_wiki_page`: mapped-identity wiki page creation with `title`, `content_base64`, and optional `message`.

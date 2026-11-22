@@ -1165,7 +1165,27 @@ impl WebhookTarget {
         format!("{}/{hook_id}", self.hooks_path())
     }
 
-    fn hook_resource_uri(&self, hook_id: u64) -> String {
+    /// Stable audit target for the canonical parsed target, independent of the
+    /// spelling the caller used.
+    pub fn audit_uri(&self) -> String {
+        match self {
+            Self::Repository(target) => {
+                format!("forgejo://repository/{}/{}", target.owner, target.repo)
+            }
+            Self::Organization(organization) => {
+                format!("forgejo://organization/{organization}")
+            }
+        }
+    }
+
+    pub fn repository(&self) -> Option<&RepositoryTarget> {
+        match self {
+            Self::Repository(target) => Some(target),
+            Self::Organization(_) => None,
+        }
+    }
+
+    pub fn hook_resource_uri(&self, hook_id: u64) -> String {
         match self {
             Self::Repository(target) => format!(
                 "forgejo://repository-webhook/{}/{}/{hook_id}",
@@ -1273,6 +1293,81 @@ impl WebhookHookOptions {
         }
         Ok(options)
     }
+}
+
+/// One hook document read only to preserve the authorization header the pinned
+/// Forgejo edit route would otherwise clear. The value is held for one request
+/// and never serialized into a response, audit record, error, or log.
+#[derive(Clone)]
+pub struct WebhookCurrentState {
+    pub summary: WebhookSummary,
+    authorization_header: Option<String>,
+}
+
+impl WebhookCurrentState {
+    pub fn authorization_header(&self) -> Option<&str> {
+        self.authorization_header.as_deref()
+    }
+}
+
+/// A pre-read hook document: the redacted summary plus the one secret-bearing
+/// field an update must resend. Nothing else from the upstream document is
+/// retained.
+#[derive(Debug, Clone, Default, Deserialize)]
+struct ForgejoHookEditState {
+    #[serde(default)]
+    authorization_header: Option<String>,
+    #[serde(flatten)]
+    hook: ForgejoHook,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct ForgejoCreatedHook {
+    #[serde(default)]
+    id: i64,
+}
+
+/// The reviewed create body. The secret and authorization header are resolved
+/// from references immediately before execution and are never serialized into
+/// an MCP response.
+#[derive(Serialize)]
+pub struct CreateWebhookRequest<'a> {
+    #[serde(rename = "type")]
+    pub hook_type: &'static str,
+    pub config: CreateWebhookConfig<'a>,
+    pub events: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch_filter: Option<&'a str>,
+    pub active: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authorization_header: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+pub struct CreateWebhookConfig<'a> {
+    pub url: &'a str,
+    pub content_type: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub secret: Option<&'a str>,
+}
+
+/// The reviewed edit body. An omitted authorization header is cleared by the
+/// pinned Forgejo PATCH route, so an update that means to preserve it must
+/// resend the current value explicitly.
+#[derive(Serialize)]
+pub struct EditWebhookRequest<'a> {
+    pub config: EditWebhookConfig<'a>,
+    pub events: &'a [String],
+    pub branch_filter: &'a str,
+    pub active: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authorization_header: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+pub struct EditWebhookConfig<'a> {
+    pub url: &'a str,
+    pub content_type: &'a str,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1845,6 +1940,14 @@ pub enum ForgejoError {
     InvalidWebhookOptions,
     #[error("Forgejo rejected the webhook read with {status}")]
     WebhookUpstream { status: StatusCode },
+    #[error("Forgejo rejected the webhook write with {status}")]
+    WebhookMutationUpstream { status: StatusCode },
+    #[error("webhook {hook_id} was not found")]
+    WebhookNotFound { hook_id: u64 },
+    #[error(
+        "Forgejo accepted the webhook create but did not return a usable hook id; the hook may exist and requires manual verification"
+    )]
+    WebhookCreateUnconfirmed,
     #[error(
         "numbered target must be owner/repository#number or owner/repository#pull/<number>; forgejo://issue/owner/repository/<number> and forgejo://pull/owner/repository/<number> are also accepted"
     )]
@@ -4467,6 +4570,180 @@ impl ForgejoClient {
         let value = serde_json::from_slice::<T>(&body)
             .map_err(|err| ForgejoError::Request(err.to_string()))?;
         Ok((value, status.as_u16()))
+    }
+
+    /// Read one hook for an update, retaining the authorization header that the
+    /// pinned PATCH route clears when it is omitted. Only the redacted summary
+    /// and that one field survive this call.
+    pub async fn webhook_current_state(
+        &self,
+        token: &str,
+        target: &WebhookTarget,
+        hook_id: u64,
+    ) -> Result<Option<(WebhookCurrentState, u16)>, ForgejoError> {
+        tokio::time::timeout(self.request_timeout, async {
+            let url = format!("{}/api/v1{}", self.base_url, target.hook_path(hook_id));
+            let response = self
+                .http
+                .get(url)
+                .header(reqwest::header::AUTHORIZATION, format!("token {token}"))
+                .send()
+                .await
+                .map_err(|err| ForgejoError::Request(err.to_string()))?;
+            let status = response.status();
+            if status == StatusCode::NOT_FOUND {
+                return Ok(None);
+            }
+            if !status.is_success() {
+                return Err(ForgejoError::WebhookUpstream { status });
+            }
+            let body = read_bounded_body(response, Self::MAX_WEBHOOK_RESPONSE_BYTES).await?;
+            let state = serde_json::from_slice::<ForgejoHookEditState>(&body)
+                .map_err(|err| ForgejoError::Request(err.to_string()))?;
+            let summary = WebhookSummary::from_forgejo(state.hook, target)?;
+            Ok(Some((
+                WebhookCurrentState {
+                    summary,
+                    authorization_header: non_empty(state.authorization_header),
+                },
+                status.as_u16(),
+            )))
+        })
+        .await
+        .map_err(|_| ForgejoError::Request("Forgejo webhook operation timed out".to_string()))?
+    }
+
+    /// Create one hook. The upstream document is bounded and reduced to the new
+    /// positive id before anything else is read; a failed or unparseable
+    /// response never carries a hook config or error body to the caller.
+    pub async fn create_webhook(
+        &self,
+        token: &str,
+        target: &WebhookTarget,
+        request: &CreateWebhookRequest<'_>,
+    ) -> Result<(u64, u16), ForgejoError> {
+        tokio::time::timeout(self.request_timeout, async {
+            let url = format!("{}/api/v1{}", self.base_url, target.hooks_path());
+            let response = self
+                .http
+                .post(url)
+                .header(reqwest::header::AUTHORIZATION, format!("token {token}"))
+                .json(request)
+                .send()
+                .await
+                .map_err(|err| ForgejoError::Request(err.to_string()))?;
+            let status = response.status();
+            let body = read_bounded_body(response, Self::MAX_WEBHOOK_RESPONSE_BYTES).await?;
+            if !status.is_success() {
+                return Err(ForgejoError::WebhookMutationUpstream { status });
+            }
+            let created = serde_json::from_slice::<ForgejoCreatedHook>(&body)
+                .map_err(|_| ForgejoError::WebhookCreateUnconfirmed)?;
+            let hook_id = u64::try_from(created.id)
+                .ok()
+                .filter(|hook_id| *hook_id > 0)
+                .ok_or(ForgejoError::WebhookCreateUnconfirmed)?;
+            Ok((hook_id, status.as_u16()))
+        })
+        .await
+        .map_err(|_| ForgejoError::Request("Forgejo webhook operation timed out".to_string()))?
+    }
+
+    /// Replace the named mutable fields of one hook.
+    pub async fn edit_webhook(
+        &self,
+        token: &str,
+        target: &WebhookTarget,
+        hook_id: u64,
+        request: &EditWebhookRequest<'_>,
+    ) -> Result<u16, ForgejoError> {
+        tokio::time::timeout(self.request_timeout, async {
+            let url = format!("{}/api/v1{}", self.base_url, target.hook_path(hook_id));
+            let response = self
+                .http
+                .patch(url)
+                .header(reqwest::header::AUTHORIZATION, format!("token {token}"))
+                .json(request)
+                .send()
+                .await
+                .map_err(|err| ForgejoError::Request(err.to_string()))?;
+            let status = response.status();
+            // Consume the body under the bound before deciding, so an error or
+            // echo of the hook config cannot reach a caller.
+            let _ = read_bounded_body(response, Self::MAX_WEBHOOK_RESPONSE_BYTES).await?;
+            if !status.is_success() {
+                return Err(ForgejoError::WebhookMutationUpstream { status });
+            }
+            Ok(status.as_u16())
+        })
+        .await
+        .map_err(|_| ForgejoError::Request("Forgejo webhook operation timed out".to_string()))?
+    }
+
+    /// Delete one hook. A 404 is an explicit absence result, not a generic
+    /// upstream failure, because the reviewed contract reports it as
+    /// `already_absent`.
+    pub async fn delete_webhook(
+        &self,
+        token: &str,
+        target: &WebhookTarget,
+        hook_id: u64,
+    ) -> Result<u16, ForgejoError> {
+        tokio::time::timeout(self.request_timeout, async {
+            let url = format!("{}/api/v1{}", self.base_url, target.hook_path(hook_id));
+            let response = self
+                .http
+                .delete(url)
+                .header(reqwest::header::AUTHORIZATION, format!("token {token}"))
+                .send()
+                .await
+                .map_err(|err| ForgejoError::Request(err.to_string()))?;
+            let status = response.status();
+            let _ = read_bounded_body(response, Self::MAX_WEBHOOK_RESPONSE_BYTES).await?;
+            if status == StatusCode::NOT_FOUND {
+                return Err(ForgejoError::WebhookNotFound { hook_id });
+            }
+            if !status.is_success() {
+                return Err(ForgejoError::WebhookMutationUpstream { status });
+            }
+            Ok(status.as_u16())
+        })
+        .await
+        .map_err(|_| ForgejoError::Request("Forgejo webhook operation timed out".to_string()))?
+    }
+
+    /// Request exactly one Forgejo test delivery for a stored repository hook.
+    /// The pinned contract has no organization test route.
+    pub async fn test_webhook(
+        &self,
+        token: &str,
+        repository: &RepositoryTarget,
+        hook_id: u64,
+    ) -> Result<u16, ForgejoError> {
+        tokio::time::timeout(self.request_timeout, async {
+            let url = format!(
+                "{}/api/v1/repos/{}/{}/hooks/{hook_id}/tests",
+                self.base_url, repository.owner, repository.repo
+            );
+            let response = self
+                .http
+                .post(url)
+                .header(reqwest::header::AUTHORIZATION, format!("token {token}"))
+                .send()
+                .await
+                .map_err(|err| ForgejoError::Request(err.to_string()))?;
+            let status = response.status();
+            let _ = read_bounded_body(response, Self::MAX_WEBHOOK_RESPONSE_BYTES).await?;
+            if status == StatusCode::NOT_FOUND {
+                return Err(ForgejoError::WebhookNotFound { hook_id });
+            }
+            if !status.is_success() {
+                return Err(ForgejoError::WebhookMutationUpstream { status });
+            }
+            Ok(status.as_u16())
+        })
+        .await
+        .map_err(|_| ForgejoError::Request("Forgejo webhook operation timed out".to_string()))?
     }
 
     pub async fn create_release(

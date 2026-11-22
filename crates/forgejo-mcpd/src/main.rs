@@ -59,6 +59,7 @@ mod rate_limit;
 #[cfg(test)]
 mod reqwest_tls_tests;
 mod runner_tokens;
+mod webhook_write;
 mod workflow_dispatch_route;
 
 use rate_limit::{AgentRateLimiter, RateLimitDecision};
@@ -204,6 +205,31 @@ struct Args {
         default_value_t = 10_000
     )]
     agent_rate_limit_max_agents: usize,
+    /// Deployment-owned webhook destination allowlist. Entries are `host`,
+    /// `host:port`, or `[ipv6]:port`; there is no default entry, so an
+    /// unconfigured gateway accepts no webhook destination at all.
+    #[arg(
+        long,
+        env = "FORGEJO_MCPD_WEBHOOK_URL_ALLOWLIST",
+        value_delimiter = ','
+    )]
+    webhook_url_allowlist: Vec<String>,
+    /// Directory for `file:` webhook secret and authorization-header
+    /// references. `env:` references do not need it.
+    #[arg(long, env = "FORGEJO_MCPD_WEBHOOK_SECRET_DIR")]
+    webhook_secret_dir: Option<PathBuf>,
+    #[arg(
+        long,
+        env = "FORGEJO_MCPD_WEBHOOK_TEST_LIMIT_REQUESTS",
+        default_value_t = 3
+    )]
+    webhook_test_limit_requests: u32,
+    #[arg(
+        long,
+        env = "FORGEJO_MCPD_WEBHOOK_TEST_LIMIT_WINDOW_SECONDS",
+        default_value_t = 60
+    )]
+    webhook_test_limit_window_seconds: u64,
 }
 
 #[derive(Clone)]
@@ -228,6 +254,7 @@ struct AppState {
     runner_token_store: Option<RunnerTokenStore>,
     pr_queue: PrQueueStore,
     agent_rate_limiter: AgentRateLimiter,
+    webhook_write: webhook_write::WebhookWriteConfig,
 }
 
 #[derive(Debug, Serialize)]
@@ -525,6 +552,14 @@ async fn main() -> anyhow::Result<()> {
             Duration::from_secs(args.agent_rate_limit_window_seconds),
             args.agent_rate_limit_max_agents,
         ),
+        webhook_write: webhook_write::WebhookWriteConfig::new(
+            &args.webhook_url_allowlist,
+            args.webhook_secret_dir.clone(),
+            args.webhook_test_limit_requests,
+            args.webhook_test_limit_window_seconds,
+        )
+        .map_err(anyhow::Error::msg)
+        .context("failed to configure webhook write policy")?,
     };
     let app = Router::new()
         .route("/health", get(health))
@@ -1247,6 +1282,63 @@ fn structured_body_schema(operation: &str) -> Option<serde_json::Value> {
             }),
             &["hook_id"],
         )),
+        "create_webhook" => Some(body_object_schema(
+            serde_json::json!({
+                "type": {"type": "string", "const": "forgejo"},
+                "url": {"type": "string", "maxLength": 2048,
+                    "description": "Absolute http or https destination; it must match the deployment webhook URL allowlist."},
+                "content_type": {"type": "string", "enum": ["json", "form"], "default": "json"},
+                "events": {"type": "array", "minItems": 1, "maxItems": 50, "uniqueItems": true,
+                    "items": {"type": "string", "enum": [
+                        "create","delete","fork","push","issues","issue_assign","issue_label",
+                        "issue_milestone","issue_comment","pull_request","pull_request_assign",
+                        "pull_request_label","pull_request_milestone","pull_request_comment",
+                        "pull_request_review","pull_request_sync","pull_request_review_request",
+                        "wiki","repository","release","package","action_run_failure",
+                        "action_run_success","workflow_run_blocked","workflow_run_cancelled",
+                        "workflow_run_failure","workflow_run_running","workflow_run_skipped",
+                        "workflow_run_success","workflow_run_waiting","workflow_job_blocked",
+                        "workflow_job_cancelled","workflow_job_failure","workflow_job_running",
+                        "workflow_job_skipped","workflow_job_success","workflow_job_waiting"]}},
+                "branch_filter": {"type": "string", "maxLength": 255},
+                "active": {"type": "boolean"},
+                "secret_ref": {"type": "string",
+                    "description": "env:NAME or file:NAME only; a raw secret value is rejected."},
+                "authorization_header_ref": {"type": "string",
+                    "description": "env:NAME or file:NAME only; a raw header value is rejected."}
+            }),
+            &["url", "events", "active"],
+        )),
+        "update_webhook" => Some(body_object_schema(
+            serde_json::json!({
+                "hook_id": {"type": "integer", "minimum": 1},
+                "url": {"type": "string", "maxLength": 2048,
+                    "description": "Absolute http or https destination revalidated against the current allowlist."},
+                "content_type": {"type": "string", "enum": ["json", "form"], "default": "json"},
+                "events": {"type": "array", "minItems": 1, "maxItems": 50, "uniqueItems": true,
+                    "items": {"type": "string"}},
+                "branch_filter": {"type": "string", "maxLength": 255,
+                    "description": "Required; an empty string clears the stored filter."},
+                "active": {"type": "boolean"},
+                "authorization_header_ref": {"type": "string",
+                    "description": "Omitted means preserve the current header; env:NAME or file:NAME only."},
+                "clear_authorization_header": {"type": "boolean", "default": false}
+            }),
+            &["hook_id", "url", "events", "branch_filter", "active"],
+        )),
+        "delete_webhook" => Some(body_object_schema(
+            serde_json::json!({
+                "hook_id": {"type": "integer", "minimum": 1}
+            }),
+            &["hook_id"],
+        )),
+        "test_webhook" => Some(body_object_schema(
+            serde_json::json!({
+                "hook_id": {"type": "integer", "minimum": 1,
+                    "description": "Existing repository hook id. No caller payload, URL, or events are accepted."}
+            }),
+            &["hook_id"],
+        )),
         "dispatch_workflow" => Some(body_object_schema(
             serde_json::json!({
                 "workflow": {"type":"string","description":"Workflow filename without a directory, ending in .yml or .yaml.","maxLength":255,"pattern":"^[A-Za-z0-9_-][A-Za-z0-9_.-]*[.]ya?ml$"},
@@ -1503,6 +1595,10 @@ fn mcp_operation_input_schema(operation: &str) -> serde_json::Value {
         "merge_pull_request",
         "list_webhooks",
         "get_webhook",
+        "create_webhook",
+        "update_webhook",
+        "delete_webhook",
+        "test_webhook",
     ];
     if target_operations.contains(&operation) {
         let description = match operation {
@@ -1524,8 +1620,9 @@ fn mcp_operation_input_schema(operation: &str) -> serde_json::Value {
             | "delete_action_runner" => {
                 "owner/repository or forgejo://repository/owner/repository for repository scope, a bare organization name or forgejo://organization/<name> for organization scope, or forgejo://admin for instance-wide scope. A bare name is never admin."
             }
-            "list_webhooks" | "get_webhook" => {
-                "owner/repository or forgejo://repository/owner/repository for repository hooks; a bare organization name or forgejo://organization/<name> for organization hooks. A bare name is never a repository."
+            "list_webhooks" | "get_webhook" | "create_webhook" | "update_webhook"
+            | "delete_webhook" | "test_webhook" => {
+                "owner/repository or forgejo://repository/owner/repository for repository hooks; a bare organization name or forgejo://organization/<name> for organization hooks. A bare name is never a repository. test_webhook accepts only a repository target."
             }
             _ => "Typed Forgejo target for this operation.",
         };
@@ -1688,6 +1785,9 @@ fn mcp_operation_input_schema(operation: &str) -> serde_json::Value {
         "update_issue_state",
         "create_organization_team",
         "delete_action_runner",
+        "create_webhook",
+        "update_webhook",
+        "delete_webhook",
     ];
     if approval_operations.contains(&operation) {
         add(
@@ -1720,6 +1820,9 @@ fn mcp_operation_input_schema(operation: &str) -> serde_json::Value {
         "update_issue_state",
         "create_organization_team",
         "delete_action_runner",
+        "create_webhook",
+        "update_webhook",
+        "delete_webhook",
     ];
     if dry_run_operations.contains(&operation) {
         add(
@@ -2119,6 +2222,8 @@ async fn download_action_artifact(
             forgejo_login: Some(access.mapping.forgejo_login),
             tool: body.operation,
             target: body.target,
+            resource_uri: None,
+            url: None,
             risk: decision.risk,
             decision: AuditDecision::DownstreamFailure,
             approval_id: None,
@@ -2363,6 +2468,12 @@ async fn execute_mcp_operation_for_principal(
                 return update_issue_state_response(request_id, state, principal, body, decision)
                     .await;
             }
+            "create_webhook" | "update_webhook" | "delete_webhook" | "test_webhook" => {
+                return webhook_write::webhook_write_response(
+                    request_id, state, principal, body, decision,
+                )
+                .await;
+            }
             _ => {}
         }
     }
@@ -2502,6 +2613,8 @@ async fn execute_mcp_operation_for_principal(
             .map(|mapping| mapping.forgejo_login.clone()),
         tool: body.operation.clone(),
         target: body.target.clone(),
+        resource_uri: None,
+        url: None,
         risk: decision.risk,
         decision: if decision.allowed {
             AuditDecision::Allow
@@ -5533,6 +5646,8 @@ async fn repository_metadata_response(
         forgejo_login: Some(access.mapping.forgejo_login.clone()),
         tool: body.operation.clone(),
         target: body.target.clone(),
+        resource_uri: None,
+        url: None,
         risk: decision.risk,
         decision: AuditDecision::Allow,
         approval_id: None,
@@ -5871,6 +5986,8 @@ async fn branch_status_response(
         forgejo_login: Some(access.mapping.forgejo_login.clone()),
         tool: body.operation.clone(),
         target: body.target.clone(),
+        resource_uri: None,
+        url: None,
         risk: decision.risk,
         decision: AuditDecision::Allow,
         approval_id: None,
@@ -6310,6 +6427,9 @@ fn forgejo_status_from_error(error: &ForgejoError) -> Option<u16> {
         ForgejoError::Api { status, .. } | ForgejoError::PullRequestRejected { status, .. } => {
             Some(status.as_u16())
         }
+        ForgejoError::WebhookUpstream { status }
+        | ForgejoError::WebhookMutationUpstream { status } => Some(status.as_u16()),
+        ForgejoError::WebhookNotFound { .. } => Some(StatusCode::NOT_FOUND.as_u16()),
         ForgejoError::PullRequestDraftPrefixUnknown | ForgejoError::PullRequestDraftTitleEmpty => {
             Some(StatusCode::UNPROCESSABLE_ENTITY.as_u16())
         }
@@ -7745,6 +7865,8 @@ fn approval_required_response(
         forgejo_login: mapping.map(|mapping| mapping.forgejo_login.clone()),
         tool: body.operation.clone(),
         target: body.target.clone(),
+        resource_uri: None,
+        url: None,
         risk: decision.risk,
         decision: AuditDecision::Deny,
         approval_id: body.approval_id.clone(),
@@ -7853,6 +7975,8 @@ async fn create_approval_response(
         forgejo_login: Some(mapping.forgejo_login.clone()),
         tool: body.operation.clone(),
         target: body.target.clone(),
+        resource_uri: None,
+        url: None,
         risk: decision.risk,
         decision: AuditDecision::Allow,
         approval_id: Some(grant.approval_id.to_string()),
@@ -8412,6 +8536,8 @@ async fn governed_merge_approval_response(
         forgejo_login: Some(mapping.forgejo_login.clone()),
         tool: body.operation.clone(),
         target: body.target.clone(),
+        resource_uri: None,
+        url: None,
         risk: decision.risk,
         decision: AuditDecision::Allow,
         approval_id: Some(grant.approval_id.to_string()),
@@ -8618,6 +8744,8 @@ fn audit_success(
         forgejo_login: Some(mapping.forgejo_login.clone()),
         tool: body.operation.clone(),
         target: body.target.clone(),
+        resource_uri: None,
+        url: None,
         risk: decision.risk,
         decision: AuditDecision::Allow,
         approval_id: body.approval_id.clone(),
@@ -8669,6 +8797,8 @@ fn decision_audit_event(
         forgejo_login: mapping.map(|mapping| mapping.forgejo_login.clone()),
         tool: body.operation.clone(),
         target: body.target.clone(),
+        resource_uri: None,
+        url: None,
         risk: decision.risk,
         decision: audit_decision,
         approval_id: body.approval_id.clone(),
@@ -8951,6 +9081,7 @@ mod tests {
     include!("workflow_dispatch_route_tests.rs");
     include!("action_rerun_route_tests.rs");
     include!("action_identifier_tests.rs");
+    include!("webhook_write_tests.rs");
 
     #[test]
     fn create_issue_comment_schema_names_the_pull_request_target_form() {
@@ -9812,6 +9943,7 @@ mod tests {
             runner_token_store: None,
             pr_queue: crate::pr_queue::PrQueueStore::default(),
             agent_rate_limiter: AgentRateLimiter::new(100, Duration::from_secs(60), 100),
+            webhook_write: crate::webhook_write::WebhookWriteConfig::default_unconfigured(),
         }
     }
 
@@ -11738,6 +11870,8 @@ mod tests {
                 forgejo_login: Some("review-agent".to_string()),
                 tool: "download_action_artifact".to_string(),
                 target: Some("forgejo://action-artifact/rawholding/example/44/91".to_string()),
+                resource_uri: None,
+                url: None,
                 risk: policy::RiskClass::ReadPrivate,
                 decision: audit::AuditDecision::DownstreamFailure,
                 approval_id: None,
