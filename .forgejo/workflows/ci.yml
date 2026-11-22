@@ -177,7 +177,7 @@ jobs:
             --bin forgejo-keycloak-rust-mcpd --bin forgejo-mcpctl
       - name: Create and verify the source-bound manifest
         env:
-          RUN_URL: ${{ forgejo.server_url }}/${{ forgejo.repository }}/actions/runs/${{ forgejo.run_id }}
+          RUN_URL: ${{ forgejo.server_url }}/${{ forgejo.repository }}/actions/runs/${{ forgejo.run_number }}
         run: |
           set -eu
           version="$(sed -n 's/^version = "\(.*\)"/\1/p' crates/forgejo-mcpd/Cargo.toml | head -n1)"

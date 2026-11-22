@@ -181,6 +181,8 @@ def validate_release_artifact_workflow(text: str) -> list[str]:
         "--sums dist/SHA256SUMS",
     ):
         require(marker in manifest_step, f"manifest step is missing {marker}")
+    require("/actions/runs/${{ forgejo.run_number }}" in manifest_step,
+            "manifest run URL must use the canonical run number, not the API run id")
     upload_index = find_step(steps, "name: Publish the binary artifact and manifest")
     require(
         manifest < upload_index,
@@ -284,6 +286,11 @@ class ReleaseArtifactWorkflowTests(unittest.TestCase):
     def test_unlocked_build_fails(self):
         broken = self.text.replace("cargo build --locked --release", "cargo build --release", 1)
         with self.assertRaisesRegex(WorkflowError, "locked release"):
+            validate_release_artifact_workflow(broken)
+
+    def test_api_run_id_is_not_a_canonical_run_url(self):
+        broken = self.text.replace("forgejo.run_number", "forgejo.run_id")
+        with self.assertRaisesRegex(WorkflowError, "canonical run number"):
             validate_release_artifact_workflow(broken)
 
     def test_missing_artifact_upload_fails(self):
