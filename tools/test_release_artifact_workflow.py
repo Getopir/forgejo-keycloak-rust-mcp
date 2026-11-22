@@ -18,6 +18,10 @@ from pathlib import Path
 WORKFLOW = Path(__file__).resolve().parents[1] / ".forgejo/workflows/ci.yml"
 JOB = "release-artifact"
 CHECKOUT = "actions/checkout@v4"
+UPLOAD_ACTION = (
+    "https://forgejo.lan/Rawholding/Punch/.forgejo/actions/upload-artifact"
+    "@0441a3eddb0571b096a347c033b5ffb4f1bde2b2"
+)
 CA_FINGERPRINT = (
     "sha256 Fingerprint=CB:A6:94:A4:AB:BA:22:8A:31:EA:F5:1E:B2:20:CF:DD:"
     "AC:69:30:BF:D5:40:43:B7:18:34:50:F0:21:5F:44:96"
@@ -177,11 +181,14 @@ def validate_release_artifact_workflow(text: str) -> list[str]:
         "--sums dist/SHA256SUMS",
     ):
         require(marker in manifest_step, f"manifest step is missing {marker}")
+    upload_index = find_step(steps, "name: Publish the binary artifact and manifest")
     require(
-        manifest < find_step(steps, "actions/upload-artifact@v4"),
+        manifest < upload_index,
         "manifest creation must precede artifact upload",
     )
-    upload = steps[find_step(steps, "actions/upload-artifact@v4")]
+    upload = steps[upload_index]
+    require(any(line.strip() == f"uses: {UPLOAD_ACTION}" for line in upload.splitlines()),
+            "the Forgejo-compatible SHA-pinned artifact action is required")
     require("path: dist/" in upload, "artifact upload must publish dist/")
     require("if-no-files-found: error" in upload, "artifact upload must fail on missing files")
     return steps
@@ -280,8 +287,18 @@ class ReleaseArtifactWorkflowTests(unittest.TestCase):
             validate_release_artifact_workflow(broken)
 
     def test_missing_artifact_upload_fails(self):
-        broken = remove_step(self.text, JOB, "actions/upload-artifact@v4")
+        broken = remove_step(self.text, JOB, UPLOAD_ACTION)
         with self.assertRaisesRegex(WorkflowError, "missing workflow step"):
+            validate_release_artifact_workflow(broken)
+
+    def test_github_only_artifact_action_is_refused(self):
+        broken = self.text.replace(UPLOAD_ACTION, "actions/upload-artifact@v4", 1)
+        with self.assertRaisesRegex(WorkflowError, "Forgejo-compatible SHA-pinned"):
+            validate_release_artifact_workflow(broken)
+
+    def test_mutable_artifact_action_reference_is_refused(self):
+        broken = self.text.replace(UPLOAD_ACTION, UPLOAD_ACTION.rsplit("@", 1)[0] + "@main", 1)
+        with self.assertRaisesRegex(WorkflowError, "Forgejo-compatible SHA-pinned"):
             validate_release_artifact_workflow(broken)
 
 

@@ -201,7 +201,7 @@ jobs:
             --expect "target=x86_64-unknown-linux-gnu" \
             --expect "version=$version"
       - name: Publish the binary artifact and manifest
-        uses: actions/upload-artifact@v4
+        uses: https://forgejo.lan/Rawholding/Punch/.forgejo/actions/upload-artifact@0441a3eddb0571b096a347c033b5ffb4f1bde2b2
         with:
           name: forgejo-keycloak-rust-mcp-${{ env.SOURCE_COMMIT }}
           path: dist/

@@ -35,6 +35,8 @@ missing/reordered CA preparation or a checkout before prerequisites fails.
 
 The runner's system certificate store is read-only. The producer verifies and copies the base image's existing CA bundle into its private pinned-CA bundle; it does not upgrade `ca-certificates` or run `update-ca-certificates`. Pull-request artifacts qualify the real producer but are not main releases. Production activation requires the artifact from the exact accepted main revision. The locked build uses one compiler worker to bound per-job memory while CI schedules other jobs.
 
+Artifact upload uses the maintained Forgejo-compatible action pinned to `0441a3eddb0571b096a347c033b5ffb4f1bde2b2` in `Rawholding/Punch`. The generic GitHub `upload-artifact@v4` action rejects this Forgejo runtime. The workflow regression rejects the generic action and mutable replacement references; the real PR producer must also complete upload successfully.
+
 A published hosted release is handled by
 `.forgejo/workflows/release-sbom.yml`. It verifies that the release tag is on
 `main`, that the commit's required CI status is `success`, builds in the

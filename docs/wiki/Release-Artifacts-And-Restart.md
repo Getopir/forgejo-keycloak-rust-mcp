@@ -9,6 +9,8 @@ commit and tree, clean checkout, locked dependency digest, release profile,
 target platform, per-artifact size/SHA-256/mode and the required CI checks.
 Internal pull requests and main pushes run the same production build and artifact verification after the Rust checks. Both jobs must pass before merge; production activation still requires the exact main artifact. The job verifies the base image's existing read-only system CA bundle and creates a private pinned-CA bundle instead of upgrading the system trust store. The locked build uses one compiler worker.
 
+The upload step uses the maintained SHA-pinned Forgejo-compatible action from `Rawholding/Punch`; generic GitHub `upload-artifact@v4` and mutable action references fail validation. A successful compile or manifest check without successful upload does not qualify delivery.
+
 Verify a downloaded set before staging:
 
 ```sh
