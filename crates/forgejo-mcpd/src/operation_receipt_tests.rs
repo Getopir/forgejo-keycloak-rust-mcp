@@ -9,13 +9,44 @@ use crate::tests::{
     merge_regression_state,
 };
 
+struct TestLock {
+    _file: std::fs::File,
+}
+
+fn test_lock() -> TestLock {
+    // Per-process lock file: helper test binaries inherit their own PID and do
+    // not block on the spawning test. Within one test binary this serializes
+    // the store tests with the helper-process tests so the nonblocking store
+    // lock cannot be observed as Busy while a child is being spawned.
+    let path = std::env::temp_dir().join(format!(
+        "operation-receipt-tests-{}.lock",
+        std::process::id()
+    ));
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&path)
+        .unwrap();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return TestLock { _file: file },
+            Err(std::fs::TryLockError::WouldBlock) => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(std::fs::TryLockError::Error(err)) => panic!("test lock: {err}"),
+        }
+    }
+}
+
 const RECEIPT_TARGET: &str = "forgejo://pull/Rawholding/example/7";
 const RECEIPT_DIGEST: &str = "2b1091c1c2b9d9a3fc19c6d6af0f3a8c3f0b5b1e5b0e3c3c9f7c1d4a6b8e0f2a";
 
-fn lease(operation_id: &str, digest: &str) -> OperationLease {
+fn lease(operation_id: &str) -> OperationLease {
     OperationLease {
         operation_id: operation_id.to_string(),
-        request_digest: digest.to_string(),
+        broker_payload_digest: None,
         lease_id: "rq-lease-77".to_string(),
         fence: 7,
         host_id: "punch-ceo-agent".to_string(),
@@ -166,10 +197,11 @@ impl Drop for Fixture {
 
 #[tokio::test]
 async fn a_completed_merge_returns_a_terminal_receipt_that_survives_a_gateway_restart() {
+    let _guard = test_lock();
     let fixture = Fixture::new(MergeResponse::Success).await;
     let body = merge_body();
     let digest = merge_digest(&body);
-    let operation_lease = lease("op-restart-1", &digest);
+    let operation_lease = lease("op-restart-1");
     let approval = issue_merge_approval(fixture.state.clone(), &body).await;
     let (status, payload) = execute_merge_with_lease(
         fixture.state.clone(),
@@ -182,6 +214,11 @@ async fn a_completed_merge_returns_a_terminal_receipt_that_survives_a_gateway_re
     let receipt = &payload["result"]["operation_receipt"];
     assert_eq!(receipt["status"], "succeeded");
     assert_eq!(receipt["observed_by"], "test-gateway");
+    assert_eq!(receipt["operation_digest"], digest);
+    assert_eq!(
+        receipt["evidence"]["gateway_upstream_call"]["upstream_status"],
+        200
+    );
     assert!(
         receipt["readback_ref"]
             .as_str()
@@ -210,10 +247,11 @@ async fn a_completed_merge_returns_a_terminal_receipt_that_survives_a_gateway_re
 
 #[tokio::test]
 async fn the_merge_intent_is_persisted_as_dispatched_before_the_upstream_call() {
+    let _guard = test_lock();
     let fixture = Fixture::with_probe(MergeResponse::Success).await;
     let body = merge_body();
     let digest = merge_digest(&body);
-    let operation_lease = lease("op-before-dispatch", &digest);
+    let operation_lease = lease("op-before-dispatch");
     let approval = issue_merge_approval(fixture.state.clone(), &body).await;
     let (status, payload) =
         execute_merge_with_lease(fixture.state.clone(), &approval, &body, operation_lease).await;
@@ -222,14 +260,19 @@ async fn the_merge_intent_is_persisted_as_dispatched_before_the_upstream_call() 
         fixture.mock.observed_receipt_status().as_deref(),
         Some("dispatched")
     );
+    assert_eq!(
+        payload["result"]["operation_receipt"]["operation_digest"],
+        digest
+    );
 }
 
 #[tokio::test]
 async fn a_dispatched_operation_is_never_dispatched_twice_and_release_is_refused() {
+    let _guard = test_lock();
     let fixture = Fixture::new(MergeResponse::Success).await;
     let body = merge_body();
     let digest = merge_digest(&body);
-    let operation_lease = lease("op-dispatched", &digest);
+    let operation_lease = lease("op-dispatched");
     let principal = receipt_principal(&executor());
     fixture
         .state
@@ -278,11 +321,12 @@ async fn a_dispatched_operation_is_never_dispatched_twice_and_release_is_refused
 }
 
 #[tokio::test]
-async fn an_unmerged_readback_stays_non_terminal_and_a_later_merge_reconciles_once() {
+async fn an_unmerged_readback_stays_non_terminal_and_a_later_merge_is_held_as_evidence() {
+    let _guard = test_lock();
     let fixture = Fixture::new(MergeResponse::Success).await;
     let body = merge_body();
     let digest = merge_digest(&body);
-    let operation_lease = lease("op-unknown", &digest);
+    let operation_lease = lease("op-unknown");
     let principal = receipt_principal(&executor());
     fixture
         .state
@@ -336,12 +380,17 @@ async fn an_unmerged_readback_stays_non_terminal_and_a_later_merge_reconciles_on
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{payload}");
-    assert_eq!(
-        payload["result"]["operation_receipt"]["status"],
-        "succeeded"
-    );
+    assert_eq!(payload["result"]["operation_receipt"]["status"], "unknown");
     assert_eq!(payload["result"]["reconciled"], true);
-    assert_eq!(payload["result"]["terminal"], true);
+    assert_eq!(payload["result"]["terminal"], false);
+    assert_eq!(
+        payload["result"]["operation_receipt"]["evidence"],
+        "authoritative_readback"
+    );
+    assert_eq!(
+        payload["result"]["operation_receipt"]["readback"]["merged"],
+        true
+    );
 
     let (status, payload) = call(
         fixture.restarted_state(),
@@ -350,19 +399,17 @@ async fn an_unmerged_readback_stays_non_terminal_and_a_later_merge_reconciles_on
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{payload}");
-    assert_eq!(
-        payload["result"]["operation_receipt"]["status"],
-        "succeeded"
-    );
-    assert_eq!(payload["result"]["reconciled"], false);
+    assert_eq!(payload["result"]["operation_receipt"]["status"], "unknown");
+    assert_eq!(payload["result"]["terminal"], false);
 }
 
 #[tokio::test]
 async fn the_receipt_is_bound_to_the_principal_target_digest_lease_and_fence() {
+    let _guard = test_lock();
     let fixture = Fixture::new(MergeResponse::Success).await;
     let body = merge_body();
     let digest = merge_digest(&body);
-    let operation_lease = lease("op-binding", &digest);
+    let operation_lease = lease("op-binding");
     let approval = issue_merge_approval(fixture.state.clone(), &body).await;
     let (status, payload) = execute_merge_with_lease(
         fixture.state.clone(),
@@ -372,6 +419,10 @@ async fn the_receipt_is_bound_to_the_principal_target_digest_lease_and_fence() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{payload}");
+    assert_eq!(
+        payload["result"]["operation_receipt"]["operation_digest"],
+        digest
+    );
 
     // A different authenticated principal cannot learn that the operation exists.
     let (status, payload) = call(
@@ -403,7 +454,7 @@ async fn the_receipt_is_bound_to_the_principal_target_digest_lease_and_fence() {
             ..operation_lease.clone()
         },
         OperationLease {
-            request_digest: "0".repeat(64),
+            broker_payload_digest: Some("0".repeat(64)),
             ..operation_lease.clone()
         },
     ] {
@@ -419,12 +470,13 @@ async fn the_receipt_is_bound_to_the_principal_target_digest_lease_and_fence() {
 
 #[tokio::test]
 async fn a_receipt_bearing_merge_fails_closed_without_a_configured_store() {
+    let _guard = test_lock();
     let approval_path =
         std::env::temp_dir().join(format!("merge-receipt-{}.jsonl", Uuid::now_v7()));
     let mock = MergeMock::spawn(MergeResponse::Success);
     let state = merge_regression_state(&mock, &approval_path);
     let body = merge_body();
-    let operation_lease = lease("op-no-store", &merge_digest(&body));
+    let operation_lease = lease("op-no-store");
     let approval = issue_merge_approval(state.clone(), &body).await;
     let (status, payload) =
         execute_merge_with_lease(state, &approval, &body, operation_lease).await;
@@ -472,9 +524,10 @@ fn readback(merged: bool) -> ReceiptReadback {
 
 #[test]
 fn a_recorded_intent_survives_a_new_store_instance_and_releases_only_before_dispatch() {
+    let _guard = test_lock();
     let fixture = StoreFixture::new();
     let store = fixture.store("gateway-a");
-    let lease = lease("store-op-1", RECEIPT_DIGEST);
+    let lease = lease("store-op-1");
     let principal = store_principal();
     let recorded = store
         .record_intent(
@@ -514,9 +567,10 @@ fn a_recorded_intent_survives_a_new_store_instance_and_releases_only_before_disp
 
 #[test]
 fn a_dispatched_operation_requires_terminal_readback_and_never_releases_early() {
+    let _guard = test_lock();
     let fixture = StoreFixture::new();
     let store = fixture.store("gateway-a");
-    let lease = lease("store-op-2", RECEIPT_DIGEST);
+    let lease = lease("store-op-2");
     let principal = store_principal();
     store
         .record_intent(
@@ -537,7 +591,14 @@ fn a_dispatched_operation_requires_terminal_readback_and_never_releases_early() 
         })
     ));
     assert!(matches!(
-        store.record_success(&lease.operation_id, &principal, readback(false)),
+        store.record_success(
+            &lease.operation_id,
+            &principal,
+            readback(false),
+            ReceiptEvidence::GatewayUpstreamCall {
+                upstream_status: 200,
+            },
+        ),
         Err(ReceiptError::Invalid(_))
     ));
     let unknown = store
@@ -550,21 +611,39 @@ fn a_dispatched_operation_requires_terminal_readback_and_never_releases_early() 
         .unwrap();
     assert_eq!(unknown.status, ReceiptStatus::Unknown);
     assert!(!unknown.status.is_terminal());
-    assert!(matches!(
-        store.release(&lease.operation_id, &principal),
-        Err(ReceiptError::ReleaseRefused {
-            status: ReceiptStatus::Unknown
-        })
-    ));
+    let release_after_unknown = store.release(&lease.operation_id, &principal);
+    assert!(
+        matches!(
+            &release_after_unknown,
+            Err(ReceiptError::ReleaseRefused {
+                status: ReceiptStatus::Unknown
+            })
+        ),
+        "release after an unknown readback must be refused: {release_after_unknown:?}"
+    );
     let succeeded = store
-        .record_success(&lease.operation_id, &principal, readback(true))
+        .record_success(
+            &lease.operation_id,
+            &principal,
+            readback(true),
+            ReceiptEvidence::GatewayUpstreamCall {
+                upstream_status: 200,
+            },
+        )
         .unwrap();
     assert_eq!(succeeded.status, ReceiptStatus::Succeeded);
     assert!(succeeded.status.is_terminal());
     // A repeated terminal observation returns the same record.
     assert_eq!(
         store
-            .record_success(&lease.operation_id, &principal, readback(true))
+            .record_success(
+                &lease.operation_id,
+                &principal,
+                readback(true),
+                ReceiptEvidence::GatewayUpstreamCall {
+                    upstream_status: 200,
+                },
+            )
             .unwrap()
             .revision,
         succeeded.revision + 1
@@ -573,9 +652,10 @@ fn a_dispatched_operation_requires_terminal_readback_and_never_releases_early() 
 
 #[test]
 fn a_changed_binding_is_refused_as_a_replay_and_cannot_dispatch_or_release() {
+    let _guard = test_lock();
     let fixture = StoreFixture::new();
     let store = fixture.store("gateway-a");
-    let lease = lease("store-op-3", RECEIPT_DIGEST);
+    let lease = lease("store-op-3");
     let principal = store_principal();
     store
         .record_intent(
@@ -600,7 +680,7 @@ fn a_changed_binding_is_refused_as_a_replay_and_cannot_dispatch_or_release() {
             ..lease.clone()
         },
         OperationLease {
-            request_digest: "0".repeat(64),
+            broker_payload_digest: Some("0".repeat(64)),
             ..lease.clone()
         },
     ] {
@@ -610,7 +690,7 @@ fn a_changed_binding_is_refused_as_a_replay_and_cannot_dispatch_or_release() {
                 &principal,
                 "merge_pull_request",
                 RECEIPT_TARGET,
-                &mutated.request_digest,
+                RECEIPT_DIGEST,
             ),
             Err(ReceiptError::Binding(_))
         ));
@@ -631,9 +711,10 @@ fn a_changed_binding_is_refused_as_a_replay_and_cannot_dispatch_or_release() {
 
 #[test]
 fn a_corrupt_record_fails_closed() {
+    let _guard = test_lock();
     let fixture = StoreFixture::new();
     let store = fixture.store("gateway-a");
-    let lease = lease("store-op-4", RECEIPT_DIGEST);
+    let lease = lease("store-op-4");
     let principal = store_principal();
     store
         .record_intent(
@@ -664,6 +745,7 @@ fn a_corrupt_record_fails_closed() {
 
 #[test]
 fn the_request_digest_is_independent_of_json_key_order_and_whitespace() {
+    let _guard = test_lock();
     let first: serde_json::Value =
         serde_json::from_str(r#"{"b":2,"a":{"y":true,"x":[1,"z"]}}"#).unwrap();
     let second: serde_json::Value =
@@ -681,12 +763,13 @@ fn the_request_digest_is_independent_of_json_key_order_and_whitespace() {
 #[test]
 #[ignore = "invoked by the abrupt-process-exit receipt test"]
 fn interrupted_receipt_helper() {
+    let _guard = test_lock();
     let directory = std::env::var("FORGEJO_RECEIPT_TEST_DIR").unwrap();
     let operation_id = std::env::var("FORGEJO_RECEIPT_TEST_OPERATION").unwrap();
     let store =
         OperationReceiptStore::new(Some(std::path::PathBuf::from(&directory)), "helper-gateway")
             .unwrap();
-    let operation_lease = lease(&operation_id, RECEIPT_DIGEST);
+    let operation_lease = lease(&operation_id);
     let principal = store_principal();
     store
         .record_intent(
@@ -707,6 +790,7 @@ fn interrupted_receipt_helper() {
 
 #[test]
 fn a_process_terminating_after_dispatch_leaves_a_reconcilable_non_terminal_receipt() {
+    let _guard = test_lock();
     let fixture = StoreFixture::new();
     let operation_id = format!("op-process-{}", Uuid::now_v7());
     let result = std::process::Command::new(std::env::current_exe().unwrap())
@@ -726,7 +810,7 @@ fn a_process_terminating_after_dispatch_leaves_a_reconcilable_non_terminal_recei
     );
 
     let store = fixture.store("restarted-gateway");
-    let operation_lease = lease(&operation_id, RECEIPT_DIGEST);
+    let operation_lease = lease(&operation_id);
     let principal = store_principal();
     let record = store
         .get_bound(
@@ -754,7 +838,14 @@ fn a_process_terminating_after_dispatch_leaves_a_reconcilable_non_terminal_recei
         .unwrap();
     assert_eq!(unknown.status, ReceiptStatus::Unknown);
     let succeeded = store
-        .record_success(&operation_id, &principal, readback(true))
+        .record_success(
+            &operation_id,
+            &principal,
+            readback(true),
+            ReceiptEvidence::GatewayUpstreamCall {
+                upstream_status: 200,
+            },
+        )
         .unwrap();
     assert_eq!(succeeded.status, ReceiptStatus::Succeeded);
     assert!(succeeded.status.is_terminal());
@@ -762,11 +853,9 @@ fn a_process_terminating_after_dispatch_leaves_a_reconcilable_non_terminal_recei
 
 #[tokio::test]
 async fn operation_lease_is_rejected_on_unrelated_operations() {
+    let _guard = test_lock();
     let fixture = Fixture::new(MergeResponse::Success).await;
-    let mut request = request(
-        "get_branch_status",
-        Some(lease("op-unrelated", RECEIPT_DIGEST)),
-    );
+    let mut request = request("get_branch_status", Some(lease("op-unrelated")));
     request.target = Some("Rawholding/example@main".to_string());
     let (status, payload) = call(fixture.state.clone(), reader(), request).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{payload}");
@@ -775,5 +864,227 @@ async fn operation_lease_is_rejected_on_unrelated_operations() {
             .as_str()
             .unwrap_or_default()
             .contains("operation_lease is only accepted")
+    );
+}
+
+#[tokio::test]
+#[ignore = "invoked by the retained-operation caller-interruption test"]
+async fn retained_merge_helper() {
+    let _guard = test_lock();
+    let receipt_dir = std::env::var("FORGEJO_RECEIPT_TEST_DIR").unwrap();
+    let approval_path = std::env::var("FORGEJO_RECEIPT_TEST_APPROVAL").unwrap();
+    let upstream = std::env::var("FORGEJO_RECEIPT_TEST_UPSTREAM").unwrap();
+    let operation_id = std::env::var("FORGEJO_RECEIPT_TEST_OPERATION").unwrap();
+
+    let boundary = crate::tests::RecordingForgejoBoundary::bind();
+    let mut state = crate::tests::review_test_state(&boundary);
+    state.forgejo = Some(
+        ForgejoClient::with_timeouts(&upstream, Duration::from_secs(2), Duration::from_secs(5))
+            .unwrap(),
+    );
+    state.approval_store = Some(ApprovalStore::new(PathBuf::from(&approval_path), 60));
+    state.operation_receipts =
+        OperationReceiptStore::new(Some(PathBuf::from(&receipt_dir)), "helper-gateway").unwrap();
+
+    let body = merge_body();
+    let approver = identity::Principal {
+        issuer: TEST_ISSUER.to_string(),
+        subject: crate::tests::TEST_SUBJECT.to_string(),
+        oauth_client: Some("approval-test".to_string()),
+        scopes: BTreeSet::from([policy::APPROVAL_GRANT_SCOPE.to_string()]),
+        preferred_username: Some("review-agent".to_string()),
+    };
+    let mut approval_request = request("create_approval", None);
+    approval_request.requested_operation = Some("merge_pull_request".to_string());
+    approval_request.body = Some(body.clone());
+    let decision =
+        policy_decision_for_request(&state.registry, &approval_request, &approver.scopes).unwrap();
+    let response = create_approval_response(
+        Uuid::now_v7(),
+        state.clone(),
+        approver,
+        approval_request,
+        decision,
+    )
+    .await;
+    let bytes = to_bytes(response.into_body(), 1_048_576).await.unwrap();
+    let payload: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let approval_id = payload["result"]["approval_id"]
+        .as_str()
+        .expect("approval id")
+        .to_string();
+
+    let mut merge_request = request("merge_pull_request", Some(lease(&operation_id)));
+    merge_request.body = Some(body);
+    merge_request.approval_id = Some(approval_id);
+    let executor_principal = executor();
+    let decision =
+        policy_decision_for_request(&state.registry, &merge_request, &executor_principal.scopes)
+            .unwrap();
+    // This request is held open by the parent's upstream until the caller is
+    // killed; it never returns on its own.
+    let _ = merge_pull_request_response(
+        Uuid::now_v7(),
+        state,
+        executor_principal,
+        merge_request,
+        decision,
+    )
+    .await;
+}
+
+fn spawn_retained_helper(
+    mock: &MergeMock,
+    receipt_dir: &std::path::Path,
+    approval_path: &std::path::Path,
+    operation_id: &str,
+) -> std::process::Child {
+    std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "operation_receipt_tests::retained_merge_helper",
+        ])
+        .env("FORGEJO_RECEIPT_TEST_DIR", receipt_dir)
+        .env("FORGEJO_RECEIPT_TEST_APPROVAL", approval_path)
+        .env(
+            "FORGEJO_RECEIPT_TEST_UPSTREAM",
+            format!("http://{}", mock.address()),
+        )
+        .env("FORGEJO_RECEIPT_TEST_OPERATION", operation_id)
+        .spawn()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_caller_death_with_a_retained_upstream_operation_keeps_another_actors_merge_nonterminal()
+{
+    let mock = MergeMock::spawn(MergeResponse::HoldMerge);
+    let receipt_dir = std::env::temp_dir().join(format!("operation-receipts-{}", Uuid::now_v7()));
+    let approval_path =
+        std::env::temp_dir().join(format!("merge-receipt-{}.jsonl", Uuid::now_v7()));
+    let operation_id = format!("op-retained-{}", Uuid::now_v7());
+    let mut child = spawn_retained_helper(&mock, &receipt_dir, &approval_path, &operation_id);
+
+    assert!(
+        mock.wait_for_hold(Duration::from_secs(15)),
+        "the retained upstream merge request never arrived"
+    );
+    let operation_lease = lease(&operation_id);
+    let operation_principal = receipt_principal(&executor());
+    let parent_store =
+        OperationReceiptStore::new(Some(receipt_dir.clone()), "parent-gateway").unwrap();
+    let dispatched = parent_store
+        .get_bound(
+            &operation_lease,
+            &operation_principal,
+            "merge_pull_request",
+            RECEIPT_TARGET,
+        )
+        .unwrap();
+    assert_eq!(dispatched.status, ReceiptStatus::Dispatched);
+
+    // Another actor changes the pull request while this caller's request is
+    // still retained upstream. The caller then dies; the retained operation is
+    // never the evidence for a terminal success of this operation.
+    mock.mark_merged_by_another_party();
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    let mut state = merge_regression_state(&mock, &approval_path);
+    state.operation_receipts =
+        OperationReceiptStore::new(Some(receipt_dir.clone()), "parent-gateway").unwrap();
+    let (status, payload) = call(
+        state.clone(),
+        reader(),
+        request(
+            "get_pull_request_operation_receipt",
+            Some(operation_lease.clone()),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{payload}");
+    assert_eq!(payload["result"]["operation_receipt"]["status"], "unknown");
+    assert_eq!(payload["result"]["terminal"], false);
+    assert_eq!(
+        payload["result"]["operation_receipt"]["evidence"],
+        "authoritative_readback"
+    );
+    assert_eq!(
+        payload["result"]["operation_receipt"]["readback"]["merged"],
+        true
+    );
+
+    let (status, payload) = call(
+        state,
+        executor(),
+        request("release_pull_request_operation", Some(operation_lease)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{payload}");
+    let _ = std::fs::remove_dir_all(&receipt_dir);
+    let _ = std::fs::remove_file(&approval_path);
+}
+
+#[tokio::test]
+async fn a_retained_operation_completing_after_caller_death_is_readback_evidence_only() {
+    let _guard = test_lock();
+    let mock = MergeMock::spawn(MergeResponse::HoldMerge);
+    let receipt_dir = std::env::temp_dir().join(format!("operation-receipts-{}", Uuid::now_v7()));
+    let approval_path =
+        std::env::temp_dir().join(format!("merge-receipt-{}.jsonl", Uuid::now_v7()));
+    let operation_id = format!("op-completes-{}", Uuid::now_v7());
+    let mut child = spawn_retained_helper(&mock, &receipt_dir, &approval_path, &operation_id);
+    assert!(
+        mock.wait_for_hold(Duration::from_secs(15)),
+        "the retained upstream merge request never arrived"
+    );
+    let operation_lease = lease(&operation_id);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    mock.release_hold();
+    let mut merged = false;
+    for _ in 0..100 {
+        if mock.is_merged() {
+            merged = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(merged, "the retained upstream operation never completed");
+
+    let mut state = merge_regression_state(&mock, &approval_path);
+    state.operation_receipts =
+        OperationReceiptStore::new(Some(receipt_dir.clone()), "parent-gateway").unwrap();
+    let (status, payload) = call(
+        state,
+        reader(),
+        request("get_pull_request_operation_receipt", Some(operation_lease)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{payload}");
+    assert_eq!(payload["result"]["operation_receipt"]["status"], "unknown");
+    assert_eq!(
+        payload["result"]["operation_receipt"]["evidence"],
+        "authoritative_readback"
+    );
+    assert_eq!(payload["result"]["terminal"], false);
+    let _ = std::fs::remove_dir_all(&receipt_dir);
+    let _ = std::fs::remove_file(&approval_path);
+}
+
+#[tokio::test]
+async fn a_receipt_bearing_stale_refusal_settles_the_approval_before_dispatch() {
+    let _guard = test_lock();
+    let fixture = Fixture::new(MergeResponse::Stale).await;
+    let body = merge_body();
+    let approval = issue_merge_approval(fixture.state.clone(), &body).await;
+    let (status, payload) =
+        execute_merge_with_lease(fixture.state.clone(), &approval, &body, lease("op-stale")).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{payload}");
+    assert_eq!(fixture.mock.merge_attempts(), 0);
+    assert_eq!(
+        crate::tests::latest_approval_status(&fixture.approval_path),
+        "approved"
     );
 }

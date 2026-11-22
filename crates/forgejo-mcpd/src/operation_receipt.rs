@@ -37,8 +37,10 @@ pub struct OperationLease {
     /// Stable identity of one exact mutation. Retries reuse it; a new mutation
     /// uses a new identity.
     pub operation_id: String,
-    /// SHA-256 of the canonical request payload the caller intends to submit.
-    pub request_digest: String,
+    /// Optional broker-side per-endpoint payload digest, recorded verbatim and
+    /// never compared with the gateway's own operation digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub broker_payload_digest: Option<String>,
     /// Broker lease identity that authorised the operation.
     pub lease_id: String,
     /// Broker fence; a settlement must present the same value.
@@ -52,9 +54,12 @@ pub struct OperationLease {
 impl OperationLease {
     pub fn validate(&self) -> Result<(), ReceiptError> {
         validate_identifier("operation_id", &self.operation_id)?;
-        if !is_lower_sha256(&self.request_digest) {
+        if let Some(digest) = self.broker_payload_digest.as_deref()
+            && !is_lower_sha256(digest)
+        {
             return Err(ReceiptError::Invalid(
-                "request_digest must be 64 lowercase hexadecimal characters".into(),
+                "broker_payload_digest must be 64 lowercase hexadecimal characters when supplied"
+                    .into(),
             ));
         }
         validate_identifier("lease_id", &self.lease_id)?;
@@ -141,6 +146,19 @@ pub struct ReceiptReadback {
     pub readback_ref: String,
 }
 
+/// What established the terminal state of one operation. A read-only object
+/// readback is never evidence that this exact operation terminated.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReceiptEvidence {
+    /// This gateway process sent the upstream call and received a successful
+    /// status for the exact recorded operation and head.
+    GatewayUpstreamCall { upstream_status: u16 },
+    /// Only an authoritative object readback was recorded. The state is useful
+    /// resolution evidence but does not attribute the effect to this operation.
+    AuthoritativeReadback,
+}
+
 /// One durable operation record. `observed_by` is the configured gateway
 /// observer identity, never a caller argument.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,7 +168,13 @@ pub struct OperationReceipt {
     pub operation_id: String,
     pub operation: String,
     pub target: String,
-    pub request_digest: String,
+    /// SHA-256 of this gateway's canonical operation payload. It is distinct
+    /// from the broker's per-endpoint `payload_digest`.
+    pub operation_digest: String,
+    /// Caller-supplied broker digest, recorded as opaque context and never
+    /// compared with `operation_digest`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub broker_payload_digest: Option<String>,
     pub lease_id: String,
     pub fence: u64,
     pub host_id: String,
@@ -161,6 +185,8 @@ pub struct OperationReceipt {
     pub oauth_client: Option<String>,
     pub observed_by: String,
     pub status: ReceiptStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<ReceiptEvidence>,
     pub recorded_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispatched_at_ms: Option<u64>,
@@ -181,6 +207,7 @@ pub struct OperationReceipt {
 impl OperationReceipt {
     fn new(
         lease: &OperationLease,
+        operation_digest: &str,
         principal: &ReceiptPrincipal,
         operation: &str,
         target: &str,
@@ -191,7 +218,8 @@ impl OperationReceipt {
             operation_id: lease.operation_id.clone(),
             operation: operation.to_string(),
             target: target.to_string(),
-            request_digest: lease.request_digest.clone(),
+            operation_digest: operation_digest.to_string(),
+            broker_payload_digest: lease.broker_payload_digest.clone(),
             lease_id: lease.lease_id.clone(),
             fence: lease.fence,
             host_id: lease.host_id.clone(),
@@ -201,6 +229,7 @@ impl OperationReceipt {
             oauth_client: principal.oauth_client.clone(),
             observed_by: observed_by.to_string(),
             status: ReceiptStatus::Recorded,
+            evidence: None,
             recorded_at_ms: now_ms(),
             dispatched_at_ms: None,
             observed_at_ms: None,
@@ -240,12 +269,12 @@ impl OperationReceipt {
                 "target differs from the recorded operation target".into(),
             ));
         }
+        if self.broker_payload_digest != lease.broker_payload_digest {
+            return Err(ReceiptError::Binding(
+                "broker_payload_digest differs from the recorded operation binding".into(),
+            ));
+        }
         for (name, recorded, supplied) in [
-            (
-                "request_digest",
-                self.request_digest.as_str(),
-                lease.request_digest.as_str(),
-            ),
             ("lease_id", self.lease_id.as_str(), lease.lease_id.as_str()),
             ("host_id", self.host_id.as_str(), lease.host_id.as_str()),
             (
@@ -370,17 +399,12 @@ impl OperationReceiptStore {
         principal: &ReceiptPrincipal,
         operation: &str,
         target: &str,
-        request_digest: &str,
+        operation_digest: &str,
     ) -> Result<OperationReceipt, ReceiptError> {
         lease.validate()?;
-        if lease.request_digest != request_digest {
+        if !is_lower_sha256(operation_digest) {
             return Err(ReceiptError::Invalid(
-                "request_digest does not match the canonical operation payload".into(),
-            ));
-        }
-        if !is_lower_sha256(request_digest) {
-            return Err(ReceiptError::Invalid(
-                "request_digest must be 64 lowercase hexadecimal characters".into(),
+                "operation_digest must be 64 lowercase hexadecimal characters".into(),
             ));
         }
         if target.trim().is_empty() || target.chars().count() > MAX_IDENTIFIER_CHARS {
@@ -391,10 +415,22 @@ impl OperationReceiptStore {
         self.with_lock(|directory| {
             if let Some(existing) = self.read_record(directory, &lease.operation_id)? {
                 existing.verify_binding(lease, principal, operation, target)?;
+                if existing.operation_digest != operation_digest {
+                    return Err(ReceiptError::Binding(
+                        "operation_digest differs from the recorded gateway operation payload"
+                            .into(),
+                    ));
+                }
                 return Ok(existing);
             }
-            let record =
-                OperationReceipt::new(lease, principal, operation, target, self.observer_id());
+            let record = OperationReceipt::new(
+                lease,
+                operation_digest,
+                principal,
+                operation,
+                target,
+                self.observer_id(),
+            );
             self.write_record(directory, &record)?;
             Ok(record)
         })
@@ -427,7 +463,14 @@ impl OperationReceiptStore {
         operation_id: &str,
         principal: &ReceiptPrincipal,
         readback: ReceiptReadback,
+        evidence: ReceiptEvidence,
     ) -> Result<OperationReceipt, ReceiptError> {
+        if !matches!(evidence, ReceiptEvidence::GatewayUpstreamCall { .. }) {
+            return Err(ReceiptError::Invalid(
+                "success requires evidence from this gateway's own upstream call; a readback alone never attributes the effect to one operation"
+                    .into(),
+            ));
+        }
         OperationReceipt::ensure_readback(&readback)?;
         self.transition(operation_id, principal, |record| match record.status {
             ReceiptStatus::Succeeded => Ok(()),
@@ -435,6 +478,7 @@ impl OperationReceiptStore {
                 record.status = ReceiptStatus::Succeeded;
                 record.observed_at_ms = Some(now_ms());
                 record.detail = None;
+                record.evidence = Some(evidence);
                 record.readback_ref = Some(readback.readback_ref.clone());
                 record.readback = Some(readback);
                 Ok(())
@@ -459,6 +503,7 @@ impl OperationReceiptStore {
             ReceiptStatus::Recorded | ReceiptStatus::Dispatched => {
                 record.status = ReceiptStatus::Refused;
                 record.observed_at_ms = Some(now_ms());
+                record.evidence = None;
                 record.readback_ref = None;
                 record.readback = None;
                 record.detail = Some(detail);
@@ -493,6 +538,9 @@ impl OperationReceiptStore {
             ReceiptStatus::Dispatched | ReceiptStatus::Unknown => {
                 record.status = ReceiptStatus::Unknown;
                 record.observed_at_ms = Some(now_ms());
+                record.evidence = readback
+                    .as_ref()
+                    .map(|_| ReceiptEvidence::AuthoritativeReadback);
                 record.readback_ref = readback
                     .as_ref()
                     .map(|readback| readback.readback_ref.clone());
@@ -582,7 +630,9 @@ impl OperationReceiptStore {
             TryLockError::WouldBlock => ReceiptError::Busy,
             TryLockError::Error(err) => storage(err),
         })?;
-        action(directory)
+        let result = action(directory);
+        drop(lock);
+        result
     }
 
     fn read_record(
