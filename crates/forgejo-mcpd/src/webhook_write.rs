@@ -509,10 +509,8 @@ pub fn validate_branch_filter(value: &str) -> Result<(), WebhookWriteError> {
         if class_open {
             match character {
                 ']' => class_open = false,
-                '\\' => {
-                    if chars.next().is_none() {
-                        return Err(WebhookWriteError::InvalidBranchFilter);
-                    }
+                '\\' if chars.next().is_none() => {
+                    return Err(WebhookWriteError::InvalidBranchFilter);
                 }
                 '[' => return Err(WebhookWriteError::InvalidBranchFilter),
                 _ => {}
@@ -520,10 +518,8 @@ pub fn validate_branch_filter(value: &str) -> Result<(), WebhookWriteError> {
             continue;
         }
         match character {
-            '\\' => {
-                if chars.next().is_none() {
-                    return Err(WebhookWriteError::InvalidBranchFilter);
-                }
+            '\\' if chars.next().is_none() => {
+                return Err(WebhookWriteError::InvalidBranchFilter);
             }
             '[' => class_open = true,
             ']' => return Err(WebhookWriteError::InvalidBranchFilter),
