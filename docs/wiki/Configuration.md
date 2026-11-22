@@ -4,6 +4,8 @@
 
 Durable operation receipts are configured with `FORGEJO_MCPD_OPERATION_RECEIPT_DIR` (or `--operation-receipt-dir`) and `FORGEJO_MCPD_OPERATION_OBSERVER_ID` (or `--operation-observer-id`). The directory must be shared by every gateway process and restricted to the gateway service account. With no directory, a call that supplies `operation_lease` fails closed before any Forgejo mutation; unrelated calls are unchanged. The observer id is recorded as the receipt's authoritative observer and is never a caller argument.
 
+`FORGEJO_MCPD_SHUTDOWN_DRAIN_TIMEOUT_SECONDS` (or `--shutdown-drain-timeout-seconds`, default `75`, range 1 through 3600) bounds how long `SIGTERM` may spend draining accepted HTTP handlers and tracked detached operations. The process refuses new MCP work while draining and exits non-zero on expiry without promoting a dispatched operation receipt. See [Release Artifacts And Restart](Release-Artifacts-And-Restart.md).
+
 Repository PR queue admission is configured with `FORGEJO_MCPD_PR_QUEUE_LIMITS=example/project=5` and `FORGEJO_MCPD_PR_QUEUE_DIR` (or `--pr-queue-limit` and `--pr-queue-dir`). All automated create/reopen writers must use the same guarded version, persistent store and repository limits. Open drafts and unresolved attempts count toward capacity. Busy/full queues return `409`, storage failures fail closed, and dry runs do not reserve a slot. Direct Forgejo API/UI writers are not protected by this gateway lock. The [queue guide](https://codeberg.org/GetOpir/forgejo-keycloak-rust-mcp/src/branch/main/docs/pr-queue-admission.md) defines receipts, failure behavior and independently reviewed operator recovery; unresolved attempts never expire automatically.
 
 Configure the daemon with these values:

@@ -3,12 +3,12 @@
 use anyhow::{Context, ensure};
 use approval::{ApprovalCheck, ApprovalError, ApprovalStore, ApprovalValidation};
 use audit::{AuditDecision, AuditEvent, JsonlAuditSink, PrincipalType};
+use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
-use axum::{Router, serve};
 use base64::Engine;
 use clap::Parser;
 use content_staging::{ContentStagingError, ContentStagingStore};
@@ -25,6 +25,7 @@ use forgejo::{
     blocking_required_contexts_for_checks,
 };
 use identity::JwtValidator;
+use lifecycle::{ServiceLifecycle, ShutdownOutcome, serve_gateway};
 use operation_receipt::{
     OperationLease, OperationReceipt, OperationReceiptStore, ReceiptError, ReceiptEvidence,
     ReceiptPrincipal, ReceiptReadback, ReceiptStatus,
@@ -56,6 +57,7 @@ mod commit_manifest;
 mod content_staging;
 mod forgejo;
 mod hex;
+mod lifecycle;
 mod operation_receipt;
 #[cfg(test)]
 mod operation_receipt_tests;
@@ -67,6 +69,8 @@ mod rate_limit;
 #[cfg(test)]
 mod reqwest_tls_tests;
 mod runner_tokens;
+#[cfg(test)]
+mod shutdown_tests;
 mod webhook_write;
 mod workflow_dispatch_route;
 
@@ -209,6 +213,16 @@ struct Args {
         default_value = "forgejo-mcpd-gateway"
     )]
     operation_observer_id: String,
+    /// Maximum seconds after SIGTERM to drain accepted handlers and detached
+    /// operations to durable outcomes. Keep this below the service manager's
+    /// stop timeout. On expiry the process exits non-zero and any dispatched
+    /// receipt stays ambiguous for restart reconciliation.
+    #[arg(
+        long,
+        env = "FORGEJO_MCPD_SHUTDOWN_DRAIN_TIMEOUT_SECONDS",
+        default_value_t = 75
+    )]
+    shutdown_drain_timeout_seconds: u64,
     #[arg(
         long,
         env = "FORGEJO_MCPD_AGENT_RATE_LIMIT_REQUESTS",
@@ -276,6 +290,8 @@ struct AppState {
     runner_token_store: Option<RunnerTokenStore>,
     pr_queue: PrQueueStore,
     operation_receipts: OperationReceiptStore,
+    lifecycle: ServiceLifecycle,
+    shutdown_drain_timeout_seconds: u64,
     agent_rate_limiter: AgentRateLimiter,
     webhook_write: webhook_write::WebhookWriteConfig,
 }
@@ -284,6 +300,11 @@ struct AppState {
 struct Health {
     service: &'static str,
     status: &'static str,
+    version: &'static str,
+    build_commit: Option<&'static str>,
+    build_tree: Option<&'static str>,
+    operation_receipts: &'static str,
+    shutdown_drain_timeout_seconds: u64,
     required_forgejo_version: &'static str,
     verified_forgejo_version: Option<String>,
 }
@@ -507,6 +528,10 @@ async fn main() -> anyhow::Result<()> {
         args.forgejo_request_timeout_seconds,
     )?;
     validate_artifact_config(args.max_artifact_bytes)?;
+    ensure!(
+        (1..=3_600).contains(&args.shutdown_drain_timeout_seconds),
+        "--shutdown-drain-timeout-seconds must be between 1 and 3600"
+    );
     let action_log_limits = ActionLogLimits {
         input_bytes: args.max_action_log_input_bytes,
         output_bytes: args.max_action_log_output_bytes,
@@ -608,6 +633,8 @@ async fn main() -> anyhow::Result<()> {
             &args.operation_observer_id,
         )
         .context("failed to configure the operation receipt store")?,
+        lifecycle: ServiceLifecycle::new(),
+        shutdown_drain_timeout_seconds: args.shutdown_drain_timeout_seconds,
         agent_rate_limiter: AgentRateLimiter::new(
             args.agent_rate_limit_requests,
             Duration::from_secs(args.agent_rate_limit_window_seconds),
@@ -622,7 +649,32 @@ async fn main() -> anyhow::Result<()> {
         .map_err(anyhow::Error::msg)
         .context("failed to configure webhook write policy")?,
     };
-    let app = Router::new()
+    let lifecycle = state.lifecycle.clone();
+    let app = gateway_router(state, args.max_request_bytes);
+    let drain_timeout = Duration::from_secs(args.shutdown_drain_timeout_seconds);
+
+    let listener = TcpListener::bind(args.bind).await?;
+    info!(
+        addr = %args.bind,
+        drain_timeout_seconds = drain_timeout.as_secs(),
+        "forgejo-mcpd listening"
+    );
+    match serve_gateway(listener, app, lifecycle, drain_timeout, shutdown_signal()).await? {
+        ShutdownOutcome::Drained => {
+            info!("graceful shutdown complete");
+            Ok(())
+        }
+        ShutdownOutcome::ForcedTimeout => {
+            warn!(
+                "shutdown drain deadline expired; exiting without claiming terminal completion for unfinished operations"
+            );
+            std::process::exit(1);
+        }
+    }
+}
+
+fn gateway_router(state: AppState, max_request_bytes: usize) -> Router {
+    Router::new()
         .route("/health", get(health))
         .route(
             "/.well-known/oauth-protected-resource",
@@ -638,13 +690,42 @@ async fn main() -> anyhow::Result<()> {
             get(download_action_artifact),
         )
         .route("/mcp", post(mcp_handler))
-        .layer(DefaultBodyLimit::max(args.max_request_bytes))
-        .with_state(state);
+        .layer(DefaultBodyLimit::max(max_request_bytes))
+        .with_state(state)
+}
 
-    let listener = TcpListener::bind(args.bind).await?;
-    info!(addr = %args.bind, "forgejo-mcpd listening");
-    serve(listener, app).await?;
-    Ok(())
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut terminate = match signal(SignalKind::terminate()) {
+            Ok(signal) => signal,
+            Err(error) => {
+                warn!(error = %error, "could not install SIGTERM handler");
+                std::future::pending::<()>().await;
+                return;
+            }
+        };
+        let mut interrupt = match signal(SignalKind::interrupt()) {
+            Ok(signal) => signal,
+            Err(error) => {
+                warn!(error = %error, "could not install SIGINT handler");
+                std::future::pending::<()>().await;
+                return;
+            }
+        };
+        tokio::select! {
+            _ = terminate.recv() => info!("received SIGTERM"),
+            _ = interrupt.recv() => info!("received SIGINT"),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if let Err(error) = tokio::signal::ctrl_c().await {
+            warn!(error = %error, "could not wait for Ctrl-C");
+            std::future::pending::<()>().await;
+        }
+    }
 }
 
 fn validate_tls_urls(
@@ -716,7 +797,20 @@ fn has_https_scheme(value: &str) -> bool {
 async fn health(State(state): State<AppState>) -> Json<Health> {
     Json(Health {
         service: "forgejo-mcpd",
-        status: "ok",
+        status: if state.lifecycle.is_draining() {
+            "draining"
+        } else {
+            "ok"
+        },
+        version: env!("CARGO_PKG_VERSION"),
+        build_commit: option_env!("FORGEJO_MCPD_BUILD_COMMIT"),
+        build_tree: option_env!("FORGEJO_MCPD_BUILD_TREE"),
+        operation_receipts: if state.operation_receipts.enabled() {
+            "configured"
+        } else {
+            "disabled"
+        },
+        shutdown_drain_timeout_seconds: state.shutdown_drain_timeout_seconds,
         required_forgejo_version: REQUIRED_FORGEJO_VERSION,
         verified_forgejo_version: state.forgejo_server_version,
     })
@@ -789,7 +883,33 @@ async fn mcp_handler(
             );
         }
     };
-    execute_mcp_operation(state, headers, body).await
+    let lifecycle = state.lifecycle.clone();
+    let Some(handle) = lifecycle.spawn(execute_mcp_operation(state, headers, body)) else {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            Uuid::now_v7(),
+            "gateway is shutting down; no new work is accepted",
+        );
+    };
+    await_tracked_operation(handle).await
+}
+
+/// Await one tracked operation. Dropping this future (for example because the
+/// caller disconnected) does not abort the operation task; shutdown still
+/// waits for it through the lifecycle tracker.
+async fn await_tracked_operation(handle: tokio::task::JoinHandle<Response>) -> Response {
+    match handle.await {
+        Ok(response) => response,
+        Err(error) => {
+            let request_id = Uuid::now_v7();
+            warn!(request_id = %request_id, error = %error, "accepted operation task failed");
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                request_id,
+                "the accepted operation task failed before returning a response",
+            )
+        }
+    }
 }
 
 async fn json_rpc_handler(
@@ -911,7 +1031,17 @@ async fn json_rpc_handler_for_principal(
                 Ok(operation) => operation,
                 Err(err) => return json_rpc_error(id, StatusCode::OK, -32602, err),
             };
-            let response = execute_mcp_operation(state, headers, operation).await;
+            let lifecycle = state.lifecycle.clone();
+            let Some(handle) = lifecycle.spawn(execute_mcp_operation(state, headers, operation))
+            else {
+                return json_rpc_error(
+                    id,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    -32000,
+                    "gateway is shutting down; no new work is accepted",
+                );
+            };
+            let response = await_tracked_operation(handle).await;
             wrap_operation_response(id, response, modern).await
         }
         _ => json_rpc_error(
@@ -10722,6 +10852,8 @@ mod tests {
             runner_token_store: None,
             pr_queue: crate::pr_queue::PrQueueStore::default(),
             operation_receipts: crate::operation_receipt::OperationReceiptStore::default(),
+            lifecycle: crate::lifecycle::ServiceLifecycle::new(),
+            shutdown_drain_timeout_seconds: 75,
             agent_rate_limiter: AgentRateLimiter::new(100, Duration::from_secs(60), 100),
             webhook_write: crate::webhook_write::WebhookWriteConfig::default_unconfigured(),
         }
