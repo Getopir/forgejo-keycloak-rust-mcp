@@ -8482,6 +8482,11 @@ fn forgejo_error_response(
             request_id,
             &format!("{prefix}: {err}"),
         ),
+        err @ ForgejoError::MilestoneIdMismatch { .. } => error_response(
+            StatusCode::NOT_FOUND,
+            request_id,
+            &format!("{prefix}: {err}"),
+        ),
         err @ (ForgejoError::InvalidMilestoneState | ForgejoError::InvalidMilestoneTarget) => {
             error_response(
                 StatusCode::BAD_REQUEST,
@@ -9026,6 +9031,88 @@ mod tests {
             )
             .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn milestone_get_rejects_a_forgejo_name_fallback_result() {
+        // Forgejo resolves `/milestones/{id}` by id first and then by exact
+        // name. A milestone titled "7" with a different real id must not be
+        // reported as the requested id; the returned id and URI must agree.
+        let upstream = serde_json::json!({
+            "id": 9,
+            "title": "7",
+            "state": "open",
+            "open_issues": 0,
+            "closed_issues": 0
+        })
+        .to_string();
+        let fixture = ActionDispatcherFixture::with_scope(
+            vec![(200, "application/json", upstream)],
+            65_536,
+            "forgejo:issue:read",
+        );
+        let (status, bytes, requests, _events, _audit) = fixture
+            .call_arguments(
+                "get_repository_milestone",
+                serde_json::json!({"target":"rawholding/example@milestone/7"}),
+                false,
+            )
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let payload: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(
+            payload["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("name fallback is not accepted")
+        );
+        assert_eq!(requests.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn milestone_list_returns_an_empty_page_without_inventing_items() {
+        let fixture = ActionDispatcherFixture::with_scope(
+            vec![(200, "application/json", "[]".to_string())],
+            65_536,
+            "forgejo:issue:read",
+        );
+        let (status, bytes, requests, _events, _audit) = fixture
+            .call_arguments(
+                "list_repository_milestones",
+                serde_json::json!({"target":"rawholding/example"}),
+                false,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let payload: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(payload["result"]["items"], serde_json::json!([]));
+        assert!(payload["result"]["next_cursor"].is_null());
+        assert!(
+            requests[0].0.contains("state=open"),
+            "default state must be open: {}",
+            requests[0].0
+        );
+    }
+
+    #[tokio::test]
+    async fn milestone_get_maps_an_upstream_forbidden_response() {
+        let fixture = ActionDispatcherFixture::with_scope(
+            vec![(
+                403,
+                "application/json",
+                r#"{"message":"forbidden"}"#.to_string(),
+            )],
+            65_536,
+            "forgejo:issue:read",
+        );
+        let (status, _bytes, _requests, _events, _audit) = fixture
+            .call_arguments(
+                "get_repository_milestone",
+                serde_json::json!({"target":"rawholding/example@milestone/7"}),
+                false,
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]

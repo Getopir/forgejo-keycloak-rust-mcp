@@ -1725,6 +1725,10 @@ pub enum ForgejoError {
     #[error("milestone state must be open, closed, or all")]
     InvalidMilestoneState,
     #[error(
+        "requested milestone id {requested} was not found; Forgejo answered with a different milestone id {actual} (name fallback is not accepted)"
+    )]
+    MilestoneIdMismatch { requested: u64, actual: i64 },
+    #[error(
         "branch target must be owner/repository@branch or forgejo://branch/owner/repository/branch"
     )]
     InvalidBranchTarget,
@@ -2783,6 +2787,18 @@ impl ForgejoClient {
                 Self::MAX_MILESTONE_RESPONSE_BYTES,
             )
             .await?;
+        // Forgejo's `GET /milestones/{id}` first tries the numeric id and then
+        // falls back to an exact milestone-name lookup. This operation is
+        // documented as an id lookup, so a name-fallback result must not be
+        // reported as the requested milestone: the returned id and the stable
+        // resource URI must agree with the target.
+        let actual = u64::try_from(milestone.id).unwrap_or(0);
+        if actual != target.id {
+            return Err(ForgejoError::MilestoneIdMismatch {
+                requested: target.id,
+                actual: milestone.id,
+            });
+        }
         Ok((
             MilestoneSummary::from_forgejo(milestone, target.resource_uri()),
             status,

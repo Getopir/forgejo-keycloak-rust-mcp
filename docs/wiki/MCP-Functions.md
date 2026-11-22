@@ -142,7 +142,7 @@ Phase 2 baseline tools:
 - `list_repository_issues`: bounded issue summaries for `owner/repository`.
 - `list_repository_assignees`: bounded list of logins assignable to issues in `owner/repository` (max 50).
 - `list_repository_milestones`: one bounded page of repository milestones; `state=open|closed|all` defaults to `open`, and each item carries a stable `forgejo://milestone/{owner}/{repo}/{id}` URI.
-- `get_repository_milestone`: one milestone by `owner/repository@milestone/<id>` (or `forgejo://milestone/owner/repository/<id>`); the `milestone/` marker keeps the id distinct from an issue number. `404`/`403` stay honest and an empty list is never guessed into a milestone.
+- `get_repository_milestone`: one milestone by `owner/repository@milestone/<id>` (or `forgejo://milestone/owner/repository/<id>`); the `milestone/` marker keeps the id distinct from an issue number. `404`/`403` stay honest, a Forgejo name-fallback result is refused as not found so `id` and URI agree, and an empty list is never guessed into a milestone.
 - `list_issue_comments`: one bounded conversation page for an issue or pull request (`owner/repository#number`), returning author, body, `created_at`, `updated_at`, and an explicit body-truncation marker; `next_cursor` means more comments remain.
 - `create_issue`: additive issue creation for `owner/repository`.
 - `create_issue_comment`: additive issue or pull-request comment for `owner/repository#number` or `owner/repository#pull/<number>`; an issue and a pull request share one index, so both spellings post to the same comment endpoint.

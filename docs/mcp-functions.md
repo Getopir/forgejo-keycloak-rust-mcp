@@ -559,7 +559,8 @@ one server-capped page with `items`, `limit`, and `next_cursor`. Each item
 carries `id`, `title`, `description`, `state`, `open_issues`, `closed_issues`,
 `due_on`, `created_at`, `updated_at`, `closed_at`, and a stable
 `resource_uri` of the form `forgejo://milestone/{owner}/{repo}/{id}`. A `null`
-field means Forgejo did not return it; values are never invented. An empty
+field means Forgejo did not return it (a whitespace-only description is
+normalized to `null`); values are never invented. An empty
 `items` array is a real empty page, not an error or a missing backend.
 
 `get_repository_milestone` takes
@@ -567,10 +568,13 @@ field means Forgejo did not return it; values are never invented. An empty
 `forgejo://milestone/owner/repository/<id>`. The `milestone/` marker is
 required, so a milestone id can never be read as an issue number or
 pull-request index. The id is the positive Forgejo milestone id returned by
-the list operation. A `404` from Forgejo stays a `404` (missing or invisible
-milestone); a `403` stays `403`. An invalid or non-positive id is rejected with
-`400` before any Forgejo request, and the gateway never infers a milestone from
-an empty list.
+the list operation. Forgejo also falls back to an exact milestone-name lookup
+on this route when the numeric id is absent; the gateway verifies the returned
+id and refuses a name-fallback result as not found, so `id` and `resource_uri`
+always agree with the requested numeric id. A `404` from Forgejo stays a `404`
+(missing or invisible milestone); a `403` stays `403`. An invalid or
+non-positive id is rejected with `400` before any Forgejo request, and the
+gateway never infers a milestone from an empty list.
 
 Both reads use the mapped Forgejo identity and Forgejo repository ACLs, and
 the list response body is bounded at 512 KiB before parsing. The numeric
