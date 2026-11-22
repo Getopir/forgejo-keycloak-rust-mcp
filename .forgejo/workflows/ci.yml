@@ -69,6 +69,7 @@ jobs:
         run: |
           python3 tools/test_release_artifact.py -v
           python3 tools/test_host_release_update.py -v
+          python3 tools/test_release_artifact_workflow.py -v
       - name: Verify pinned Forgejo CAS source adaptation
         env:
           FORGEJO_ORIGIN: ${{ forgejo.server_url }}
@@ -120,12 +121,36 @@ jobs:
     container:
       image: rust:1.95
     steps:
-      - name: Install artifact tooling
+      - name: Install checkout runtime
         run: |
           set -eu
           apt-get update
-          apt-get install -y --no-install-recommends git python3
+          apt-get install -y --no-install-recommends ca-certificates curl git nodejs openssl python3
           rm -rf /var/lib/apt/lists/*
+      - name: Trust internal checkout certificate
+        if: ${{ forgejo.server_url != 'https://codeberg.org' }}
+        run: |
+          set -eu
+          ca_dir="$(mktemp -d /tmp/forgejo-ci-ca.XXXXXX)"
+          chain="${ca_dir}/forgejo-chain.pem"
+          intermediate="${ca_dir}/forgejo-intermediate-ca.pem"
+          bundle="${ca_dir}/ca-certificates.crt"
+          echo | openssl s_client -showcerts -connect forgejo.lan:443 -servername forgejo.lan 2>/dev/null > "${chain}"
+          awk '/BEGIN CERTIFICATE/{n++} n==2{print} n==2 && /END CERTIFICATE/{exit}' "${chain}" > "${intermediate}"
+          test "$(openssl x509 -in "${intermediate}" -noout -fingerprint -sha256)" = "sha256 Fingerprint=CB:A6:94:A4:AB:BA:22:8A:31:EA:F5:1E:B2:20:CF:DD:AC:69:30:BF:D5:40:43:B7:18:34:50:F0:21:5F:44:96"
+          test -s /etc/ssl/certs/ca-certificates.crt
+          cp /etc/ssl/certs/ca-certificates.crt "${bundle}"
+          cat "${intermediate}" >> "${bundle}"
+          chmod 0755 "${ca_dir}"
+          chmod 0444 "${bundle}"
+          {
+            echo "SSL_CERT_FILE=${bundle}"
+            echo "CURL_CA_BUNDLE=${bundle}"
+            echo "GIT_SSL_CAINFO=${bundle}"
+            echo "CARGO_HTTP_CAINFO=${bundle}"
+            echo "NODE_EXTRA_CA_CERTS=${bundle}"
+          } >> "${GITHUB_ENV}"
+          rm -f "${chain}"
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
@@ -143,6 +168,7 @@ jobs:
         run: |
           python3 tools/test_release_artifact.py -v
           python3 tools/test_host_release_update.py -v
+          python3 tools/test_release_artifact_workflow.py -v
       - name: Build locked production binaries
         run: |
           set -eu

@@ -67,6 +67,25 @@ class HealthHandler(BaseHTTPRequestHandler):
         return
 
 
+class FsyncRecorder:
+    """Record actual fsync targets by resolving /proc/self/fd and optionally fail."""
+
+    def __init__(self, original, fail=None):
+        self.original = original
+        self.fail = fail
+        self.events: list[tuple[str, str]] = []
+
+    def __call__(self, descriptor):
+        try:
+            path = os.readlink(f"/proc/self/fd/{descriptor}")
+        except OSError:
+            path = ""
+        self.events.append(("fsync", path))
+        if self.fail is not None and self.fail(path):
+            raise OSError(5, "injected fsync failure")
+        return self.original(descriptor)
+
+
 class HostReleaseUpdateTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
@@ -135,6 +154,7 @@ class HostReleaseUpdateTests(unittest.TestCase):
         HealthHandler.state_file = None
         HealthHandler.digest_file = None
         HealthHandler.identity = {}
+        updater._PUBLISHED_DIRECTORIES.clear()
         HealthHandler.state = {
             "service": "forgejo-mcpd",
             "status": "ok",
@@ -166,6 +186,7 @@ class HostReleaseUpdateTests(unittest.TestCase):
         HealthHandler.state_file = None
         HealthHandler.digest_file = None
         HealthHandler.identity = {}
+        updater._PUBLISHED_DIRECTORIES.clear()
         self.temporary.cleanup()
 
     def run_main(self, arguments):
@@ -670,6 +691,183 @@ class HostReleaseUpdateTests(unittest.TestCase):
         self.assertEqual(action["status"], "pending")
         self.assertEqual(action["release_id"], identifier)
         self.assertEqual(receipt["pointer_reconciliation_receipt"], str(action_path))
+
+    def run_with_fsync_recorder(self, fail=None):
+        original = os.fsync
+        recorder = FsyncRecorder(original, fail)
+        original_systemctl = updater.systemctl
+
+        def recording_systemctl(executable, *arguments):
+            if arguments and arguments[0] == "stop":
+                recorder.events.append(("stop", ""))
+            return original_systemctl(executable, *arguments)
+
+        return recorder, original_systemctl, recording_systemctl
+
+    def assert_backup_fsync_failure_prevents_stop(self, predicate):
+        self.stage()
+        self.dynamic_health(COMMIT)
+        recorder, _, recording_systemctl = self.run_with_fsync_recorder(predicate)
+        with mock.patch("host_release_update.os.fsync", side_effect=recorder), mock.patch(
+            "host_release_update.systemctl", side_effect=recording_systemctl
+        ):
+            code, stdout, stderr = self.activate()
+        self.assertEqual(code, 1)
+        calls = (
+            self.call_log.read_text(encoding="utf-8").splitlines()
+            if self.call_log.exists()
+            else []
+        )
+        self.assertNotIn("stop", calls)
+        self.assertEqual(self.target_binary.read_bytes(), b"old-production-binary")
+        self.assertIn("fsync", stderr.lower())
+        self.assertTrue(recorder.events)
+
+    def test_previous_backup_file_and_directories_are_fsynced_before_first_stop(self):
+        self.stage()
+        self.dynamic_health(COMMIT)
+        recorder, _, recording_systemctl = self.run_with_fsync_recorder()
+        with mock.patch("host_release_update.os.fsync", side_effect=recorder), mock.patch(
+            "host_release_update.systemctl", side_effect=recording_systemctl
+        ):
+            code, _, stderr = self.activate()
+        self.assertEqual(code, 0, stderr)
+        stop_index = next(
+            index for index, event in enumerate(recorder.events) if event == ("stop", "")
+        )
+        before_stop = {path for kind, path in recorder.events[:stop_index] if kind == "fsync"}
+        backup_file = next(
+            (self.release_root / "previous").glob("*/forgejo-keycloak-rust-mcpd")
+        )
+        backup_dir = backup_file.parent
+        for required in (
+            str(backup_file),
+            str(backup_dir),
+            str(backup_dir.parent),
+            str(self.release_root),
+        ):
+            self.assertIn(required, before_stop)
+
+    def test_backup_file_fsync_failure_prevents_stop(self):
+        self.assert_backup_fsync_failure_prevents_stop(
+            lambda path: path.endswith("/forgejo-keycloak-rust-mcpd")
+            and "/previous/" in path
+        )
+
+    def test_backup_directory_fsync_failure_prevents_stop(self):
+        self.assert_backup_fsync_failure_prevents_stop(
+            lambda path: Path(path).parent.name == "previous"
+        )
+
+    def test_backup_ancestor_fsync_failure_prevents_stop(self):
+        self.assert_backup_fsync_failure_prevents_stop(
+            lambda path: Path(path) == self.release_root
+        )
+
+    def test_durable_mkdir_fail_then_retry_publishes_the_previously_failed_parent(self):
+        updater._PUBLISHED_DIRECTORIES.clear()
+        parent = self.root / "retry-tree"
+        target = parent / "new"
+        original = os.fsync
+        failing = FsyncRecorder(
+            original, lambda path: Path(path) == parent and target.exists()
+        )
+        with mock.patch("host_release_update.os.fsync", side_effect=failing):
+            with self.assertRaises(OSError):
+                updater.durable_mkdir(target)
+        self.assertTrue(target.is_dir(), "the failed call created the directory")
+
+        succeeded = FsyncRecorder(original)
+        with mock.patch("host_release_update.os.fsync", side_effect=succeeded):
+            updater.durable_mkdir(target / "nested")
+
+        paths = [path for kind, path in succeeded.events if kind == "fsync"]
+        self.assertIn(str(parent), paths, "retry must fsync the previously failed containing parent")
+        self.assertIn(str(target), paths)
+        self.assertIn(str(target / "nested"), paths)
+        self.assertLess(paths.index(str(parent)), paths.index(str(target / "nested")))
+
+    def test_durable_mkdir_qualifies_preexisting_intermediate_entries(self):
+        updater._PUBLISHED_DIRECTORIES.clear()
+        intermediate = self.root / "preexisting" / "child"
+        intermediate.mkdir(parents=True)
+        original = os.fsync
+        recorder = FsyncRecorder(original)
+        with mock.patch("host_release_update.os.fsync", side_effect=recorder):
+            updater.durable_mkdir(intermediate)
+        paths = [path for kind, path in recorder.events if kind == "fsync"]
+        self.assertIn(str(self.root / "preexisting"), paths)
+        self.assertIn(str(intermediate), paths)
+
+    def test_fresh_nested_release_root_directories_are_fsynced(self):
+        self.release_root = self.root / "fresh" / "nested" / "release-root"
+        original = os.fsync
+        recorder = FsyncRecorder(original)
+        with mock.patch("host_release_update.os.fsync", side_effect=recorder):
+            code, _, stderr = self.run_main(
+                [
+                    "stage",
+                    "--artifact-dir",
+                    str(self.dist),
+                    "--release-root",
+                    str(self.release_root),
+                    "--expect-commit",
+                    COMMIT,
+                    "--actor",
+                    "test-coordinator",
+                    "--apply",
+                ]
+            )
+        self.assertEqual(code, 0, stderr)
+        recorded = {path for kind, path in recorder.events if kind == "fsync"}
+        for required in (
+            self.root,
+            self.root / "fresh",
+            self.root / "fresh" / "nested",
+            self.release_root,
+            self.release_root / "releases",
+        ):
+            self.assertIn(str(required), recorded)
+        self.assertTrue(
+            (self.release_root / "releases" / updater.release_id("4.14.0", COMMIT) / "staging-receipt.json").is_file()
+        )
+
+    def assert_fallback_failure_prevents_stop(self, fallback_predicate):
+        self.stage()
+        self.dynamic_health(COMMIT)
+        original_write = updater.atomic_write_json
+
+        def fail_receipt_write(path, payload):
+            if "receipts" in Path(path).parts:
+                raise OSError(28, "receipt store read-only")
+            return original_write(path, payload)
+
+        recorder, _, recording_systemctl = self.run_with_fsync_recorder(fallback_predicate)
+        with mock.patch(
+            "host_release_update.atomic_write_json", side_effect=fail_receipt_write
+        ), mock.patch("host_release_update.os.fsync", side_effect=recorder), mock.patch(
+            "host_release_update.systemctl", side_effect=recording_systemctl
+        ):
+            code, _, stderr = self.activate()
+        self.assertEqual(code, 1)
+        self.assertIn("fallback_write_failed", stderr)
+        calls = (
+            self.call_log.read_text(encoding="utf-8").splitlines()
+            if self.call_log.exists()
+            else []
+        )
+        self.assertNotIn("stop", calls)
+        self.assertEqual(self.target_binary.read_bytes(), b"old-production-binary")
+
+    def test_fallback_file_fsync_failure_is_reported_without_durability_claim(self):
+        self.assert_fallback_failure_prevents_stop(
+            lambda path: path.endswith("/activation-fallback.jsonl")
+        )
+
+    def test_fallback_directory_fsync_failure_is_reported_without_durability_claim(self):
+        self.assert_fallback_failure_prevents_stop(
+            lambda path: Path(path) == self.release_root / "receipts"
+        )
 
     def test_reconcile_reports_drift_without_touching_the_service(self):
         self.stage()

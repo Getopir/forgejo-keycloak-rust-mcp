@@ -67,8 +67,65 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def fsync_directory(path: Path) -> None:
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    descriptor = os.open(path, flags)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def fsync_file(path: Path) -> None:
+    with path.open("rb") as handle:
+        os.fsync(handle.fileno())
+
+
+_PUBLISHED_DIRECTORIES: set[Path] = set()
+
+
+def _chain_from_topmost_existing(path: Path) -> list[Path]:
+    topmost = path
+    while not topmost.exists() and topmost != topmost.parent:
+        topmost = topmost.parent
+    chain: list[Path] = []
+    current = path
+    while True:
+        chain.append(current)
+        if current == topmost:
+            break
+        current = current.parent
+    chain.reverse()
+    return chain
+
+
+def durable_mkdir(path: Path) -> None:
+    """Create a directory chain and publish every entry in it.
+
+    Existing intermediates are re-qualified rather than skipped. This matters
+    after a previous call created a directory but failed to fsync its parent:
+    a later retry must finish the missed containing-parent barrier before it
+    can report success. The process-local cache only avoids repeating a barrier
+    that already completed successfully in this process.
+    """
+    path = Path(path)
+    for directory in _chain_from_topmost_existing(path):
+        if not directory.exists():
+            try:
+                directory.mkdir()
+            except FileExistsError:
+                # A concurrent creator made the name visible; publish it now.
+                pass
+        if directory in _PUBLISHED_DIRECTORIES:
+            continue
+        if directory.parent != directory:
+            fsync_directory(directory.parent)
+        fsync_directory(directory)
+        _PUBLISHED_DIRECTORIES.add(directory)
+
+
 def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    durable_mkdir(path.parent)
     temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     with temporary.open("w", encoding="utf-8") as handle:
         json.dump(payload, handle, indent=2, sort_keys=True)
@@ -76,11 +133,7 @@ def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
         handle.flush()
         os.fsync(handle.fileno())
     os.replace(temporary, path)
-    directory = os.open(path.parent, os.O_RDONLY)
-    try:
-        os.fsync(directory)
-    finally:
-        os.close(directory)
+    fsync_directory(path.parent)
 
 
 def read_json(path: Path) -> dict[str, Any]:
@@ -333,8 +386,8 @@ def command_stage(args: argparse.Namespace) -> int:
         print(json.dumps(receipt, sort_keys=True))
         return 0
 
-    root.mkdir(parents=True, exist_ok=True)
-    (root / "releases").mkdir(parents=True, exist_ok=True)
+    durable_mkdir(root)
+    durable_mkdir(root / "releases")
     temporary = Path(tempfile.mkdtemp(prefix=".staging-", dir=root))
     try:
         for artifact in manifest["artifacts"]:
@@ -350,11 +403,10 @@ def command_stage(args: argparse.Namespace) -> int:
             with entry.open("rb") as handle:
                 os.fsync(handle.fileno())
         os.replace(temporary, target)
-        directory = os.open(target.parent, os.O_RDONLY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+        # Rename publishes the target entry in releases/ and removes the
+        # source entry from root/; both parent directories need a barrier.
+        fsync_directory(target.parent)
+        fsync_directory(root)
     finally:
         if temporary.exists():
             shutil.rmtree(temporary, ignore_errors=True)
@@ -364,7 +416,7 @@ def command_stage(args: argparse.Namespace) -> int:
 
 
 def ensure_lock(root: Path) -> Any:
-    root.mkdir(parents=True, exist_ok=True)
+    durable_mkdir(root)
     lock_path = root / ".update.lock"
     handle = lock_path.open("a+")
     try:
@@ -428,6 +480,32 @@ def activation_receipt_path(root: Path, identifier: str, operation_id: str) -> P
     return root / "receipts" / f"{identifier}-activation-{operation_id}.json"
 
 
+def write_activation_fallback(path: Path, record: dict[str, Any]) -> bool:
+    """Append one independent fallback line and fsync its file and directory."""
+    fallback = path.parent / "activation-fallback.jsonl"
+    try:
+        durable_mkdir(fallback.parent)
+        with fallback.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record, sort_keys=True) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        fsync_directory(fallback.parent)
+        return True
+    except OSError as error:
+        print(
+            json.dumps(
+                {
+                    "fallback_write_failed": str(error),
+                    "operation_id": record.get("operation_id"),
+                    "phase": record.get("phase"),
+                },
+                sort_keys=True,
+            ),
+            file=sys.stderr,
+        )
+        return False
+
+
 def persist_activation_phase(
     path: Path,
     receipt: dict[str, Any],
@@ -444,7 +522,6 @@ def persist_activation_phase(
         atomic_write_json(path, receipt)
         return True
     except OSError as error:
-        fallback = path.parent / "activation-fallback.jsonl"
         record = {
             "operation_id": receipt.get("operation_id"),
             "release_id": receipt.get("release_id"),
@@ -453,14 +530,7 @@ def persist_activation_phase(
             "error": str(error),
             "created_at": utc_now(),
         }
-        try:
-            fallback.parent.mkdir(parents=True, exist_ok=True)
-            with fallback.open("a", encoding="utf-8") as handle:
-                handle.write(json.dumps(record, sort_keys=True) + "\n")
-                handle.flush()
-                os.fsync(handle.fileno())
-        except OSError:
-            pass
+        write_activation_fallback(path, record)
         print(json.dumps({"receipt_write_failed": record}, sort_keys=True), file=sys.stderr)
         return False
 
@@ -716,9 +786,13 @@ def command_activate(args: argparse.Namespace) -> int:
         # copy only; no service or live binary changes yet.
         if binary_target.is_file():
             previous_dir = root / "previous" / f"{time.time_ns()}-{(previous_digest or 'none')[:12]}"
-            previous_dir.mkdir(parents=True, exist_ok=False)
+            durable_mkdir(previous_dir)
             previous_copy = previous_dir / binary_target.name
             shutil.copy2(binary_target, previous_copy)
+            fsync_file(previous_copy)
+            fsync_directory(previous_dir)
+            fsync_directory(previous_dir.parent)
+            fsync_directory(root)
             copied_digest = sha256_file(previous_copy)
             if previous_digest is not None and copied_digest != previous_digest:
                 raise UpdateError("backup copy does not match the current binary digest")

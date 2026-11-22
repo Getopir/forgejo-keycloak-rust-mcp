@@ -25,6 +25,13 @@ dist/forgejo-keycloak-rust-mcpd
 dist/forgejo-mcpctl
 ```
 
+The `release-artifact` job runs in a fresh container and therefore installs
+its own checkout runtime (`ca-certificates`, `curl`, `git`, `nodejs`,
+`openssl`, `python3`) and repeats the pinned internal-CA bootstrap before the
+first JavaScript checkout action. Environment from the `rust` job is not
+inherited. `tools/test_release_artifact_workflow.py` asserts that missing Node,
+missing/reordered CA preparation or a checkout before prerequisites fails.
+
 A published hosted release is handled by
 `.forgejo/workflows/release-sbom.yml`. It verifies that the release tag is on
 `main`, that the commit's required CI status is `success`, builds in the
@@ -158,10 +165,12 @@ python3 tools/host_release_update.py activate \
 ```
 
 Add `--apply` only after an independent review of the plan. With `--apply` the
-tool takes an exclusive host lock, copies and verifies the current binary into
-a versioned `previous/` directory, persists and fsyncs an activation intent
-with an operation id and the verified previous digest, and only then stops the
-service. It records each consequential phase (`prepared`, `stopping`,
+tool takes an exclusive host lock, copies the current binary into a versioned
+`previous/` directory, fsyncs the copied file, its directory and every newly
+created parent/ancestor directory entry, then verifies the digest and persists
+and fsyncs an activation intent with an operation id and the verified previous
+digest. Any backup file or directory barrier failure aborts before the service
+is touched. Only then does it stop the service. It records each consequential phase (`prepared`, `stopping`,
 `stopped`, `installing`, `installed`, `starting`, `active`) so an interrupted
 or failed process can be reconstructed.
 
@@ -172,6 +181,14 @@ finite stop policy, restores the previous binary, verifies its digest, starts
 it and verifies the previous health/build identity and a changed main PID.
 Only that complete proof records `rolled_back`. Missing proof records
 `rollback_failed` with a recovery stage.
+
+Receipt, pointer and fallback directory chains are created with per-entry
+directory fsync. A directory created by a call whose parent or own-directory
+barrier failed is not treated as published: a fail-then-retry re-fsyncs the
+previously failed containing parent before it can report success, including
+pre-existing intermediate entries. Staging fsyncs both the target parent and
+the source release root after its cross-directory rename. These barriers establish local
+filesystem ordering evidence, not a power-loss qualification.
 
 A stop request is treated as consequential before it is invoked. A nonzero
 stop result, `OSError` or service-manager timeout causes the tool to inspect

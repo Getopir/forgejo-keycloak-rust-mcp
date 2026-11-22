@@ -1,7 +1,10 @@
 # Release Artifacts And Restart
 
 Production releases publish `forgejo-keycloak-rust-mcpd`, `forgejo-mcpctl`, a
-source-bound `manifest.json` and `SHA256SUMS`. The manifest binds the exact Git
+source-bound `manifest.json` and `SHA256SUMS`. The artifact job installs its own
+Node/CA checkout runtime and repeats the pinned internal-CA bootstrap before
+the first checkout; a focused workflow regression fails on missing Node or
+missing/reordered CA preparation. The manifest binds the exact Git
 commit and tree, clean checkout, locked dependency digest, release profile,
 target platform, per-artifact size/SHA-256/mode and the required CI checks.
 Verify a downloaded set before staging:
@@ -39,10 +42,16 @@ The gateway service never updates itself. A separate host coordinator uses
 receipt, stop the service, atomically replace the binary, start the service and
 wait for `/health` to confirm the expected build and `operation_receipts=configured`.
 Staging refuses a wrong host platform/architecture/target before creating host
-state, and a dry run does not rewrite an existing receipt. Activation persists
-an operation intent and each phase before mutating the service; rollback
-quiesces the failed daemon, restores and verifies the previous binary and
-previous health/PID before recording `rolled_back`. A stop request is
+state, and a dry run does not rewrite an existing receipt. Activation fsyncs the
+previous binary backup and every newly created directory entry before the
+first stop, then persists an operation intent and each phase before mutating
+the service; rollback quiesces the failed daemon, restores and verifies the
+previous binary and previous health/PID before recording `rolled_back`.
+Receipt, pointer, staging and fallback directory chains receive the required
+per-entry directory fsync; a failed parent/own-directory barrier leaves the
+entry unpublished, and a retry re-fsyncs the previously failed containing
+parent before success. This is local ordering evidence, not a power-loss
+qualification. A stop request is
 consequential before invocation: a nonzero result or timeout inspects the
 actual unit state, recovers only when quiescence is proved, and otherwise
 records `unknown` without retry. If `active.json` cannot be published after a
