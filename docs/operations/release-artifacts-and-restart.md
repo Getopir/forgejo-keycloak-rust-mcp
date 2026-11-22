@@ -35,6 +35,8 @@ missing/reordered CA preparation or a checkout before prerequisites fails.
 
 The runner's system certificate store is read-only. The producer verifies and copies the base image's existing CA bundle into its private pinned-CA bundle; it does not upgrade `ca-certificates` or run `update-ca-certificates`. Pull-request artifacts qualify the real producer but are not main releases. Production activation requires the artifact from the exact accepted main revision. The locked build uses one compiler worker to bound per-job memory while CI schedules other jobs.
 
+Deployment identity is the source commit and tree, the producing run URL recorded in manifest `checks[].detail`, and authenticated Actions artifact metadata for that exact accepted main push run. An artifact name alone is not deployment authority. A pull-request artifact is never relabeled as a main release.
+
 Artifact upload uses the maintained Forgejo-compatible action pinned to `0441a3eddb0571b096a347c033b5ffb4f1bde2b2` in `Rawholding/Punch`. The generic GitHub `upload-artifact@v4` action rejects this Forgejo runtime. The workflow regression rejects the generic action and mutable replacement references; the real PR producer must also complete upload successfully.
 
 A published hosted release is handled by
@@ -48,7 +50,7 @@ the release.
 - product and version;
 - source `commit` and `tree`, a clean checkout and the `Cargo.lock` digest;
 - release profile, build target, platform, architecture and `rustc` version;
-- every required check that succeeded;
+- every required check that succeeded, with its producing run URL in `checks[].detail`;
 - each artifact name, byte size, SHA-256 and file mode.
 
 Verify a downloaded artifact set before staging:
