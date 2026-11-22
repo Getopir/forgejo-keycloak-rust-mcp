@@ -29,6 +29,7 @@
 | `--approval-store` | `FORGEJO_MCPD_APPROVAL_STORE` | No | Path to an append-only JSONL file for short-lived approval records. Required to validate approval IDs for high-risk gates. |
 | `--audit-log` | `FORGEJO_MCPD_AUDIT_LOG` | No | Path to an append-only JSONL file that receives structured audit events. |
 | `--approval-ttl-seconds` | `FORGEJO_MCPD_APPROVAL_TTL_SECONDS` | No | Approval lifetime in seconds. Defaults to `900`. |
+| `--require-merge-reservation` | `FORGEJO_MCPD_REQUIRE_MERGE_RESERVATION` | No | Require one atomic per-pull-request merge reservation, admitted by `create_approval` only after the ordered pre-merge checks. Off by default; an unconfigured gateway keeps the pre-reservation approval behavior. |
 | `--runner-token-dir` | `FORGEJO_MCPD_RUNNER_TOKEN_DIR` | No | Directory for mode-0600 staged runner registration-token files. Defaults to `runner-tokens` beside the approval store. Required for `get_action_runner_registration_token`; configure it beneath a volume the bounded host step can read. |
 | `--runner-token-ttl-seconds` | `FORGEJO_MCPD_RUNNER_TOKEN_TTL_SECONDS` | No | Lifetime of a staged runner registration-token file in seconds. Defaults to `900`; accepted range is 60 through 3600. |
 | `--agent-rate-limit-requests` | `FORGEJO_MCPD_AGENT_RATE_LIMIT_REQUESTS` | No | Token-bucket capacity for each enabled mapped agent. Defaults to `600`. |
@@ -220,6 +221,20 @@ export FORGEJO_MCPD_APPROVAL_TTL_SECONDS=900
 The approval file is append-only JSONL. Store it on a filesystem readable and writable only by the gateway service account. Do not place it inside the public repository, a web root, or a shared workspace.
 
 Approval-backed execution requires a different mapped principal from the one that created the approval. For example, a human maintainer can create an approval and an identified agent can execute it, or one service principal can approve and another service principal can execute. Reusing the same mapped Forgejo login for both roles is denied.
+
+### Governed merge reservations
+
+Set `FORGEJO_MCPD_REQUIRE_MERGE_RESERVATION=1` to make one approval record the single integration reservation for its pull request. `create_approval` for `merge_pull_request` then performs these checks in order and records every observed answer on the record:
+
+1. the pull request is open and not merged;
+2. the requested `head_commit_id` (or the live head when the body omits it) is the exact current head;
+3. an independent `APPROVED` review that does not belong to the pull-request author names that exact head;
+4. every status context required on the base branch is `success` or `skipped` (Forgejo's terminal, non-blocking state) at that head, or the branch configures none; a truncated status list is refused because it cannot prove every required context;
+5. the caller acquires the pull request's reservation, as the last step.
+
+The reservation is keyed on the parsed pull-request identity (`owner/repository#number`, lowercased), so every accepted spelling of one pull request — `owner/repo#7`, `owner/repo#pull/7`, `forgejo://pull/owner/repo/7` — resolves to the same reservation. While an unexpired reservation exists, a second mapped principal receives `403` naming the holder's Forgejo login and the expiry epoch `create_approval` returns; it cannot mint a competing grant. A caller may take over an active reservation only with a bounded `takeover_reason`, which is stored on the record and revokes the previous one. After the reservation expires, a new record replaces it and the expired record is revoked. A reservation is owned by its issuing principal, carries the creation and expiry timestamps, and is bound to the exact head and base it was admitted for.
+
+`merge_pull_request` must present the `approval_id` of the pull request's active reservation, and the requested body must bind the reserved head; the merge gate also refuses a moved head or a retargeted base branch. If another party merged the pull request first, the merge ends successfully with `already_merged: true` instead of an error, and the unused approval record is revoked. A successful merge revokes any other unfinished merge record for the pull request. The store is the same append-only approval JSONL, so a restart preserves the active reservation; an expired reservation is never reported as unknown. Direct Forgejo API or UI writers do not share this store, so automated merges must go through the gateway for the reservation to be authoritative.
 
 `get_action_runner_registration_token` stages short-lived tokens outside model context. Set `FORGEJO_MCPD_RUNNER_TOKEN_DIR` to a directory beneath the gateway service account's filesystem boundary that the bounded host step can read. Files are created with mode 0600, contain only the token value, and are purged when older than `FORGEJO_MCPD_RUNNER_TOKEN_TTL_SECONDS` (default 900; 60–3600). The MCP response returns the reference, consume path, and expiry, never the token. `delete_action_runner` remains an approval-gated destructive operation and requires `forgejo:runner:admin`.
 

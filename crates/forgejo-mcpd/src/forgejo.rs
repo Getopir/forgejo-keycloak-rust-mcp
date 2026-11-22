@@ -6412,6 +6412,34 @@ fn merge_required_contexts(branch: ForgejoBranch) -> Vec<String> {
         .collect()
 }
 
+/// Apply the same required-context rule to one pull-request check summary that
+/// the merge readiness path applies, so admission and merge cannot disagree
+/// about `skipped` or a missing required context.
+pub(crate) fn blocking_required_contexts_for_checks(
+    checks: &PullRequestChecksSummary,
+    required_contexts: &[String],
+) -> Vec<String> {
+    let readiness = CommitStatusReadiness {
+        sha: checks.head_sha.clone(),
+        state: checks.combined_state.clone(),
+        total_count: Some(checks.total_status_count as i64),
+        statuses: checks
+            .statuses
+            .iter()
+            .map(|status| CommitStatusSummary {
+                context: status.context.clone(),
+                status: status.status.clone(),
+                target_url: status.target_url.clone(),
+                url: status.url.clone(),
+                description: status.description.clone(),
+            })
+            .collect(),
+        failing_contexts: Vec::new(),
+        pending_contexts: Vec::new(),
+    };
+    blocking_required_contexts(Some(&readiness), required_contexts)
+}
+
 fn blocking_required_contexts(
     readiness: Option<&CommitStatusReadiness>,
     required_contexts: &[String],
