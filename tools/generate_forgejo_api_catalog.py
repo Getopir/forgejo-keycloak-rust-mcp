@@ -76,6 +76,10 @@ SEMANTIC_OVERLAY = {
     ("POST", "/repos/{owner}/{repo}/wiki/new"): "create_wiki_page",
     ("PATCH", "/repos/{owner}/{repo}/wiki/page/{pageName}"): "update_wiki_page",
     ("GET", "/notifications"): "list_notifications",
+    ("GET", "/repos/{owner}/{repo}/hooks"): "list_webhooks",
+    ("GET", "/repos/{owner}/{repo}/hooks/{id}"): "get_webhook",
+    ("GET", "/orgs/{org}/hooks"): "list_webhooks",
+    ("GET", "/orgs/{org}/hooks/{id}"): "get_webhook",
     ("POST", "/repos/{owner}/{repo}/pulls/{index}/merge"): "merge_pull_request",
 }
 
@@ -159,6 +163,8 @@ def endpoints(spec: dict) -> list[dict]:
                         "rerun_failed_action_job",
                         "list_action_runners",
                         "get_action_runner_registration_token",
+                        "list_webhooks",
+                        "get_webhook",
                     }
                     and approval_required(risk_name),
                     "exposure": "semantic_overlay" if semantic else "disabled",

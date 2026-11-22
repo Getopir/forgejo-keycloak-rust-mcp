@@ -7,9 +7,9 @@ Generated from the pinned Forgejo Swagger document.
 - SHA-256: `dc84d216e852f0eed59b29db80e0bcebd91e7b127d62ba31ebd0ed9432a60bc3`
 - Refresh review: `docs/generated/forgejo-api-coverage-review-17.0.1.md`
 - Total operations: `512`
-- Semantic overlay operations: `58`
-- Disabled metadata-only operations: `454`
-- Approval-required operations: `280`
+- Semantic overlay operations: `62`
+- Disabled metadata-only operations: `450`
+- Approval-required operations: `276`
 - Destructive operations: `75`
 - Admin operations: `51`
 
@@ -59,6 +59,8 @@ scope, risk class, output limit, and approval policy.
 | `list_action_runners` | `GET` | `/orgs/{org}/actions/runners` | `getOrgRunners` | `read_private` | `no` |
 | `get_action_runner_registration_token` | `GET` | `/orgs/{org}/actions/runners/registration-token` | `orgGetRunnerRegistrationToken` | `secret` | `no` |
 | `delete_action_runner` | `DELETE` | `/orgs/{org}/actions/runners/{runner_id}` | `deleteOrgRunner` | `destructive` | `yes` |
+| `list_webhooks` | `GET` | `/orgs/{org}/hooks` | `orgListHooks` | `secret` | `no` |
+| `get_webhook` | `GET` | `/orgs/{org}/hooks/{id}` | `orgGetHook` | `secret` | `no` |
 | `create_organization_team` | `POST` | `/orgs/{org}/teams` | `orgCreateTeam` | `write_mutating` | `yes` |
 | `delete_repository` | `DELETE` | `/repos/{owner}/{repo}` | `repoDelete` | `destructive` | `yes` |
 | `list_repository_metadata` | `GET` | `/repos/{owner}/{repo}` | `repoGet` | `read_private` | `no` |
@@ -88,6 +90,8 @@ scope, risk class, output limit, and approval policy.
 | `get_repository_file` | `GET` | `/repos/{owner}/{repo}/contents/{filepath}` | `repoGetContents` | `read_private` | `no` |
 | `create_repository_file` | `POST` | `/repos/{owner}/{repo}/contents/{filepath}` | `repoCreateFile` | `write_mutating` | `yes` |
 | `update_repository_file` | `PUT` | `/repos/{owner}/{repo}/contents/{filepath}` | `repoUpdateFile` | `write_mutating` | `yes` |
+| `list_webhooks` | `GET` | `/repos/{owner}/{repo}/hooks` | `repoListHooks` | `secret` | `no` |
+| `get_webhook` | `GET` | `/repos/{owner}/{repo}/hooks/{id}` | `repoGetHook` | `secret` | `no` |
 | `list_repository_issues` | `GET` | `/repos/{owner}/{repo}/issues` | `issueListIssues` | `read_private` | `no` |
 | `create_issue` | `POST` | `/repos/{owner}/{repo}/issues` | `issueCreateIssue` | `write_mutating` | `yes` |
 | `update_issue_state` | `PATCH` | `/repos/{owner}/{repo}/issues/{index}` | `issueEditIssue` | `write_mutating` | `yes` |

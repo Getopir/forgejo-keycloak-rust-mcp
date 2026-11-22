@@ -285,6 +285,8 @@ Resource summaries include `resource_uri` values. Current forms are:
 | `get_action_job_logs` | `forgejo:repo:read` | Read private | No | Reads one exact terminal job attempt, checks the current candidate before and after transfer, and returns bounded redacted text with explicit completeness and SHA-256 metadata. |
 | `list_releases` | `forgejo:release:read` | Read private | No | Lists bounded release summaries for `owner/repository`. |
 | `list_notifications` | `forgejo:notification:read` | Read private | No | Lists bounded notification summaries for the mapped Forgejo principal. |
+| `list_webhooks` | `forgejo:webhook:read` | Secret | No | Lists one bounded page of repository or organization hooks. Each item is rebuilt from the closed redacted allowlist; `config`, secrets, authorization headers, metadata, and unknown keys never leave the gateway. |
+| `get_webhook` | `forgejo:webhook:read` | Secret | No | Reads one repository or organization hook by positive `hook_id` with the same closed redacted allowlist. |
 | `list_wiki_pages` | `forgejo:wiki:read` | Read private | No | Lists bounded wiki page metadata for `owner/repository`. |
 | `get_wiki_page` | `forgejo:wiki:read` | Read private | No | Reads bounded wiki page metadata for `owner/repository`; `query` is the page name. |
 | `create_wiki_page` | `forgejo:wiki:write` | Write mutating | No | Creates a wiki page. The body contains `title`, `content_base64`, and optional `message`. |
@@ -541,6 +543,26 @@ Reviewer requests are a second Forgejo call after PR creation. If reviewer assig
 After execution, `result.pull_request` always contains a normalized PR object with `number`, `author`, `state`, `title`, and `url` or `html_url`. `author` is the Forgejo login of the pull-request author, or `null` when Forgejo did not return it; it is never inferred from a branch or title. Head/base `ref`, `sha`, `label`, `mergeable`, `merged`, and `merge_commit_sha` are included when Forgejo returns them. `result.readback` persists the authoritative PR number, head SHA, state, merged state, merge commit SHA, combined check state, branch-ref existence, and stale classification. If Forgejo returns a sparse create response, the gateway first reads the PR back by base/head and then falls back to matching open PRs by repo, head, base, and title. No successful response is returned without a PR number.
 
 Reviewer selection reports the class Forgejo actually returned. Forgejo answers a refused reviewer selection with `422 Unprocessable Entity` and the reason `Doer can't choose reviewer` (`ErrNotValidReviewRequest`); a `403` carrying the same reason text is accepted as a bounded compatibility branch. The gateway recognises exactly that status/message pair and returns a message naming the grant rule — and, for `request_reviewers`, the mapped principal — never the raw upstream body. Any other rejection keeps its own status and body. The inline reviewer request after `create_pull_request` uses the same predicate and reports the outcome in `reviewer_request_status` and `reviewer_request_error`; the created pull request is still returned.
+
+### Webhook reads
+
+`list_webhooks` and `get_webhook` are the reviewed read half of the webhook capability in `openspec/changes/forgejo-keycloak-rust-mcp/specs/webhooks/spec.md`. They require the dedicated `forgejo:webhook:read` scope; repository, organization, issue, pull-request, and approval scopes never authorize them. Until the Keycloak client and the agent profile provision that scope, both tools stay hidden from scope-filtered `tools/list` and every call is denied.
+
+Both operations accept a repository target (`owner/repository` or `forgejo://repository/owner/repository`) or an organization target (a bare organization name or `forgejo://organization/<name>`). A bare name is never interpreted as a repository, and user, site-admin, and repository Git-hook routes remain disabled. `get_webhook` takes one positive integer `hook_id` in its body; missing, zero, negative, fractional, or extra body fields return `400` before any Forgejo call.
+
+`list_webhooks` accepts only `limit` and `cursor` in addition to the target. The effective page size is capped by the configured maximum, `limit` below one becomes one, and `next_cursor` is present only when another page may exist. `get_webhook` returns one redacted summary.
+
+Every response item is rebuilt from the closed allowlist: `id`, `resource_uri`, `type`, `url`, `content_type`, `events`, `active`, `branch_filter`, `created_at`, and `updated_at`. The gateway never returns `config`, `config.secret`, `config.authorization_header`, `authorization_header`, `metadata`, an unknown config key, or a masked or presence-revealing variant of any of them. A repository hook has `forgejo://repository-webhook/{owner}/{repository}/{id}` as its resource URI; an organization hook has `forgejo://organization-webhook/{organization}/{id}`. Upstream status classes keep their meaning, but the raw downstream body, hook config, and secret-bearing error text never reach an MCP error, the audit record, or the log.
+
+```json
+{"operation":"list_webhooks","target":"Rawholding/example","limit":25}
+```
+
+```json
+{"operation":"get_webhook","target":"Rawholding","body":{"hook_id":17}}
+```
+
+Webhook writes (`create_webhook`, `update_webhook`, `delete_webhook`) and `test_webhook` are not enabled by this revision; their generated routes remain disabled pending the separately reviewed write path.
 
 ## Phase 3 Generated API Coverage
 

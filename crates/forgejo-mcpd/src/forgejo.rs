@@ -1105,6 +1105,176 @@ impl RunnerScopeTarget {
     }
 }
 
+/// One reviewed webhook read scope. The repository form needs `owner/repo`;
+/// the organization form is a bare name. There is deliberately no admin form:
+/// user and site-admin hooks stay outside the reviewed surface.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WebhookTarget {
+    Repository(RepositoryTarget),
+    Organization(String),
+}
+
+impl WebhookTarget {
+    pub fn parse(value: &str) -> Result<Self, ForgejoError> {
+        let value = value.trim();
+        if value.is_empty() {
+            return Err(ForgejoError::InvalidWebhookTarget);
+        }
+        if let Some(organization) = value.strip_prefix("forgejo://organization/") {
+            return Self::organization(organization);
+        }
+        if let Some(repository) = value.strip_prefix("forgejo://repository/") {
+            return RepositoryTarget::parse(repository)
+                .map(Self::Repository)
+                .map_err(|_| ForgejoError::InvalidWebhookTarget);
+        }
+        // A different forgejo:// kind, and every other scheme, is an unknown
+        // target kind rather than a repository or organization name.
+        if value.contains("://") {
+            return Err(ForgejoError::InvalidWebhookTarget);
+        }
+        if value.contains('/') {
+            return RepositoryTarget::parse(value)
+                .map(Self::Repository)
+                .map_err(|_| ForgejoError::InvalidWebhookTarget);
+        }
+        // A bare target is always an organization and never a repository.
+        Self::organization(value)
+    }
+
+    fn organization(value: &str) -> Result<Self, ForgejoError> {
+        let organization = value.trim().trim_end_matches('/');
+        if !valid_repository_segment(organization) {
+            return Err(ForgejoError::InvalidWebhookTarget);
+        }
+        Ok(Self::Organization(organization.to_string()))
+    }
+
+    fn hooks_path(&self) -> String {
+        match self {
+            Self::Repository(target) => {
+                format!("/repos/{}/{}/hooks", target.owner, target.repo)
+            }
+            Self::Organization(organization) => {
+                format!("/orgs/{}/hooks", percent_encode_path_segment(organization))
+            }
+        }
+    }
+
+    fn hook_path(&self, hook_id: u64) -> String {
+        format!("{}/{hook_id}", self.hooks_path())
+    }
+
+    fn hook_resource_uri(&self, hook_id: u64) -> String {
+        match self {
+            Self::Repository(target) => format!(
+                "forgejo://repository-webhook/{}/{}/{hook_id}",
+                target.owner, target.repo
+            ),
+            Self::Organization(organization) => {
+                format!("forgejo://organization-webhook/{organization}/{hook_id}")
+            }
+        }
+    }
+}
+
+/// The closed webhook output allowlist. This is both the deserialization and
+/// serialization shape: `config.secret`, `config.authorization_header`,
+/// `authorization_header`, `metadata`, and every unknown config key are absent
+/// from the typed document, so no response, audit record, or error path can
+/// forward them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WebhookSummary {
+    pub resource_uri: String,
+    pub id: u64,
+    pub r#type: String,
+    pub url: Option<String>,
+    pub content_type: Option<String>,
+    pub events: Vec<String>,
+    pub active: bool,
+    pub branch_filter: Option<String>,
+    pub created_at: Option<String>,
+    pub updated_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct ForgejoHookConfig {
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    content_type: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct ForgejoHook {
+    #[serde(default)]
+    id: i64,
+    #[serde(default, rename = "type")]
+    hook_type: String,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    content_type: Option<String>,
+    #[serde(default)]
+    events: Vec<String>,
+    #[serde(default)]
+    active: bool,
+    #[serde(default)]
+    branch_filter: String,
+    #[serde(default)]
+    created_at: Option<String>,
+    #[serde(default)]
+    updated_at: Option<String>,
+    #[serde(default)]
+    config: Option<ForgejoHookConfig>,
+}
+
+impl WebhookSummary {
+    fn from_forgejo(hook: ForgejoHook, target: &WebhookTarget) -> Result<Self, ForgejoError> {
+        let hook_id = u64::try_from(hook.id)
+            .ok()
+            .filter(|hook_id| *hook_id > 0)
+            .ok_or_else(|| {
+                ForgejoError::Request("Forgejo returned a hook without a positive id".to_string())
+            })?;
+        let config = hook.config.unwrap_or_default();
+        Ok(Self {
+            resource_uri: target.hook_resource_uri(hook_id),
+            id: hook_id,
+            r#type: hook.hook_type,
+            url: non_empty(hook.url).or_else(|| non_empty(config.url)),
+            content_type: non_empty(hook.content_type).or_else(|| non_empty(config.content_type)),
+            events: hook.events,
+            active: hook.active,
+            branch_filter: non_empty(Some(hook.branch_filter)),
+            created_at: non_empty(hook.created_at),
+            updated_at: non_empty(hook.updated_at),
+        })
+    }
+}
+
+/// A get_webhook body. This shape has no free-form or value-like field: the
+/// only accepted key is a positive integer id.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebhookHookOptions {
+    pub hook_id: u64,
+}
+
+impl WebhookHookOptions {
+    pub fn from_body(body: Option<&str>) -> Result<Self, ForgejoError> {
+        let Some(body) = body.map(str::trim).filter(|body| !body.is_empty()) else {
+            return Err(ForgejoError::InvalidWebhookOptions);
+        };
+        let options: Self =
+            serde_json::from_str(body).map_err(|_| ForgejoError::InvalidWebhookOptions)?;
+        if options.hook_id == 0 {
+            return Err(ForgejoError::InvalidWebhookOptions);
+        }
+        Ok(options)
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ActionRunnerSummary {
     pub resource_uri: String,
@@ -1668,6 +1838,14 @@ pub enum ForgejoError {
     #[error("repository target must be owner/repository")]
     InvalidTarget,
     #[error(
+        "webhook target must be owner/repository, forgejo://repository/owner/repository, an organization name, or forgejo://organization/organization"
+    )]
+    InvalidWebhookTarget,
+    #[error("webhook body must be a JSON object containing only a positive hook_id")]
+    InvalidWebhookOptions,
+    #[error("Forgejo rejected the webhook read with {status}")]
+    WebhookUpstream { status: StatusCode },
+    #[error(
         "numbered target must be owner/repository#number or owner/repository#pull/<number>; forgejo://issue/owner/repository/<number> and forgejo://pull/owner/repository/<number> are also accepted"
     )]
     InvalidNumberedTarget,
@@ -1912,6 +2090,10 @@ impl ForgejoClient {
     pub const MAX_BRANCH_OUTPUT_BYTES: usize = 320 * 1024;
     pub const MAX_FILE_RESPONSE_BYTES: usize = 1536 * 1024;
     pub const MAX_ASSIGNEE_RESPONSE_BYTES: usize = 256 * 1024;
+    /// Largest upstream webhook list/get document accepted. A hook document
+    /// is secret-bearing, so it is parsed whole and immediately reduced to the
+    /// allowlist instead of being streamed to a caller.
+    pub const MAX_WEBHOOK_RESPONSE_BYTES: usize = 512 * 1024;
     pub const MAX_ASSIGNEES: usize = 50;
     /// Maximum rolling parse window retained while successful repository-file
     /// write responses are streamed. Forgejo may echo the complete base64 file
@@ -4212,6 +4394,79 @@ impl ForgejoClient {
             ),
             status,
         ))
+    }
+
+    /// List one bounded page of repository or organization hooks. Each item is
+    /// rebuilt from the closed allowlist, and a failed upstream call yields no
+    /// downstream body.
+    pub async fn list_webhooks(
+        &self,
+        token: &str,
+        target: &WebhookTarget,
+        page: PageRequest,
+    ) -> Result<(Page<WebhookSummary>, u16), ForgejoError> {
+        tokio::time::timeout(self.request_timeout, async {
+            let url = format!("{}/api/v1{}", self.base_url, target.hooks_path());
+            let query = page.query();
+            let (hooks, status) = self
+                .get_webhook_json::<Vec<ForgejoHook>>(token, url, &query)
+                .await?;
+            let items = hooks
+                .into_iter()
+                .map(|hook| WebhookSummary::from_forgejo(hook, target))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok((Page::new(items, page), status))
+        })
+        .await
+        .map_err(|_| ForgejoError::Request("Forgejo webhook operation timed out".to_string()))?
+    }
+
+    /// Read one repository or organization hook by positive id.
+    pub async fn get_webhook(
+        &self,
+        token: &str,
+        target: &WebhookTarget,
+        hook_id: u64,
+    ) -> Result<(WebhookSummary, u16), ForgejoError> {
+        tokio::time::timeout(self.request_timeout, async {
+            let url = format!("{}/api/v1{}", self.base_url, target.hook_path(hook_id));
+            let (hook, status) = self
+                .get_webhook_json::<ForgejoHook>(token, url, &[])
+                .await?;
+            Ok((WebhookSummary::from_forgejo(hook, target)?, status))
+        })
+        .await
+        .map_err(|_| ForgejoError::Request("Forgejo webhook operation timed out".to_string()))?
+    }
+
+    /// Bounded webhook-document read.
+    ///
+    /// Unlike the ordinary client helpers, a non-success upstream response is
+    /// reduced to its status before the body is read, so a hook document or
+    /// upstream error text cannot reach an MCP error, an audit record, or a
+    /// log. Successful documents are size-bounded before parsing.
+    async fn get_webhook_json<T: for<'de> Deserialize<'de>>(
+        &self,
+        token: &str,
+        url: String,
+        query: &[(&'static str, String)],
+    ) -> Result<(T, u16), ForgejoError> {
+        let response = self
+            .http
+            .get(url)
+            .header(reqwest::header::AUTHORIZATION, format!("token {token}"))
+            .query(query)
+            .send()
+            .await
+            .map_err(|err| ForgejoError::Request(err.to_string()))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(ForgejoError::WebhookUpstream { status });
+        }
+        let body = read_bounded_body(response, Self::MAX_WEBHOOK_RESPONSE_BYTES).await?;
+        let value = serde_json::from_slice::<T>(&body)
+            .map_err(|err| ForgejoError::Request(err.to_string()))?;
+        Ok((value, status.as_u16()))
     }
 
     pub async fn create_release(
@@ -7297,6 +7552,260 @@ mod tests {
             requests
         });
         (address, server)
+    }
+
+    #[test]
+    fn webhook_targets_distinguish_repository_organization_and_unknown_kinds() {
+        assert_eq!(
+            WebhookTarget::parse("Rawholding/example").unwrap(),
+            WebhookTarget::Repository(RepositoryTarget {
+                owner: "Rawholding".to_string(),
+                repo: "example".to_string(),
+            })
+        );
+        assert_eq!(
+            WebhookTarget::parse("forgejo://repository/Rawholding/example").unwrap(),
+            WebhookTarget::Repository(RepositoryTarget {
+                owner: "Rawholding".to_string(),
+                repo: "example".to_string(),
+            })
+        );
+        assert_eq!(
+            WebhookTarget::parse("Rawholding").unwrap(),
+            WebhookTarget::Organization("Rawholding".to_string())
+        );
+        assert_eq!(
+            WebhookTarget::parse("forgejo://organization/Rawholding").unwrap(),
+            WebhookTarget::Organization("Rawholding".to_string())
+        );
+        for invalid in [
+            "",
+            "   ",
+            "owner/repository/extra",
+            "forgejo://repo/owner/repository",
+            "forgejo://admin",
+            "forgejo://user/owner",
+            "https://forgejo.example/owner/repository",
+            "../example",
+            "owner/",
+            "/repository",
+        ] {
+            assert!(
+                matches!(
+                    WebhookTarget::parse(invalid),
+                    Err(ForgejoError::InvalidWebhookTarget)
+                ),
+                "{invalid:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn webhook_hook_options_accept_only_one_positive_integer() {
+        assert_eq!(
+            WebhookHookOptions::from_body(Some(r#"{"hook_id":17}"#))
+                .unwrap()
+                .hook_id,
+            17
+        );
+        for invalid in [
+            None,
+            Some(""),
+            Some("{}"),
+            Some(r#"{"hook_id":0}"#),
+            Some(r#"{"hook_id":-1}"#),
+            Some(r#"{"hook_id":"17"}"#),
+            Some(r#"{"hook_id":1.5}"#),
+            Some(r#"{"hook_id":17,"target":"x"}"#),
+            Some(r#"{"hook_id":17,"url":"https://hooks.example/x"}"#),
+            Some(r#"{"hook_id":17,"config":{"secret":"x"}}"#),
+            Some("not-json"),
+        ] {
+            assert!(
+                matches!(
+                    WebhookHookOptions::from_body(invalid),
+                    Err(ForgejoError::InvalidWebhookOptions)
+                ),
+                "{invalid:?} must be rejected"
+            );
+        }
+    }
+
+    fn secret_bearing_hook(id: i64, event: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": id,
+            "type": "forgejo",
+            "url": "https://hooks.example.net/forgejo",
+            "content_type": "json",
+            "events": [event],
+            "active": true,
+            "branch_filter": "main",
+            "created_at": "2026-11-22T00:00:00Z",
+            "updated_at": "2026-11-22T00:00:01Z",
+            "authorization_header": "Bearer top-level-secret-header",
+            "config": {
+                "url": "https://hooks.example.net/forgejo",
+                "content_type": "json",
+                "secret": "hook-secret-value",
+                "authorization_header": "Bearer config-secret-header",
+                "unknown_key": "unknown-config-value"
+            },
+            "metadata": {"secret": "metadata-secret-value"},
+            "surprise": "unknown-top-level-value"
+        })
+    }
+
+    #[tokio::test]
+    async fn webhook_list_returns_only_the_closed_allowlist() {
+        let body = serde_json::json!([
+            secret_bearing_hook(17, "push"),
+            secret_bearing_hook(18, "issues")
+        ])
+        .to_string();
+        let (address, server) = spawn_json_sequence(vec![("200 OK", body)]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let target = WebhookTarget::parse("Rawholding/example").unwrap();
+        let (page, status) = client
+            .list_webhooks("token", &target, PageRequest { page: 2, limit: 2 })
+            .await
+            .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(page.limit, 2);
+        assert_eq!(page.next_cursor.as_deref(), Some("3"));
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(
+            page.items[0].resource_uri,
+            "forgejo://repository-webhook/Rawholding/example/17"
+        );
+        assert_eq!(page.items[0].id, 17);
+        assert_eq!(page.items[0].r#type, "forgejo");
+        assert_eq!(
+            page.items[0].url.as_deref(),
+            Some("https://hooks.example.net/forgejo")
+        );
+        assert_eq!(page.items[0].content_type.as_deref(), Some("json"));
+        assert_eq!(page.items[0].events, vec!["push".to_string()]);
+        assert!(page.items[0].active);
+        assert_eq!(page.items[0].branch_filter.as_deref(), Some("main"));
+        assert_eq!(
+            server.join().unwrap(),
+            vec!["GET /api/v1/repos/Rawholding/example/hooks?page=2&limit=2 HTTP/1.1\r\n"]
+        );
+
+        let serialized = serde_json::to_string(&page).unwrap();
+        for forbidden in [
+            "hook-secret-value",
+            "top-level-secret-header",
+            "config-secret-header",
+            "metadata-secret-value",
+            "unknown-config-value",
+            "unknown-top-level-value",
+            "authorization_header",
+            "metadata",
+            "\"config\"",
+        ] {
+            assert!(
+                !serialized.contains(forbidden),
+                "{forbidden:?} leaked into {serialized}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn webhook_get_reads_organization_scope_with_typed_resource_uri() {
+        let body = secret_bearing_hook(23, "push").to_string();
+        let (address, server) = spawn_json_sequence(vec![("200 OK", body)]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let target = WebhookTarget::parse("Rawholding").unwrap();
+        let (hook, status) = client.get_webhook("token", &target, 23).await.unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(
+            hook.resource_uri,
+            "forgejo://organization-webhook/Rawholding/23"
+        );
+        assert_eq!(hook.id, 23);
+        assert!(
+            !serde_json::to_string(&hook)
+                .unwrap()
+                .contains("hook-secret")
+        );
+        assert_eq!(
+            server.join().unwrap(),
+            vec!["GET /api/v1/orgs/Rawholding/hooks/23 HTTP/1.1\r\n"]
+        );
+    }
+
+    #[tokio::test]
+    async fn webhook_list_returns_an_empty_page_without_a_cursor() {
+        let (address, server) = spawn_json_sequence(vec![("200 OK", "[]".to_string())]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let target = WebhookTarget::parse("Rawholding/example").unwrap();
+        let (page, status) = client
+            .list_webhooks("token", &target, PageRequest { page: 1, limit: 10 })
+            .await
+            .unwrap();
+        assert_eq!(status, 200);
+        assert!(page.items.is_empty());
+        assert!(page.next_cursor.is_none());
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn webhook_reads_are_bounded_and_never_expose_upstream_error_bodies() {
+        for (status, body, expect_too_large) in [
+            (
+                "200 OK",
+                " ".repeat(ForgejoClient::MAX_WEBHOOK_RESPONSE_BYTES + 1),
+                true,
+            ),
+            (
+                "403 Forbidden",
+                "upstream-private-hook-secret".to_string(),
+                false,
+            ),
+        ] {
+            let (address, server) = spawn_json_sequence(vec![(status, body)]);
+            let client = ForgejoClient::with_timeouts(
+                format!("http://{address}"),
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+            )
+            .unwrap();
+            let target = WebhookTarget::parse("Rawholding/example").unwrap();
+            let error = client
+                .list_webhooks("token", &target, PageRequest { page: 1, limit: 1 })
+                .await
+                .unwrap_err();
+            assert!(!error.to_string().contains("upstream-private-hook-secret"));
+            if expect_too_large {
+                assert!(matches!(
+                    error,
+                    ForgejoError::ResponseTooLarge { limit }
+                        if limit == ForgejoClient::MAX_WEBHOOK_RESPONSE_BYTES
+                ));
+            } else {
+                assert!(matches!(
+                    error,
+                    ForgejoError::WebhookUpstream { status } if status == reqwest::StatusCode::FORBIDDEN
+                ));
+            }
+            assert_eq!(server.join().unwrap().len(), 1);
+        }
     }
 
     #[tokio::test]
