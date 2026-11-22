@@ -7,8 +7,8 @@ Generated from the pinned Forgejo Swagger document.
 - SHA-256: `dc84d216e852f0eed59b29db80e0bcebd91e7b127d62ba31ebd0ed9432a60bc3`
 - Refresh review: `docs/generated/forgejo-api-coverage-review-17.0.1.md`
 - Total operations: `512`
-- Semantic overlay operations: `58`
-- Disabled metadata-only operations: `454`
+- Semantic overlay operations: `60`
+- Disabled metadata-only operations: `452`
 - Approval-required operations: `280`
 - Destructive operations: `75`
 - Admin operations: `51`
@@ -93,6 +93,8 @@ scope, risk class, output limit, and approval policy.
 | `update_issue_state` | `PATCH` | `/repos/{owner}/{repo}/issues/{index}` | `issueEditIssue` | `write_mutating` | `yes` |
 | `list_issue_comments` | `GET` | `/repos/{owner}/{repo}/issues/{index}/comments` | `issueGetComments` | `read_private` | `no` |
 | `create_issue_comment` | `POST` | `/repos/{owner}/{repo}/issues/{index}/comments` | `issueCreateComment` | `write_additive` | `no` |
+| `list_repository_milestones` | `GET` | `/repos/{owner}/{repo}/milestones` | `issueGetMilestonesList` | `read_private` | `no` |
+| `get_repository_milestone` | `GET` | `/repos/{owner}/{repo}/milestones/{id}` | `issueGetMilestone` | `read_private` | `no` |
 | `list_pull_requests` | `GET` | `/repos/{owner}/{repo}/pulls` | `repoListPullRequests` | `read_private` | `no` |
 | `create_pull_request` | `POST` | `/repos/{owner}/{repo}/pulls` | `repoCreatePullRequest` | `write_mutating` | `yes` |
 | `update_pull_request` | `PATCH` | `/repos/{owner}/{repo}/pulls/{index}` | `repoEditPullRequest` | `write_mutating` | `yes` |

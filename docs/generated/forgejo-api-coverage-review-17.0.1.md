@@ -35,6 +35,13 @@ the added endpoints above. The overlay requires `forgejo:pr:merge` and
 exact-payload approval and is limited to same-repository pull-request heads,
 never the repository default branch. No new endpoint becomes reachable.
 
+The repository-milestone read tools add semantic overlays for the existing
+`GET /repos/{owner}/{repo}/milestones` and
+`GET /repos/{owner}/{repo}/milestones/{id}` routes under
+`forgejo:issue:read`. Both routes were already present in `16.0.0` and remain
+read-only; no new endpoint becomes reachable and no write or lifecycle
+operation is exposed.
+
 The same-run and guarded failed-PR job rerun overlays use repository-write with
 no additional approval. Failed-job retry requires explicit authorization for ALL
 parent-run artifacts to be invalidated and dependent jobs to rerun. The declared API accepts finished runs and acknowledges with HTTP 204.

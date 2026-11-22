@@ -50,6 +50,8 @@ Enabled mapped agents use bounded in-memory token buckets keyed by normalized Ke
 - `list_repository_branches`
 - `create_branch`
 - `list_repository_issues`
+- `list_repository_milestones`
+- `get_repository_milestone`
 - `create_issue`
 - `create_issue_comment`
 - `list_pull_requests`
@@ -75,6 +77,8 @@ Enabled mapped agents use bounded in-memory token buckets keyed by normalized Ke
 - `delete_action_runner`
 
 List tools use server-capped `limit` and page-token `cursor` values. Summaries return stable `forgejo://...` resource URIs.
+
+`list_repository_milestones` filters by `state=open|closed|all` (default `open`) and returns one bounded page with stable milestone ids and resource URIs. `get_repository_milestone` reads one milestone by `owner/repository@milestone/<id>`; the `milestone/` marker keeps the id from ever being read as an issue number. Both require `forgejo:issue:read`, leave Forgejo's repository ACLs authoritative, and never treat an empty page as proof that no milestone exists.
 
 Pull-request review submission requires `forgejo:pr:review` for `COMMENT`,
 `REQUEST_CHANGES`, and `APPROVED`. The deprecated `forgejo:pr:write` and

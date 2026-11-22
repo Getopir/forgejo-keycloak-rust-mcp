@@ -40,6 +40,8 @@ SEMANTIC_OVERLAY = {
     ("GET", "/repos/{owner}/{repo}/issues/{index}/comments"): "list_issue_comments",
     ("PATCH", "/repos/{owner}/{repo}/issues/{index}"): "update_issue_state",
     ("GET", "/repos/{owner}/{repo}/assignees"): "list_repository_assignees",
+    ("GET", "/repos/{owner}/{repo}/milestones"): "list_repository_milestones",
+    ("GET", "/repos/{owner}/{repo}/milestones/{id}"): "get_repository_milestone",
     ("GET", "/repos/{owner}/{repo}/pulls"): "list_pull_requests",
     ("POST", "/repos/{owner}/{repo}/pulls"): "create_pull_request",
     ("PATCH", "/repos/{owner}/{repo}/pulls/{index}"): "update_pull_request",

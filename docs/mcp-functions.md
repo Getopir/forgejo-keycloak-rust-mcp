@@ -238,6 +238,7 @@ Resource summaries include `resource_uri` values. Current forms are:
 - `forgejo://pull/{owner}/{repo}/{number}`
 - `forgejo://pull-review/{owner}/{repo}/{pull_number}/{review_id}`
 - `forgejo://release/{owner}/{repo}/{tag}`
+- `forgejo://milestone/{owner}/{repo}/{id}`
 - `forgejo://notification/{id}`
 - `forgejo://issue-comment/{owner}/{repo}/{issue_number}/{comment_id}`
 - `forgejo://wiki-page/{owner}/{repo}/{title}`
@@ -263,6 +264,8 @@ Resource summaries include `resource_uri` values. Current forms are:
 | `create_organization_team` | `forgejo:org:admin` | Write mutating | Yes | Creates one organization team with explicit unit permissions after independent exact-payload approval. |
 | `list_repository_issues` | `forgejo:issue:read` | Read private | No | Lists bounded issue summaries for `owner/repository`. |
 | `list_repository_assignees` | `forgejo:issue:read` | Read private | No | Lists at most 50 Forgejo logins that can be assigned to issues in `owner/repository`. |
+| `list_repository_milestones` | `forgejo:issue:read` | Read private | No | Lists one server-capped page of repository milestone summaries. `state` accepts `open`, `closed`, or `all` and defaults to `open`; an empty list is a real empty page. |
+| `get_repository_milestone` | `forgejo:issue:read` | Read private | No | Reads one repository milestone by its positive Forgejo milestone id from `owner/repository@milestone/<id>`. A missing or foreign milestone keeps Forgejo's `404`/`403`; an issue number is rejected before any request. |
 | `list_issue_comments` | `forgejo:issue:read` | Read private | No | Lists one bounded conversation page for an issue or pull request, with author, timestamps, and an explicit body-truncation marker. |
 | `create_issue` | `forgejo:issue:write` | Write additive | No | Creates a bounded Forgejo issue for `owner/repository`. |
 | `create_issue_comment` | `forgejo:issue:write` | Write additive | No | Creates an issue or pull-request conversation comment for `owner/repository#number` or `owner/repository#pull/<number>`. A pull request shares the issue index, so both spellings resolve to the same comment endpoint. |
@@ -541,6 +544,46 @@ Reviewer requests are a second Forgejo call after PR creation. If reviewer assig
 After execution, `result.pull_request` always contains a normalized PR object with `number`, `author`, `state`, `title`, and `url` or `html_url`. `author` is the Forgejo login of the pull-request author, or `null` when Forgejo did not return it; it is never inferred from a branch or title. Head/base `ref`, `sha`, `label`, `mergeable`, `merged`, and `merge_commit_sha` are included when Forgejo returns them. `result.readback` persists the authoritative PR number, head SHA, state, merged state, merge commit SHA, combined check state, branch-ref existence, and stale classification. If Forgejo returns a sparse create response, the gateway first reads the PR back by base/head and then falls back to matching open PRs by repo, head, base, and title. No successful response is returned without a PR number.
 
 Reviewer selection reports the class Forgejo actually returned. Forgejo answers a refused reviewer selection with `422 Unprocessable Entity` and the reason `Doer can't choose reviewer` (`ErrNotValidReviewRequest`); a `403` carrying the same reason text is accepted as a bounded compatibility branch. The gateway recognises exactly that status/message pair and returns a message naming the grant rule — and, for `request_reviewers`, the mapped principal — never the raw upstream body. Any other rejection keeps its own status and body. The inline reviewer request after `create_pull_request` uses the same predicate and reports the outcome in `reviewer_request_status` and `reviewer_request_error`; the created pull request is still returned.
+
+### Repository milestones
+
+`list_repository_milestones` and `get_repository_milestone` expose the two
+repository-scoped milestone read endpoints documented by the pinned `17.0.1`
+Swagger. Both require `forgejo:issue:read`; no write, lifecycle, or issue-link
+operation is added here.
+
+`list_repository_milestones` takes `owner/repository` (or
+`forgejo://repository/owner/repository`), an optional `state=open|closed|all`
+(default `open`), and the ordinary `limit`/`cursor` page controls. It returns
+one server-capped page with `items`, `limit`, and `next_cursor`. Each item
+carries `id`, `title`, `description`, `state`, `open_issues`, `closed_issues`,
+`due_on`, `created_at`, `updated_at`, `closed_at`, and a stable
+`resource_uri` of the form `forgejo://milestone/{owner}/{repo}/{id}`. A `null`
+field means Forgejo did not return it; values are never invented. An empty
+`items` array is a real empty page, not an error or a missing backend.
+
+`get_repository_milestone` takes
+`owner/repository@milestone/<id>` or
+`forgejo://milestone/owner/repository/<id>`. The `milestone/` marker is
+required, so a milestone id can never be read as an issue number or
+pull-request index. The id is the positive Forgejo milestone id returned by
+the list operation. A `404` from Forgejo stays a `404` (missing or invisible
+milestone); a `403` stays `403`. An invalid or non-positive id is rejected with
+`400` before any Forgejo request, and the gateway never infers a milestone from
+an empty list.
+
+Both reads use the mapped Forgejo identity and Forgejo repository ACLs, and
+the list response body is bounded at 512 KiB before parsing. The numeric
+`milestone` field already accepted by `create_issue` and `update_pull_request`
+is the same id returned by these tools.
+
+```json
+{"operation":"list_repository_milestones","target":"GetOpir/forgejo-keycloak-rust-mcp","state":"open","limit":25}
+```
+
+```json
+{"operation":"get_repository_milestone","target":"GetOpir/forgejo-keycloak-rust-mcp@milestone/7"}
+```
 
 ## Phase 3 Generated API Coverage
 

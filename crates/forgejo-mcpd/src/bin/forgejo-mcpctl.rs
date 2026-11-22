@@ -36,6 +36,8 @@ enum Command {
     DeleteRepository(ApprovalTargetArgs),
     RepositoryIssues(ListTargetArgs),
     RepositoryAssignees(TargetArgs),
+    RepositoryMilestones(ListTargetArgs),
+    RepositoryMilestone(TargetArgs),
     CreateIssue(CreateIssueArgs),
     IssueComment(CommentArgs),
     PullRequests(ListTargetArgs),
@@ -619,6 +621,16 @@ impl Command {
                 args.limit,
                 args.cursor,
             ),
+            Command::RepositoryMilestones(args) => list_request(
+                "list_repository_milestones",
+                Some(args.target),
+                args.state,
+                args.limit,
+                args.cursor,
+            ),
+            Command::RepositoryMilestone(args) => {
+                target_request("get_repository_milestone", args.target)
+            }
             Command::WikiPages(args) => list_request(
                 "list_wiki_pages",
                 Some(args.target),
@@ -991,6 +1003,41 @@ fn is_false(value: &bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn milestone_cli_maps_list_and_get_targets() {
+        let list = Cli::try_parse_from([
+            "forgejo-mcpctl",
+            "repository-milestones",
+            "example/project",
+            "--state",
+            "open",
+            "--limit",
+            "25",
+            "--cursor",
+            "2",
+        ])
+        .unwrap()
+        .command
+        .into_request();
+        assert_eq!(list.operation, "list_repository_milestones");
+        assert_eq!(list.target.as_deref(), Some("example/project"));
+        assert_eq!(list.state.as_deref(), Some("open"));
+        assert_eq!(list.limit, Some(25));
+        assert_eq!(list.cursor.as_deref(), Some("2"));
+
+        let get = Cli::try_parse_from([
+            "forgejo-mcpctl",
+            "repository-milestone",
+            "example/project@milestone/7",
+        ])
+        .unwrap()
+        .command
+        .into_request();
+        assert_eq!(get.operation, "get_repository_milestone");
+        assert_eq!(get.target.as_deref(), Some("example/project@milestone/7"));
+        assert!(get.state.is_none());
+    }
 
     #[test]
     fn failed_job_cli_requires_explicit_reset_and_encodes_selected_job_attempt() {

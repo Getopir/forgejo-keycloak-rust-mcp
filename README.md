@@ -27,6 +27,7 @@ Clean-room Rust MCP gateway for Forgejo with Keycloak identity and Forgejo ACL e
 | `4.10.0` | Stable Forgejo `16.0.x` and `17.0.x` from `17.0.1`; adds the governed pull-request branch update |
 | `4.11.0` | Same compatibility line; adds the dedicated `forgejo:pr:review` scope and exact-head review submission |
 | `4.12.0` | Same compatibility line; adds governed per-pull-request merge reservations |
+| `4.13.0` | Same compatibility line; adds governed repository-milestone reads |
 
 Version `4.3.0` adds bounded action-run artifact metadata and an authenticated gateway download stream that never exposes the mapped Forgejo credential or artifact bytes through MCP. Version `4.0.0` makes final MCP `2026-07-28` the primary stateless protocol,
 adds `server/discover` and Streamable HTTP metadata validation, and retains the
@@ -61,6 +62,7 @@ This project does not copy or translate GPL implementation code from other Forge
 - Implemented: generated Forgejo API classification coverage pinned to the public Forgejo `17.0.1` Swagger document, with the `16.0.0` pin retained.
 - Shipped: bounded `get_branch_status` readback for one typed branch target and at most 50 commit-status summaries.
 - Shipped: bounded paginated `list_repository_branches` readback for repository branch cleanup and inventory.
+- Shipped: bounded `list_repository_milestones` and `get_repository_milestone` readback by Forgejo milestone id; the `milestone/` target marker keeps ids distinct from issue numbers.
 - Shipped: bounded `create_branch` execution from one named existing branch without exposing Forgejo credentials.
 - Remaining: arbitrary generated endpoint forwarding, unrelated administrator
   APIs, action-run deletion, release deletion/replacement, and release asset

@@ -426,6 +426,16 @@ pub struct NumberedTarget {
     pub number: u64,
 }
 
+/// One repository milestone, addressed by its Forgejo milestone id.
+///
+/// The accepted spellings always carry the `milestone/` marker so a milestone
+/// id can never be parsed as an issue number or a pull-request index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MilestoneTarget {
+    pub repository: RepositoryTarget,
+    pub id: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PageRequest {
     pub page: u32,
@@ -618,6 +628,43 @@ pub struct IssueSummary {
     pub updated_at: Option<String>,
     pub assignees: Vec<String>,
     pub is_pull_request: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MilestoneSummary {
+    pub resource_uri: String,
+    pub id: i64,
+    pub title: String,
+    pub description: Option<String>,
+    pub state: Option<String>,
+    pub open_issues: Option<u64>,
+    pub closed_issues: Option<u64>,
+    pub due_on: Option<String>,
+    pub created_at: Option<String>,
+    pub updated_at: Option<String>,
+    pub closed_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ForgejoMilestone {
+    id: i64,
+    title: String,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    open_issues: Option<u64>,
+    #[serde(default)]
+    closed_issues: Option<u64>,
+    #[serde(default)]
+    due_on: Option<String>,
+    #[serde(default)]
+    created_at: Option<String>,
+    #[serde(default)]
+    updated_at: Option<String>,
+    #[serde(default)]
+    closed_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -1672,6 +1719,12 @@ pub enum ForgejoError {
     )]
     InvalidNumberedTarget,
     #[error(
+        "milestone target must be owner/repository@milestone/<id> or forgejo://milestone/owner/repository/<id>; the id is a positive Forgejo milestone id, not an issue number"
+    )]
+    InvalidMilestoneTarget,
+    #[error("milestone state must be open, closed, or all")]
+    InvalidMilestoneState,
+    #[error(
         "branch target must be owner/repository@branch or forgejo://branch/owner/repository/branch"
     )]
     InvalidBranchTarget,
@@ -1913,6 +1966,7 @@ impl ForgejoClient {
     pub const MAX_FILE_RESPONSE_BYTES: usize = 1536 * 1024;
     pub const MAX_ASSIGNEE_RESPONSE_BYTES: usize = 256 * 1024;
     pub const MAX_ASSIGNEES: usize = 50;
+    pub const MAX_MILESTONE_RESPONSE_BYTES: usize = 512 * 1024;
     /// Maximum rolling parse window retained while successful repository-file
     /// write responses are streamed. Forgejo may echo the complete base64 file
     /// before the compact `commit` object, so total response size must not be
@@ -2662,6 +2716,75 @@ impl ForgejoClient {
                     .collect(),
                 page,
             ),
+            status,
+        ))
+    }
+
+    /// List one bounded page of repository milestones.
+    ///
+    /// `state` is normalized to the documented `open`, `closed`, or `all`
+    /// filter; an unsupported value is rejected before any Forgejo request. An
+    /// empty upstream list is a real empty page, never an invented error.
+    pub async fn list_milestones(
+        &self,
+        token: &str,
+        target: &RepositoryTarget,
+        state: Option<&str>,
+        page: PageRequest,
+    ) -> Result<(Page<MilestoneSummary>, u16), ForgejoError> {
+        let state = normalize_milestone_state(state)?;
+        let url = format!(
+            "{}/api/v1/repos/{}/{}/milestones",
+            self.base_url, target.owner, target.repo
+        );
+        let mut query = page.query();
+        query.push(("state", state.to_string()));
+        let (items, status) = self
+            .get_json_bounded::<Vec<ForgejoMilestone>>(
+                token,
+                url,
+                &query,
+                Self::MAX_MILESTONE_RESPONSE_BYTES,
+            )
+            .await?;
+        Ok((
+            Page::new(
+                items
+                    .into_iter()
+                    .map(|milestone| {
+                        let resource_uri = format!(
+                            "forgejo://milestone/{}/{}/{}",
+                            target.owner, target.repo, milestone.id
+                        );
+                        MilestoneSummary::from_forgejo(milestone, resource_uri)
+                    })
+                    .collect(),
+                page,
+            ),
+            status,
+        ))
+    }
+
+    /// Read one repository milestone by its positive Forgejo milestone id.
+    pub async fn repository_milestone(
+        &self,
+        token: &str,
+        target: &MilestoneTarget,
+    ) -> Result<(MilestoneSummary, u16), ForgejoError> {
+        let url = format!(
+            "{}/api/v1/repos/{}/{}/milestones/{}",
+            self.base_url, target.repository.owner, target.repository.repo, target.id
+        );
+        let (milestone, status) = self
+            .get_json_bounded::<ForgejoMilestone>(
+                token,
+                url,
+                &[],
+                Self::MAX_MILESTONE_RESPONSE_BYTES,
+            )
+            .await?;
+        Ok((
+            MilestoneSummary::from_forgejo(milestone, target.resource_uri()),
             status,
         ))
     }
@@ -6060,6 +6183,60 @@ impl NumberedTarget {
     }
 }
 
+impl MilestoneTarget {
+    pub fn parse(value: &str) -> Result<Self, ForgejoError> {
+        let value = value.trim();
+        if let Some(rest) = value.strip_prefix("forgejo://milestone/") {
+            let mut parts = rest.split('/');
+            let owner = parts.next().unwrap_or_default().trim();
+            let repo = parts.next().unwrap_or_default().trim();
+            let id = parts.next().unwrap_or_default().trim();
+            if owner.is_empty() || repo.is_empty() || id.is_empty() || parts.next().is_some() {
+                return Err(ForgejoError::InvalidMilestoneTarget);
+            }
+            return Ok(Self {
+                repository: RepositoryTarget::parse(&format!("{owner}/{repo}"))?,
+                id: parse_positive_milestone_id(id)?,
+            });
+        }
+        let Some((repository, milestone)) = value.rsplit_once('@') else {
+            return Err(ForgejoError::InvalidMilestoneTarget);
+        };
+        let Some(id) = milestone.strip_prefix("milestone/") else {
+            return Err(ForgejoError::InvalidMilestoneTarget);
+        };
+        Ok(Self {
+            repository: RepositoryTarget::parse(repository)?,
+            id: parse_positive_milestone_id(id)?,
+        })
+    }
+
+    pub fn resource_uri(&self) -> String {
+        format!(
+            "forgejo://milestone/{}/{}/{}",
+            self.repository.owner, self.repository.repo, self.id
+        )
+    }
+}
+
+impl MilestoneSummary {
+    fn from_forgejo(value: ForgejoMilestone, resource_uri: String) -> Self {
+        Self {
+            resource_uri,
+            id: value.id,
+            title: value.title,
+            description: value.description.filter(|text| !text.trim().is_empty()),
+            state: value.state,
+            open_issues: value.open_issues,
+            closed_issues: value.closed_issues,
+            due_on: value.due_on,
+            created_at: value.created_at,
+            updated_at: value.updated_at,
+            closed_at: value.closed_at,
+        }
+    }
+}
+
 impl PageRequest {
     pub fn from_cursor(
         cursor: Option<&str>,
@@ -6645,6 +6822,29 @@ fn parse_positive_number(value: &str) -> Result<u64, ForgejoError> {
     Ok(number)
 }
 
+fn parse_positive_milestone_id(value: &str) -> Result<u64, ForgejoError> {
+    let id = value
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| ForgejoError::InvalidMilestoneTarget)?;
+    if id == 0 {
+        return Err(ForgejoError::InvalidMilestoneTarget);
+    }
+    Ok(id)
+}
+
+fn normalize_milestone_state(state: Option<&str>) -> Result<&'static str, ForgejoError> {
+    let Some(state) = state else {
+        return Ok("open");
+    };
+    match state.trim().to_ascii_lowercase().as_str() {
+        "open" => Ok("open"),
+        "closed" => Ok("closed"),
+        "all" => Ok("all"),
+        _ => Err(ForgejoError::InvalidMilestoneState),
+    }
+}
+
 fn parse_positive_page(value: &str) -> Result<u32, ForgejoError> {
     let page = value
         .trim()
@@ -7051,6 +7251,79 @@ impl IssueCommentSummary {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn milestone_targets_use_a_marker_and_never_an_issue_number() {
+        let target = MilestoneTarget::parse("Rawholding/example@milestone/7").unwrap();
+        assert_eq!(target.repository.owner, "Rawholding");
+        assert_eq!(target.repository.repo, "example");
+        assert_eq!(target.id, 7);
+        assert_eq!(
+            target.resource_uri(),
+            "forgejo://milestone/Rawholding/example/7"
+        );
+
+        let uri = MilestoneTarget::parse("forgejo://milestone/Rawholding/example/7").unwrap();
+        assert_eq!(uri, target);
+
+        for invalid in [
+            "Rawholding/example#7",
+            "Rawholding/example",
+            "Rawholding/example@7",
+            "Rawholding/example@milestone/0",
+            "Rawholding/example@milestone/seven",
+            "Rawholding/example@milestone/7/8",
+            "forgejo://milestone/Rawholding/example",
+            "forgejo://milestone//example/7",
+        ] {
+            assert!(
+                MilestoneTarget::parse(invalid).is_err(),
+                "{invalid} must not parse as a milestone target"
+            );
+        }
+    }
+
+    #[test]
+    fn milestone_state_defaults_open_and_rejects_unknown_values() {
+        assert_eq!(normalize_milestone_state(None).unwrap(), "open");
+        assert_eq!(normalize_milestone_state(Some("OPEN")).unwrap(), "open");
+        assert_eq!(normalize_milestone_state(Some("closed")).unwrap(), "closed");
+        assert_eq!(normalize_milestone_state(Some("all")).unwrap(), "all");
+        for invalid in ["", "opened", "open,closed", "0"] {
+            assert!(
+                normalize_milestone_state(Some(invalid)).is_err(),
+                "{invalid} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn milestone_summary_returns_stable_identity_and_optional_fields() {
+        let target = MilestoneTarget::parse("Rawholding/example@milestone/7").unwrap();
+        let summary = MilestoneSummary::from_forgejo(
+            ForgejoMilestone {
+                id: 7,
+                title: "Research ↔ Plan".to_string(),
+                description: Some("   ".to_string()),
+                state: Some("open".to_string()),
+                open_issues: Some(3),
+                closed_issues: Some(1),
+                due_on: Some("2027-01-14T00:00:00Z".to_string()),
+                created_at: Some("2026-11-21T10:00:00Z".to_string()),
+                updated_at: Some("2026-11-21T10:00:00Z".to_string()),
+                closed_at: None,
+            },
+            target.resource_uri(),
+        );
+        assert_eq!(summary.id, 7);
+        assert_eq!(summary.state.as_deref(), Some("open"));
+        assert_eq!(summary.description, None);
+        assert_eq!(summary.closed_at, None);
+        assert_eq!(
+            summary.resource_uri,
+            "forgejo://milestone/Rawholding/example/7"
+        );
+    }
 
     #[test]
     fn runner_targets_distinguish_repository_organization_and_admin() {
