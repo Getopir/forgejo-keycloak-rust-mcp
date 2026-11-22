@@ -4887,10 +4887,6 @@ async fn operation_receipt_response(
     if !state.operation_receipts.enabled() {
         return receipt_error_response(request_id, ReceiptError::NotConfigured);
     }
-    let access = match forgejo_access(&state, &principal, request_id) {
-        Ok(access) => access,
-        Err(response) => return response,
-    };
     let receipt_principal = receipt_principal(&principal);
     let resource = receipt_target(&target);
     let record = match state.operation_receipts.get_bound(
@@ -4914,11 +4910,16 @@ async fn operation_receipt_response(
         }
     };
     let (record, reconciled) = match record.status {
-        ReceiptStatus::Dispatched | ReceiptStatus::Unknown => match access
-            .forgejo
-            .pull_request_readback(&access.token, &target)
-            .await
-        {
+        ReceiptStatus::Dispatched | ReceiptStatus::Unknown => {
+            let access = match forgejo_access(&state, &principal, request_id) {
+                Ok(access) => access,
+                Err(response) => return response,
+            };
+            match access
+                .forgejo
+                .pull_request_readback(&access.token, &target)
+                .await
+            {
             Ok((readback, _)) if readback.merged == Some(true) => {
                 match state.operation_receipts.record_success(
                     &record.operation_id,
@@ -4961,7 +4962,8 @@ async fn operation_receipt_response(
                 }
             },
             Err(_) => (record, false),
-        },
+            }
+        }
         _ => (record, false),
     };
     audit_decision(
@@ -4980,9 +4982,14 @@ async fn operation_receipt_response(
             subject: principal.subject,
             oauth_client: principal.oauth_client,
             preferred_username: principal.preferred_username,
-            forgejo_login: Some(access.mapping.forgejo_login.clone()),
-            forgejo_user_id: access.mapping.forgejo_user_id,
-            trusted_delegation_headers: state.trusted_headers.delegated_headers(&access.mapping),
+            forgejo_login: mapping
+                .as_ref()
+                .map(|mapping| mapping.forgejo_login.clone()),
+            forgejo_user_id: mapping.as_ref().and_then(|mapping| mapping.forgejo_user_id),
+            trusted_delegation_headers: mapping
+                .as_ref()
+                .map(|mapping| state.trusted_headers.delegated_headers(mapping))
+                .unwrap_or_default(),
             operation: body.operation.clone(),
             allowed: true,
             reason: if record.status.is_terminal() {
