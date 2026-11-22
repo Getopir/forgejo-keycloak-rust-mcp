@@ -78,6 +78,8 @@ The endpoint validates the token and evaluates policy for these registered opera
 - `list_releases`
 - `list_notifications`
 - `list_wiki_pages`
+- `list_webhooks`
+- `get_webhook`
 - `get_wiki_page`
 - `create_wiki_page`
 - `update_wiki_page`
@@ -153,6 +155,7 @@ Phase 2 baseline tools:
 - `delete_action_runner`: deletes one exact `runner_id`/`expected_uuid` registration after different-principal exact-payload approval. An absent registration is idempotent success and a uuid mismatch is refused.
 - `list_releases`: bounded release summaries.
 - `list_notifications`: bounded notification summaries for the mapped Forgejo principal.
+- `list_webhooks` / `get_webhook`: repository (`owner/repository`) or organization (bare name) hook reads under the dedicated `forgejo:webhook:read` scope. Every item is rebuilt from the closed allowlist (`id`, `resource_uri`, `type`, `url`, `content_type`, `events`, `active`, `branch_filter`, timestamps); `config`, secrets, authorization headers, metadata, and unknown keys never leave the gateway. Webhook writes and `test_webhook` remain disabled.
 - `list_wiki_pages`: bounded wiki page metadata for `owner/repository`.
 - `get_wiki_page`: bounded wiki page metadata for `owner/repository`; pass the page name in `query`.
 - `create_wiki_page`: mapped-identity wiki page creation with `title`, `content_base64`, and optional `message`.

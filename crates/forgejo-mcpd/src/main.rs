@@ -20,8 +20,8 @@ use forgejo::{
     REVIEWER_SELECTION_RULE, RepositoryFileTarget, RepositoryFileWriteOptions, RepositoryMetadata,
     RepositoryTarget, RequestReviewersOptions, RunnerScopeTarget, UpdateBranchProtectionOptions,
     UpdateIssueStateOptions, UpdatePullRequestBranchOptions, UpdatePullRequestOptions,
-    UpdateRepositoryOptions, UploadReleaseAssetOptions, WikiPageOptions,
-    blocking_required_contexts_for_checks,
+    UpdateRepositoryOptions, UploadReleaseAssetOptions, WebhookHookOptions, WebhookTarget,
+    WikiPageOptions, blocking_required_contexts_for_checks,
 };
 use identity::JwtValidator;
 use policy::OperationRegistry;
@@ -1240,6 +1240,13 @@ fn structured_body_schema(operation: &str) -> Option<serde_json::Value> {
             }),
             &["runner_id", "expected_uuid"],
         )),
+        "get_webhook" => Some(body_object_schema(
+            serde_json::json!({
+                "hook_id": {"type": "integer", "minimum": 1,
+                    "description": "Positive hook id from list_webhooks for the same target."}
+            }),
+            &["hook_id"],
+        )),
         "dispatch_workflow" => Some(body_object_schema(
             serde_json::json!({
                 "workflow": {"type":"string","description":"Workflow filename without a directory, ending in .yml or .yaml.","maxLength":255,"pattern":"^[A-Za-z0-9_-][A-Za-z0-9_.-]*[.]ya?ml$"},
@@ -1494,6 +1501,8 @@ fn mcp_operation_input_schema(operation: &str) -> serde_json::Value {
         "create_release",
         "upload_release_asset",
         "merge_pull_request",
+        "list_webhooks",
+        "get_webhook",
     ];
     if target_operations.contains(&operation) {
         let description = match operation {
@@ -1514,6 +1523,9 @@ fn mcp_operation_input_schema(operation: &str) -> serde_json::Value {
             | "get_action_runner_registration_token"
             | "delete_action_runner" => {
                 "owner/repository or forgejo://repository/owner/repository for repository scope, a bare organization name or forgejo://organization/<name> for organization scope, or forgejo://admin for instance-wide scope. A bare name is never admin."
+            }
+            "list_webhooks" | "get_webhook" => {
+                "owner/repository or forgejo://repository/owner/repository for repository hooks; a bare organization name or forgejo://organization/<name> for organization hooks. A bare name is never a repository."
             }
             _ => "Typed Forgejo target for this operation.",
         };
@@ -1611,6 +1623,7 @@ fn mcp_operation_input_schema(operation: &str) -> serde_json::Value {
         "list_action_run_artifacts",
         "list_notifications",
         "list_wiki_pages",
+        "list_webhooks",
     ];
     if paged.contains(&operation) {
         add(
@@ -2465,6 +2478,9 @@ async fn execute_mcp_operation_for_principal(
             }
             "get_wiki_page" => {
                 return get_wiki_page_response(request_id, state, principal, body, decision).await;
+            }
+            "list_webhooks" | "get_webhook" => {
+                return webhook_read_response(request_id, state, principal, body, decision).await;
             }
             _ => {}
         }
@@ -6694,6 +6710,187 @@ async fn phase2_list_response(
         .into_response()
 }
 
+fn webhook_read_request_error(body: &McpProbeRequest) -> Option<&'static str> {
+    if body.operation == "list_webhooks" {
+        (body.requested_operation.is_some()
+            || body.query.is_some()
+            || body.state.is_some()
+            || body.commit_id.is_some()
+            || body.body.is_some()
+            || body.approval_id.is_some()
+            || body.takeover_reason.is_some()
+            || body.dry_run
+            || !body.unknown_fields.is_empty())
+        .then_some("list_webhooks accepts only operation, target, limit, and cursor")
+    } else {
+        (body.requested_operation.is_some()
+            || body.query.is_some()
+            || body.limit.is_some()
+            || body.cursor.is_some()
+            || body.state.is_some()
+            || body.commit_id.is_some()
+            || body.approval_id.is_some()
+            || body.takeover_reason.is_some()
+            || body.dry_run
+            || !body.unknown_fields.is_empty())
+        .then_some("get_webhook accepts only operation, target, and a hook_id body")
+    }
+}
+
+/// Read one bounded page or one hook. Both branches rebuild the response from
+/// the closed allowlist and use a bounded error that never forwards the
+/// secret-bearing upstream hook document.
+async fn webhook_read_response(
+    request_id: Uuid,
+    state: AppState,
+    principal: identity::Principal,
+    body: McpProbeRequest,
+    decision: policy::PolicyDecision,
+) -> Response {
+    let mapping = state
+        .principal_mapper
+        .as_ref()
+        .and_then(|mapper| mapper.resolve(&principal).ok());
+    let record_decision =
+        |mapping: Option<&PrincipalMapping>, body: &McpProbeRequest, verdict, upstream| {
+            (state.action_audit_recorder)(&decision_audit_event(
+                request_id, &principal, mapping, body, &decision, verdict, upstream,
+            ));
+        };
+    if let Some(message) = webhook_read_request_error(&body) {
+        record_decision(mapping, &body, AuditDecision::Deny, None);
+        return error_response(StatusCode::BAD_REQUEST, request_id, message);
+    }
+    let target = match body
+        .target
+        .as_deref()
+        .ok_or(ForgejoError::InvalidWebhookTarget)
+        .and_then(WebhookTarget::parse)
+    {
+        Ok(target) => target,
+        Err(err) => {
+            record_decision(mapping, &body, AuditDecision::Deny, None);
+            return error_response(StatusCode::BAD_REQUEST, request_id, &err.to_string());
+        }
+    };
+    let page =
+        match PageRequest::from_cursor(body.cursor.as_deref(), body.limit, state.max_page_limit) {
+            Ok(page) => page,
+            Err(err) => {
+                record_decision(mapping, &body, AuditDecision::Deny, None);
+                return error_response(StatusCode::BAD_REQUEST, request_id, &err.to_string());
+            }
+        };
+    let hook_options = if body.operation == "get_webhook" {
+        match WebhookHookOptions::from_body(body.body.as_deref()) {
+            Ok(options) => Some(options),
+            Err(err) => {
+                record_decision(mapping, &body, AuditDecision::Deny, None);
+                return error_response(StatusCode::BAD_REQUEST, request_id, &err.to_string());
+            }
+        }
+    } else {
+        None
+    };
+    let access = match forgejo_access(&state, &principal, request_id) {
+        Ok(access) => access,
+        Err(response) => return response,
+    };
+    let (result, status) = match body.operation.as_str() {
+        "list_webhooks" => {
+            match access
+                .forgejo
+                .list_webhooks(&access.token, &target, page)
+                .await
+            {
+                Ok((page, status)) => (serde_json::to_value(&page).unwrap_or_default(), status),
+                Err(err) => {
+                    record_decision(
+                        Some(&access.mapping),
+                        &body,
+                        AuditDecision::DownstreamFailure,
+                        None,
+                    );
+                    return webhook_error_response(request_id, "Forgejo webhook list failed", err);
+                }
+            }
+        }
+        "get_webhook" => {
+            let hook_id = hook_options
+                .as_ref()
+                .map(|options| options.hook_id)
+                .unwrap_or(0);
+            match access
+                .forgejo
+                .get_webhook(&access.token, &target, hook_id)
+                .await
+            {
+                Ok((hook, status)) => (serde_json::to_value(&hook).unwrap_or_default(), status),
+                Err(err) => {
+                    record_decision(
+                        Some(&access.mapping),
+                        &body,
+                        AuditDecision::DownstreamFailure,
+                        None,
+                    );
+                    return webhook_error_response(request_id, "Forgejo webhook read failed", err);
+                }
+            }
+        }
+        _ => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                request_id,
+                "operation is not a webhook read",
+            );
+        }
+    };
+    record_decision(
+        Some(&access.mapping),
+        &body,
+        AuditDecision::Allow,
+        Some(status),
+    );
+    let next_cursor = result
+        .get("next_cursor")
+        .and_then(|value| value.as_str())
+        .map(ToString::to_string);
+    let (limit, reason) = if body.operation == "list_webhooks" {
+        (
+            Some(page.limit),
+            "required scope present and redacted Forgejo webhook list returned",
+        )
+    } else {
+        (
+            None,
+            "required scope present and redacted Forgejo webhook returned",
+        )
+    };
+    (
+        StatusCode::OK,
+        Json(McpResponse {
+            request_id,
+            subject: principal.subject,
+            oauth_client: principal.oauth_client,
+            preferred_username: principal.preferred_username,
+            forgejo_login: Some(access.mapping.forgejo_login.clone()),
+            forgejo_user_id: access.mapping.forgejo_user_id,
+            trusted_delegation_headers: state.trusted_headers.delegated_headers(&access.mapping),
+            operation: body.operation,
+            allowed: true,
+            reason: reason.to_string(),
+            required_scope: decision.required_scope.to_string(),
+            approval_required: decision.approval_required,
+            target: body.target,
+            repository: None,
+            result: Some(result),
+            limit,
+            next_cursor,
+        }),
+    )
+        .into_response()
+}
+
 async fn action_diagnostic_response(
     request_id: Uuid,
     state: AppState,
@@ -8344,6 +8541,36 @@ fn log_gateway_readback(
             .and_then(|value| value.as_bool()),
         "mcp gateway readback"
     );
+}
+
+/// Webhook failures keep the upstream status class but never forward the
+/// downstream body. The hook document can carry `config.secret`,
+/// `config.authorization_header`, and `metadata`, so no raw body reaches an
+/// MCP error, the audit record, or the log.
+fn webhook_error_response(
+    request_id: Uuid,
+    prefix: &str,
+    err: ForgejoError,
+) -> axum::response::Response {
+    match err {
+        ForgejoError::WebhookUpstream { status } => {
+            let status = StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+            error_response(
+                status,
+                request_id,
+                &format!("{prefix}: Forgejo rejected the webhook read"),
+            )
+        }
+        ForgejoError::Api { status, .. } => {
+            let status = StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+            error_response(status, request_id, &format!("{prefix}: upstream failure"))
+        }
+        err => error_response(
+            StatusCode::BAD_GATEWAY,
+            request_id,
+            &format!("{prefix}: {err}"),
+        ),
+    }
 }
 
 fn forgejo_error_response(
@@ -11051,6 +11278,363 @@ mod tests {
                 {"required": ["content_sha256"]}
             ])
         );
+    }
+
+    #[test]
+    fn webhook_reads_require_the_dedicated_scope_and_publish_typed_schemas() {
+        let webhook_scopes = BTreeSet::from([policy::WEBHOOK_READ_SCOPE.to_string()]);
+        let tools = mcp_tool_descriptors(&OperationRegistry::current(), &webhook_scopes);
+        let names = tools
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect::<BTreeSet<_>>();
+        assert!(names.contains("list_webhooks"));
+        assert!(names.contains("get_webhook"));
+        assert!(!names.contains("create_webhook"));
+        assert!(!names.contains("update_webhook"));
+        assert!(!names.contains("delete_webhook"));
+        assert!(!names.contains("test_webhook"));
+
+        for name in ["list_webhooks", "get_webhook"] {
+            let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
+            assert_eq!(
+                tool["_meta"]["forgejo/requiredScope"],
+                policy::WEBHOOK_READ_SCOPE
+            );
+            assert_eq!(tool["_meta"]["forgejo/risk"], "secret");
+            assert_eq!(tool["_meta"]["forgejo/approvalRequired"], false);
+        }
+
+        let list = tools
+            .iter()
+            .find(|tool| tool["name"] == "list_webhooks")
+            .unwrap()["inputSchema"]
+            .clone();
+        assert_eq!(list["required"], serde_json::json!(["target"]));
+        assert_eq!(list["properties"]["limit"]["minimum"], 1);
+        assert_eq!(list["properties"]["cursor"]["type"], "string");
+        assert!(list["properties"].get("body").is_none());
+
+        let get = tools
+            .iter()
+            .find(|tool| tool["name"] == "get_webhook")
+            .unwrap()["inputSchema"]
+            .clone();
+        assert_eq!(get["required"], serde_json::json!(["target", "body"]));
+        assert_eq!(
+            get["properties"]["body"]["required"],
+            serde_json::json!(["hook_id"])
+        );
+        assert_eq!(get["properties"]["body"]["additionalProperties"], false);
+        assert_eq!(
+            get["properties"]["body"]["properties"]["hook_id"]["minimum"],
+            1
+        );
+
+        let repo_scopes = BTreeSet::from([
+            "forgejo:repo:read".to_string(),
+            "forgejo:repo:write".to_string(),
+            "forgejo:org:admin".to_string(),
+        ]);
+        let repo_tools = mcp_tool_descriptors(&OperationRegistry::current(), &repo_scopes);
+        assert!(
+            !repo_tools
+                .iter()
+                .any(|tool| tool["name"] == "list_webhooks" || tool["name"] == "get_webhook")
+        );
+    }
+
+    #[test]
+    fn webhook_read_requests_reject_fields_outside_the_reviewed_surface() {
+        let request =
+            |value: serde_json::Value| serde_json::from_value::<McpProbeRequest>(value).unwrap();
+        assert_eq!(
+            super::webhook_read_request_error(&request(serde_json::json!({
+                "operation": "list_webhooks",
+                "target": "Rawholding/example",
+                "limit": 10,
+                "cursor": "2"
+            }))),
+            None
+        );
+        for (operation, extra) in [
+            ("list_webhooks", serde_json::json!({"body": {"hook_id": 1}})),
+            ("list_webhooks", serde_json::json!({"approval_id": "x"})),
+            ("list_webhooks", serde_json::json!({"dry_run": true})),
+            ("list_webhooks", serde_json::json!({"state": "open"})),
+            ("list_webhooks", serde_json::json!({"query": "x"})),
+            ("list_webhooks", serde_json::json!({"commit_id": "abc"})),
+            ("list_webhooks", serde_json::json!({"takeover_reason": "x"})),
+            ("list_webhooks", serde_json::json!({"surprise": true})),
+            ("get_webhook", serde_json::json!({"limit": 1})),
+            ("get_webhook", serde_json::json!({"cursor": "2"})),
+            ("get_webhook", serde_json::json!({"approval_id": "x"})),
+            ("get_webhook", serde_json::json!({"dry_run": true})),
+            ("get_webhook", serde_json::json!({"surprise": true})),
+        ] {
+            let mut value = serde_json::json!({
+                "operation": operation,
+                "target": "Rawholding/example"
+            });
+            for (key, field) in extra.as_object().unwrap() {
+                value[key] = field.clone();
+            }
+            assert!(
+                super::webhook_read_request_error(&request(value)).is_some(),
+                "{operation} must reject {extra}"
+            );
+        }
+    }
+
+    fn secret_bearing_webhook_fixture() -> String {
+        serde_json::json!([{
+            "id": 17,
+            "type": "forgejo",
+            "events": ["push"],
+            "active": true,
+            "branch_filter": "main",
+            "created_at": "2026-11-22T00:00:00Z",
+            "updated_at": "2026-11-22T00:00:01Z",
+            "config": {
+                "url": "https://hooks.example.net/forgejo",
+                "content_type": "json",
+                "secret": "hook-secret-value",
+                "authorization_header": "Bearer config-secret-header",
+                "unknown_key": "unknown-config-value"
+            },
+            "authorization_header": "Bearer top-level-secret-header",
+            "metadata": {"token": "metadata-secret-value"},
+            "surprise": "unknown-top-level-value"
+        }])
+        .to_string()
+    }
+
+    fn webhook_forbidden_values() -> [&'static str; 8] {
+        [
+            "hook-secret-value",
+            "config-secret-header",
+            "top-level-secret-header",
+            "metadata-secret-value",
+            "unknown-config-value",
+            "unknown-top-level-value",
+            "\"config\"",
+            "authorization_header",
+        ]
+    }
+
+    #[derive(Clone)]
+    struct LogCapture(Arc<Mutex<Vec<u8>>>);
+
+    struct LogWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogWriter {
+        fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buffer);
+            Ok(buffer.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogCapture {
+        type Writer = LogWriter;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            LogWriter(Arc::clone(&self.0))
+        }
+    }
+
+    /// One process-wide capture buffer. A scoped thread-local subscriber is not
+    /// reliable here: libtest runs the other tests in parallel and earlier
+    /// callsites can permanently cache `Interest::never`, so the captured log
+    /// would depend on test order. The global default is set once and only adds
+    /// a bounded in-memory writer to the test process.
+    fn webhook_log_capture() -> Arc<Mutex<Vec<u8>>> {
+        static CAPTURE: std::sync::OnceLock<Arc<Mutex<Vec<u8>>>> = std::sync::OnceLock::new();
+        CAPTURE
+            .get_or_init(|| {
+                let buffer = Arc::new(Mutex::new(Vec::new()));
+                let subscriber = tracing_subscriber::fmt()
+                    .with_writer(LogCapture(Arc::clone(&buffer)))
+                    .with_ansi(false)
+                    .finish();
+                let _ = tracing::subscriber::set_global_default(subscriber);
+                buffer
+            })
+            .clone()
+    }
+
+    #[tokio::test]
+    async fn webhook_list_response_and_audit_log_never_expose_hook_secrets() {
+        let captured = webhook_log_capture();
+        captured.lock().unwrap().clear();
+        let (status, bytes, requests, events, audit_text) = ActionDispatcherFixture::with_scope(
+            vec![(200, "application/json", secret_bearing_webhook_fixture())],
+            8192,
+            policy::WEBHOOK_READ_SCOPE,
+        )
+        .call_arguments(
+            "list_webhooks",
+            serde_json::json!({"target": "Rawholding/example", "limit": 25}),
+            false,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let response: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let item = &response["result"]["items"][0];
+        assert_eq!(item["id"], 17);
+        assert_eq!(
+            item["resource_uri"],
+            "forgejo://repository-webhook/Rawholding/example/17"
+        );
+        assert_eq!(item["url"], "https://hooks.example.net/forgejo");
+        assert_eq!(item["content_type"], "json");
+        assert_eq!(item["events"], serde_json::json!(["push"]));
+        assert_eq!(item["active"], true);
+        assert_eq!(item["branch_filter"], "main");
+        assert!(item.get("config").is_none());
+        assert!(item.get("authorization_header").is_none());
+        assert!(item.get("metadata").is_none());
+        assert_eq!(
+            response["next_cursor"],
+            serde_json::Value::Null,
+            "a short page must not advertise another cursor"
+        );
+
+        let response_text = String::from_utf8_lossy(&bytes);
+        let audit_log = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+        // The capture is process-wide, so only the lines naming this operation
+        // are evidence for this request. Other tests never log hook configs.
+        let webhook_log = audit_log
+            .lines()
+            .filter(|line| line.contains("list_webhooks"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].decision, audit::AuditDecision::Allow);
+        assert!(
+            audit_text.contains("\"tool\":\"list_webhooks\""),
+            "the audit record is missing: {audit_text}"
+        );
+        assert!(
+            audit_text.contains("\"decision\":\"allow\""),
+            "the audit record is not an allow decision: {audit_text}"
+        );
+        assert!(
+            webhook_log.contains("mcp gateway request"),
+            "the application log was not captured: {audit_log}"
+        );
+        for forbidden in webhook_forbidden_values() {
+            assert!(
+                !response_text.contains(forbidden),
+                "{forbidden:?} leaked into the MCP response"
+            );
+            assert!(
+                !audit_text.contains(forbidden),
+                "{forbidden:?} leaked into the audit record"
+            );
+            assert!(
+                !webhook_log.contains(forbidden),
+                "{forbidden:?} leaked into the application log"
+            );
+        }
+        assert_eq!(
+            requests,
+            vec![(
+                "GET /api/v1/repos/Rawholding/example/hooks?page=1&limit=25 HTTP/1.1".to_string(),
+                true
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn webhook_read_failures_keep_the_status_and_hide_the_upstream_body() {
+        let upstream_body = serde_json::json!({
+            "message": "upstream rejected",
+            "config": {"secret": "hook-secret-value"},
+            "authorization_header": "Bearer top-level-secret-header"
+        })
+        .to_string();
+        let (status, bytes, requests, events, audit_text) = ActionDispatcherFixture::with_scope(
+            vec![(403, "application/json", upstream_body)],
+            8192,
+            policy::WEBHOOK_READ_SCOPE,
+        )
+        .call_arguments(
+            "get_webhook",
+            serde_json::json!({
+                "target": "Rawholding/example",
+                "body": {"hook_id": 17}
+            }),
+            false,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let response_text = String::from_utf8_lossy(&bytes);
+        assert!(!response_text.contains("hook-secret-value"));
+        assert!(!response_text.contains("top-level-secret-header"));
+        assert!(!audit_text.contains("hook-secret-value"));
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].decision, audit::AuditDecision::DownstreamFailure);
+        assert_eq!(
+            requests,
+            vec![(
+                "GET /api/v1/repos/Rawholding/example/hooks/17 HTTP/1.1".to_string(),
+                true
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn webhook_read_validation_failures_never_reach_forgejo() {
+        for (name, arguments) in [
+            (
+                "list_webhooks",
+                serde_json::json!({"target": "owner/repository/extra"}),
+            ),
+            (
+                "list_webhooks",
+                serde_json::json!({"target": "forgejo://admin"}),
+            ),
+            ("list_webhooks", serde_json::json!({})),
+            (
+                "get_webhook",
+                serde_json::json!({"target": "Rawholding/example"}),
+            ),
+            (
+                "get_webhook",
+                serde_json::json!({"target": "Rawholding/example", "body": {"hook_id": 0}}),
+            ),
+            (
+                "get_webhook",
+                serde_json::json!({"target": "Rawholding/example", "body": {"hook_id": -1}}),
+            ),
+            (
+                "get_webhook",
+                serde_json::json!({
+                    "target": "Rawholding/example",
+                    "body": {"hook_id": 17, "secret": "raw-secret-value"}
+                }),
+            ),
+            (
+                "list_webhooks",
+                serde_json::json!({
+                    "target": "Rawholding/example",
+                    "body": {"hook_id": 17}
+                }),
+            ),
+        ] {
+            let (status, bytes, requests, events, _audit_text) =
+                ActionDispatcherFixture::with_scope(Vec::new(), 8192, policy::WEBHOOK_READ_SCOPE)
+                    .call_arguments(name, arguments, false)
+                    .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{name}");
+            assert!(requests.is_empty(), "{name} must not call Forgejo");
+            assert_eq!(events[0].decision, audit::AuditDecision::Deny);
+            assert!(!String::from_utf8_lossy(&bytes).contains("raw-secret-value"));
+        }
     }
 
     #[test]
