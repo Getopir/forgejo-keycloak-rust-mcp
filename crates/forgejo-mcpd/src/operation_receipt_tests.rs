@@ -1151,3 +1151,127 @@ async fn a_model_supplied_operation_lease_is_rejected_before_authentication() {
             .contains("not a model argument")
     );
 }
+
+#[tokio::test]
+async fn a_completed_receipt_rejects_a_changed_merge_body_and_replays_the_same_body() {
+    let fixture = Fixture::new(MergeResponse::Success).await;
+    let body = merge_body();
+    let operation_lease = lease("op-replay-bound");
+    let approval = issue_merge_approval(fixture.state.clone(), &body).await;
+    let (status, payload) = execute_merge_with_lease(
+        fixture.state.clone(),
+        &approval,
+        &body,
+        operation_lease.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{payload}");
+    assert_eq!(fixture.mock.merge_attempts(), 1);
+
+    // The identical body replays the stored success without a second upstream
+    // call and without consuming another approval.
+    let (status, payload) = execute_merge_with_lease(
+        fixture.state.clone(),
+        &approval,
+        &body,
+        operation_lease.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{payload}");
+    assert_eq!(
+        payload["result"]["operation_receipt"]["status"],
+        "succeeded"
+    );
+    assert_eq!(fixture.mock.merge_attempts(), 1);
+
+    // A changed head/options under the same operation identity is a different
+    // exact mutation and must not inherit the old success.
+    let changed_body = format!(r#"{{"head_commit_id":"{}"}}"#, "c".repeat(40));
+    let (status, payload) = execute_merge_with_lease(
+        fixture.state.clone(),
+        &approval,
+        &changed_body,
+        operation_lease,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{payload}");
+    assert!(
+        payload["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("different gateway operation payload")
+    );
+    assert_eq!(fixture.mock.merge_attempts(), 1);
+}
+
+#[tokio::test]
+async fn a_failed_local_approval_settlement_is_surfaced() {
+    let fixture = Fixture::new(MergeResponse::Success).await;
+    let body = merge_body();
+    let approval = issue_merge_approval(fixture.state.clone(), &body).await;
+    let operation_lease = lease("op-settlement-visible");
+    let principal = receipt_principal(&executor());
+    let digest = merge_digest(&body);
+    fixture
+        .state
+        .operation_receipts
+        .record_intent(
+            &operation_lease,
+            &principal,
+            "merge_pull_request",
+            RECEIPT_TARGET,
+            &digest,
+        )
+        .unwrap();
+    fixture
+        .state
+        .operation_receipts
+        .claim_dispatch(&operation_lease.operation_id, &principal)
+        .unwrap();
+    let receipt = fixture
+        .state
+        .operation_receipts
+        .get_bound(
+            &operation_lease,
+            &principal,
+            "merge_pull_request",
+            RECEIPT_TARGET,
+        )
+        .unwrap();
+    let mut merge_request = request("merge_pull_request", Some(operation_lease));
+    merge_request.body = Some(body);
+    merge_request.approval_id = Some(approval);
+    let executor_principal = executor();
+    let decision = policy_decision_for_request(
+        &fixture.state.registry,
+        &merge_request,
+        &executor_principal.scopes,
+    )
+    .unwrap();
+    let mapping = fixture
+        .state
+        .principal_mapper
+        .as_ref()
+        .unwrap()
+        .resolve(&executor_principal)
+        .unwrap();
+    let response = crate::settle_existing_receipt_attempt(
+        Uuid::now_v7(),
+        fixture.state.approval_store.as_ref().unwrap(),
+        &executor_principal,
+        &merge_request,
+        &decision,
+        mapping,
+        &receipt,
+    )
+    .expect_err("an unclaimed approval cannot be released");
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let bytes = to_bytes(response.into_body(), 65_536).await.unwrap();
+    let payload: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(
+        payload["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("could not be settled")
+    );
+}

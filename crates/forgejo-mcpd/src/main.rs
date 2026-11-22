@@ -4148,6 +4148,26 @@ async fn merge_pull_request_response(
                 &receipt_target(&target),
             ) {
                 Ok(receipt) if receipt.status != ReceiptStatus::Recorded => {
+                    if receipt.operation_digest != operation_digest {
+                        let mapping = state
+                            .principal_mapper
+                            .as_ref()
+                            .and_then(|mapper| mapper.resolve(&principal).ok());
+                        audit_decision(
+                            request_id,
+                            &principal,
+                            mapping,
+                            &body,
+                            &decision,
+                            AuditDecision::Deny,
+                            None,
+                        );
+                        return error_response(
+                            StatusCode::CONFLICT,
+                            request_id,
+                            "the existing operation receipt is bound to a different gateway operation payload; start a new operation_id for a changed merge body",
+                        );
+                    }
                     return existing_merge_receipt_response(
                         request_id, &state, principal, body, &decision, receipt,
                     );
@@ -4521,7 +4541,17 @@ async fn merge_pull_request_response(
                 }
             };
             if receipt.status != ReceiptStatus::Recorded {
-                let _ = store.release_attempt(&body, &principal, &access.mapping);
+                if let Err(response) = settle_existing_receipt_attempt(
+                    request_id,
+                    store,
+                    &principal,
+                    &body,
+                    &decision,
+                    &access.mapping,
+                    &receipt,
+                ) {
+                    return response;
+                }
                 return existing_merge_receipt_response(
                     request_id, &state, principal, body, &decision, receipt,
                 );
@@ -5206,6 +5236,43 @@ fn existing_merge_receipt_response(
         ),
     };
     error_response(StatusCode::CONFLICT, request_id, &message)
+}
+
+/// Settle the locally claimed approval after a concurrent writer made the
+/// durable receipt authoritative. A release failure is surfaced, and the
+/// receipt is never rewritten or the broker holding cleared here.
+#[allow(clippy::too_many_arguments, clippy::result_large_err)]
+fn settle_existing_receipt_attempt(
+    request_id: Uuid,
+    store: &ApprovalStore,
+    principal: &identity::Principal,
+    body: &McpProbeRequest,
+    decision: &policy::PolicyDecision,
+    mapping: &PrincipalMapping,
+    receipt: &OperationReceipt,
+) -> Result<(), axum::response::Response> {
+    match store.release_attempt(body, principal, mapping) {
+        Ok(_) => Ok(()),
+        Err(err) => {
+            audit_decision(
+                request_id,
+                principal,
+                Some(mapping),
+                body,
+                decision,
+                AuditDecision::Deny,
+                None,
+            );
+            Err(error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                request_id,
+                &format!(
+                    "the durable receipt is {} while the locally claimed approval could not be settled: {err}; reconcile the receipt and the approval before retrying",
+                    receipt.status.as_str()
+                ),
+            ))
+        }
+    }
 }
 
 /// A merge refusal is definitive only when Forgejo answered with a client
