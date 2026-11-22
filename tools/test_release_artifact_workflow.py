@@ -23,7 +23,6 @@ CA_FINGERPRINT = (
     "AC:69:30:BF:D5:40:43:B7:18:34:50:F0:21:5F:44:96"
 )
 REQUIRED_PACKAGES = (
-    "ca-certificates",
     "curl",
     "git",
     "nodejs",
@@ -97,6 +96,9 @@ def find_step(steps: list[str], needle: str) -> int:
 def validate_release_artifact_workflow(text: str) -> list[str]:
     lines = text.splitlines()
     start, end = job_span(lines, JOB)
+    job_header = "\n".join(lines[start:end]).split("    steps:", 1)[0]
+    require("refs/heads/main" not in job_header,
+            "the real artifact producer must run before pull-request merge")
     steps = step_blocks(lines[start:end])
     require(steps, "release-artifact job has no steps")
 
@@ -107,6 +109,10 @@ def validate_release_artifact_workflow(text: str) -> list[str]:
         "checkout runtime must be installed before the first JavaScript checkout action",
     )
     install_step = steps[install]
+    require("ca-certificates" not in install_step,
+            "the runner system trust store is read-only; use the existing CA bundle")
+    require(not any("update-ca-certificates" in step for step in steps),
+            "the runner system trust store is read-only; use a private CA bundle")
     for package in REQUIRED_PACKAGES:
         require(
             re.search(rf"(?<![A-Za-z0-9_-]){re.escape(package)}(?![A-Za-z0-9_-])", install_step)
@@ -137,6 +143,8 @@ def validate_release_artifact_workflow(text: str) -> list[str]:
             marker in ca_step,
             f"pinned internal-CA bootstrap is missing {marker}",
         )
+    require("test -s /etc/ssl/certs/ca-certificates.crt" in ca_step,
+            "the existing system CA bundle must be verified before private trust setup")
 
     identity = find_step(steps, 'test -z "$(git status --porcelain)"')
     build = find_step(steps, "cargo build")
@@ -215,13 +223,31 @@ class ReleaseArtifactWorkflowTests(unittest.TestCase):
         self.assertGreaterEqual(len(steps), 6)
 
     def test_missing_nodejs_install_fails(self):
-        broken = self.text.replace(
-            "ca-certificates curl git nodejs openssl python3",
-            "ca-certificates curl git openssl python3",
-            1,
-        )
+        lines = self.text.splitlines()
+        start, end = job_span(lines, JOB)
+        steps = step_blocks(lines[start:end])
+        install = find_step(steps, "apt-get install")
+        steps[install] = steps[install].replace(" git nodejs openssl", " git openssl")
+        broken = replace_job_steps(self.text, JOB, steps)
         with self.assertRaisesRegex(WorkflowError, "nodejs"):
             validate_release_artifact_workflow(broken)
+
+    def test_system_ca_package_upgrade_is_refused(self):
+        lines = self.text.splitlines()
+        start, end = job_span(lines, JOB)
+        steps = step_blocks(lines[start:end])
+        install = find_step(steps, "apt-get install")
+        steps[install] = steps[install].replace("curl git nodejs", "ca-certificates curl git nodejs")
+        with self.assertRaisesRegex(WorkflowError, "trust store is read-only"):
+            validate_release_artifact_workflow(replace_job_steps(self.text, JOB, steps))
+
+    def test_main_only_producer_cannot_qualify_a_pull_request(self):
+        lines = self.text.splitlines()
+        start, end = job_span(lines, JOB)
+        header = next(i for i in range(start, end) if lines[i].startswith("    if:"))
+        lines[header] = "    if: ${{ forgejo.ref == 'refs/heads/main' }}"
+        with self.assertRaisesRegex(WorkflowError, "before pull-request merge"):
+            validate_release_artifact_workflow("\n".join(lines))
 
     def test_missing_ca_bootstrap_fails(self):
         broken = remove_step(self.text, JOB, "openssl s_client")

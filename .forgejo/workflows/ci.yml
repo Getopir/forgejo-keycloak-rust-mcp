@@ -116,7 +116,7 @@ jobs:
   release-artifact:
     name: release artifact
     needs: rust
-    if: ${{ forgejo.ref == 'refs/heads/main' && forgejo.server_url != 'https://codeberg.org' }}
+    if: ${{ forgejo.server_url != 'https://codeberg.org' }}
     runs-on: ${{ forgejo.server_url == 'https://codeberg.org' && 'codeberg-medium' || 'ci-ci1' }}
     container:
       image: rust:1.95
@@ -125,7 +125,7 @@ jobs:
         run: |
           set -eu
           apt-get update
-          apt-get install -y --no-install-recommends ca-certificates curl git nodejs openssl python3
+          apt-get install -y --no-install-recommends curl git nodejs openssl python3
           rm -rf /var/lib/apt/lists/*
       - name: Trust internal checkout certificate
         if: ${{ forgejo.server_url != 'https://codeberg.org' }}
@@ -172,7 +172,7 @@ jobs:
       - name: Build locked production binaries
         run: |
           set -eu
-          cargo build --locked --release --target x86_64-unknown-linux-gnu \
+          cargo build --locked --release --jobs 1 --target x86_64-unknown-linux-gnu \
             -p forgejo-keycloak-rust-mcp \
             --bin forgejo-keycloak-rust-mcpd --bin forgejo-mcpctl
       - name: Create and verify the source-bound manifest

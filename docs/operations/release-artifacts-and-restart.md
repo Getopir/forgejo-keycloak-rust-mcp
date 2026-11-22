@@ -15,7 +15,8 @@ delivering a source change.
 
 `.forgejo/workflows/ci.yml` builds `forgejo-keycloak-rust-mcpd` and
 `forgejo-mcpctl` with `cargo build --locked --release` only after the `rust`
-job passed for a push to `main`. The `release-artifact` job records the exact
+job passed for an internal pull request or a push to `main`. Both checks must
+pass before merge. The `release-artifact` job records the exact
 `HEAD` commit and tree, refuses a dirty checkout and publishes:
 
 ```text
@@ -26,11 +27,13 @@ dist/forgejo-mcpctl
 ```
 
 The `release-artifact` job runs in a fresh container and therefore installs
-its own checkout runtime (`ca-certificates`, `curl`, `git`, `nodejs`,
+its own checkout runtime (`curl`, `git`, `nodejs`,
 `openssl`, `python3`) and repeats the pinned internal-CA bootstrap before the
 first JavaScript checkout action. Environment from the `rust` job is not
 inherited. `tools/test_release_artifact_workflow.py` asserts that missing Node,
 missing/reordered CA preparation or a checkout before prerequisites fails.
+
+The runner's system certificate store is read-only. The producer verifies and copies the base image's existing CA bundle into its private pinned-CA bundle; it does not upgrade `ca-certificates` or run `update-ca-certificates`. Pull-request artifacts qualify the real producer but are not main releases. Production activation requires the artifact from the exact accepted main revision. The locked build uses one compiler worker to bound per-job memory while CI schedules other jobs.
 
 A published hosted release is handled by
 `.forgejo/workflows/release-sbom.yml`. It verifies that the release tag is on
