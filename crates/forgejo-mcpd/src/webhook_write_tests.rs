@@ -1031,6 +1031,66 @@ async fn test_webhook_rejects_organization_targets_and_payloads() {
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{payload}");
     assert!(requests.is_empty());
+
+    let mutations: [fn(&mut McpProbeRequest); 4] = [
+        |request: &mut McpProbeRequest| request.approval_id = Some("ignored".to_string()),
+        |request: &mut McpProbeRequest| request.dry_run = true,
+        |request: &mut McpProbeRequest| request.limit = Some(1),
+        |request: &mut McpProbeRequest| {
+            request
+                .unknown_fields
+                .insert("unexpected".to_string(), serde_json::json!(true));
+        },
+    ];
+    for mutate in mutations {
+        let harness = WebhookHarness::with_allowlist(&["hooks.example.net"]);
+        let mut request = webhook_request(
+            "test_webhook",
+            "Rawholding/example",
+            serde_json::json!({"hook_id": 17}),
+        );
+        mutate(&mut request);
+        let (status, payload, requests, _, _) = harness.call(executor(), request).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{payload}");
+        assert!(requests.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn webhook_writes_reject_request_fields_outside_the_reviewed_surface() {
+    let mutations: [fn(&mut McpProbeRequest); 8] = [
+        |request: &mut McpProbeRequest| request.limit = Some(1),
+        |request: &mut McpProbeRequest| request.cursor = Some("2".to_string()),
+        |request: &mut McpProbeRequest| request.state = Some("open".to_string()),
+        |request: &mut McpProbeRequest| request.query = Some("q".to_string()),
+        |request: &mut McpProbeRequest| request.commit_id = Some("abc".to_string()),
+        |request: &mut McpProbeRequest| request.takeover_reason = Some("reason".to_string()),
+        |request: &mut McpProbeRequest| request.requested_operation = Some("create_webhook".to_string()),
+        |request: &mut McpProbeRequest| {
+            request
+                .unknown_fields
+                .insert("unexpected".to_string(), serde_json::json!(true));
+        },
+    ];
+    for mutate in mutations {
+        let harness = WebhookHarness::with_allowlist(&["hooks.example.net"]);
+        let mut request = approved(
+            &harness.state,
+            webhook_request(
+                "create_webhook",
+                "Rawholding/example",
+                serde_json::json!({
+                    "url": "https://hooks.example.net/forgejo",
+                    "events": ["push"],
+                    "active": true
+                }),
+            ),
+        );
+        mutate(&mut request);
+        let (status, payload, requests, _, _) = harness.call(executor(), request).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{payload}");
+        assert!(requests.is_empty());
+    }
 }
 
 #[tokio::test]
