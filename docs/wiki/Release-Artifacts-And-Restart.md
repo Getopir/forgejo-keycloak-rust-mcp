@@ -7,6 +7,12 @@ the first checkout; a focused workflow regression fails on missing Node or
 missing/reordered CA preparation. The manifest binds the exact Git
 commit and tree, clean checkout, locked dependency digest, release profile,
 target platform, per-artifact size/SHA-256/mode and the required CI checks.
+Internal pull requests and main pushes run the same production build and artifact verification after the Rust checks. Both jobs must pass before merge; production activation still requires the exact main artifact. The job verifies the base image's existing read-only system CA bundle and creates a private pinned-CA bundle instead of upgrading the system trust store. The locked build uses one compiler worker.
+
+Deployment identity is the source commit and tree, the producing run URL recorded in manifest `checks[].detail`, and authenticated Actions artifact metadata for that exact accepted main push run. An artifact name alone is not deployment authority. A pull-request artifact is never relabeled as a main release.
+
+The upload step uses the maintained SHA-pinned Forgejo-compatible action from `Rawholding/Punch`; generic GitHub `upload-artifact@v4` and mutable action references fail validation. A successful compile or manifest check without successful upload does not qualify delivery.
+
 Verify a downloaded set before staging:
 
 ```sh

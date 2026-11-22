@@ -18,12 +18,15 @@ from pathlib import Path
 WORKFLOW = Path(__file__).resolve().parents[1] / ".forgejo/workflows/ci.yml"
 JOB = "release-artifact"
 CHECKOUT = "actions/checkout@v4"
+UPLOAD_ACTION = (
+    "https://forgejo.lan/Rawholding/Punch/.forgejo/actions/upload-artifact"
+    "@0441a3eddb0571b096a347c033b5ffb4f1bde2b2"
+)
 CA_FINGERPRINT = (
     "sha256 Fingerprint=CB:A6:94:A4:AB:BA:22:8A:31:EA:F5:1E:B2:20:CF:DD:"
     "AC:69:30:BF:D5:40:43:B7:18:34:50:F0:21:5F:44:96"
 )
 REQUIRED_PACKAGES = (
-    "ca-certificates",
     "curl",
     "git",
     "nodejs",
@@ -97,6 +100,9 @@ def find_step(steps: list[str], needle: str) -> int:
 def validate_release_artifact_workflow(text: str) -> list[str]:
     lines = text.splitlines()
     start, end = job_span(lines, JOB)
+    job_header = "\n".join(lines[start:end]).split("    steps:", 1)[0]
+    require("refs/heads/main" not in job_header,
+            "the real artifact producer must run before pull-request merge")
     steps = step_blocks(lines[start:end])
     require(steps, "release-artifact job has no steps")
 
@@ -107,6 +113,10 @@ def validate_release_artifact_workflow(text: str) -> list[str]:
         "checkout runtime must be installed before the first JavaScript checkout action",
     )
     install_step = steps[install]
+    require("ca-certificates" not in install_step,
+            "the runner system trust store is read-only; use the existing CA bundle")
+    require(not any("update-ca-certificates" in step for step in steps),
+            "the runner system trust store is read-only; use a private CA bundle")
     for package in REQUIRED_PACKAGES:
         require(
             re.search(rf"(?<![A-Za-z0-9_-]){re.escape(package)}(?![A-Za-z0-9_-])", install_step)
@@ -137,6 +147,8 @@ def validate_release_artifact_workflow(text: str) -> list[str]:
             marker in ca_step,
             f"pinned internal-CA bootstrap is missing {marker}",
         )
+    require("test -s /etc/ssl/certs/ca-certificates.crt" in ca_step,
+            "the existing system CA bundle must be verified before private trust setup")
 
     identity = find_step(steps, 'test -z "$(git status --porcelain)"')
     build = find_step(steps, "cargo build")
@@ -169,11 +181,16 @@ def validate_release_artifact_workflow(text: str) -> list[str]:
         "--sums dist/SHA256SUMS",
     ):
         require(marker in manifest_step, f"manifest step is missing {marker}")
+    require("/actions/runs/${{ forgejo.run_number }}" in manifest_step,
+            "manifest run URL must use the canonical run number, not the API run id")
+    upload_index = find_step(steps, "name: Publish the binary artifact and manifest")
     require(
-        manifest < find_step(steps, "actions/upload-artifact@v4"),
+        manifest < upload_index,
         "manifest creation must precede artifact upload",
     )
-    upload = steps[find_step(steps, "actions/upload-artifact@v4")]
+    upload = steps[upload_index]
+    require(any(line.strip() == f"uses: {UPLOAD_ACTION}" for line in upload.splitlines()),
+            "the Forgejo-compatible SHA-pinned artifact action is required")
     require("path: dist/" in upload, "artifact upload must publish dist/")
     require("if-no-files-found: error" in upload, "artifact upload must fail on missing files")
     return steps
@@ -215,13 +232,31 @@ class ReleaseArtifactWorkflowTests(unittest.TestCase):
         self.assertGreaterEqual(len(steps), 6)
 
     def test_missing_nodejs_install_fails(self):
-        broken = self.text.replace(
-            "ca-certificates curl git nodejs openssl python3",
-            "ca-certificates curl git openssl python3",
-            1,
-        )
+        lines = self.text.splitlines()
+        start, end = job_span(lines, JOB)
+        steps = step_blocks(lines[start:end])
+        install = find_step(steps, "apt-get install")
+        steps[install] = steps[install].replace(" git nodejs openssl", " git openssl")
+        broken = replace_job_steps(self.text, JOB, steps)
         with self.assertRaisesRegex(WorkflowError, "nodejs"):
             validate_release_artifact_workflow(broken)
+
+    def test_system_ca_package_upgrade_is_refused(self):
+        lines = self.text.splitlines()
+        start, end = job_span(lines, JOB)
+        steps = step_blocks(lines[start:end])
+        install = find_step(steps, "apt-get install")
+        steps[install] = steps[install].replace("curl git nodejs", "ca-certificates curl git nodejs")
+        with self.assertRaisesRegex(WorkflowError, "trust store is read-only"):
+            validate_release_artifact_workflow(replace_job_steps(self.text, JOB, steps))
+
+    def test_main_only_producer_cannot_qualify_a_pull_request(self):
+        lines = self.text.splitlines()
+        start, end = job_span(lines, JOB)
+        header = next(i for i in range(start, end) if lines[i].startswith("    if:"))
+        lines[header] = "    if: ${{ forgejo.ref == 'refs/heads/main' }}"
+        with self.assertRaisesRegex(WorkflowError, "before pull-request merge"):
+            validate_release_artifact_workflow("\n".join(lines))
 
     def test_missing_ca_bootstrap_fails(self):
         broken = remove_step(self.text, JOB, "openssl s_client")
@@ -253,9 +288,24 @@ class ReleaseArtifactWorkflowTests(unittest.TestCase):
         with self.assertRaisesRegex(WorkflowError, "locked release"):
             validate_release_artifact_workflow(broken)
 
+    def test_api_run_id_is_not_a_canonical_run_url(self):
+        broken = self.text.replace("forgejo.run_number", "forgejo.run_id")
+        with self.assertRaisesRegex(WorkflowError, "canonical run number"):
+            validate_release_artifact_workflow(broken)
+
     def test_missing_artifact_upload_fails(self):
-        broken = remove_step(self.text, JOB, "actions/upload-artifact@v4")
+        broken = remove_step(self.text, JOB, UPLOAD_ACTION)
         with self.assertRaisesRegex(WorkflowError, "missing workflow step"):
+            validate_release_artifact_workflow(broken)
+
+    def test_github_only_artifact_action_is_refused(self):
+        broken = self.text.replace(UPLOAD_ACTION, "actions/upload-artifact@v4", 1)
+        with self.assertRaisesRegex(WorkflowError, "Forgejo-compatible SHA-pinned"):
+            validate_release_artifact_workflow(broken)
+
+    def test_mutable_artifact_action_reference_is_refused(self):
+        broken = self.text.replace(UPLOAD_ACTION, UPLOAD_ACTION.rsplit("@", 1)[0] + "@main", 1)
+        with self.assertRaisesRegex(WorkflowError, "Forgejo-compatible SHA-pinned"):
             validate_release_artifact_workflow(broken)
 
 
