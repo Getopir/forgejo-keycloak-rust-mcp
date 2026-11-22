@@ -58,19 +58,23 @@ Swagger `forgejo-17.0.1-swagger.v1.json`
   `branch_filter`, and clears an omitted `authorization_header`. It ignores
   `config.secret` entirely (only the web UI writes `w.Secret`). These behaviors,
   not caller preference, dictate which fields an update must name explicitly.
-- `EventsArray` returns the expanded set of selected event booleans. Selecting
-  the group `issues` reads back as `issues`, `issue_assign`, `issue_label`,
-  `issue_milestone`, and `issue_comment`; selecting `pull_request` reads back as
-  `pull_request`, `pull_request_assign`, `pull_request_label`,
-  `pull_request_milestone`, `pull_request_comment`,
-  `pull_request_review_approved`, `pull_request_review_rejected`,
-  `pull_request_review_comment`, `pull_request_sync`, and
-  `pull_request_review_request`. Readback equality must be checked in this
-  expanded space; a byte comparison against the request would reject a correct
-  result. One upstream quirk must be preserved: `pull_request_comment` and
-  `pull_request_review_comment` share one selection predicate, so selecting
-  `pull_request_comment` reads back both names. Derive the expansion from the
-  pinned event mapping instead of comparing literal request strings.
+- Webhook input and hook-document readback use different event vocabularies.
+  `addHook` and `editHook` match exact selector strings; the review selectors
+  are `pull_request_review` (which sets the review boolean) and
+  `pull_request_comment`. The names `pull_request_review_approved`,
+  `pull_request_review_rejected`, and `pull_request_review_comment` are
+  `EventsArray` output names only: sending one as input is silently ignored and
+  would create a hook whose readback cannot match. The gateway validates the
+  selector vocabulary and rejects output-only names before any Forgejo call.
+- Readback expansion must be derived from the pinned mapping, not compared to
+  the request strings: `issues` yields `issues`, `issue_assign`, `issue_label`,
+  `issue_milestone`, and `issue_comment`; `pull_request` yields all ten
+  pull-request output names, including the three review outputs;
+  `pull_request_review` yields `pull_request_review_approved` and
+  `pull_request_review_rejected`; `pull_request_comment` yields
+  `pull_request_comment` plus `pull_request_review_comment` because the pinned
+  `EventsArray` checker shares the comment predicate; every other selector maps
+  to itself. Readback equality is set equality in this expanded space.
 - `branch_filter` is validated by Forgejo with its pinned glob engine. Empty is
   the only clear value.
 - Only the repository route has a `/tests` endpoint. An organization
@@ -157,7 +161,8 @@ caller omitted stays absent.
 
 Rules:
 
-- `events` are deduplicated and sorted lexicographically.
+- `events` are sorted lexicographically; duplicates are rejected before
+  approval, not silently collapsed.
 - Field order and whitespace do not change the hash.
 - An optional field absent from the approval stays absent from the executed
   request.
@@ -174,8 +179,9 @@ B (`#101`) and C (`#102`) must land these test families before the write path is
 enabled:
 
 1. **Parser units**: target (repo, org, invalid, ambiguous), hook id, URL
-   (scheme, userinfo, fragment, port, length, private address), event allowlist
-   and expansion closure, branch-filter glob, reference grammar.
+   (scheme, userinfo, fragment, port, length, private address), selector
+   allowlist, output-only event names, readback expansion closure, branch-filter
+   glob, reference grammar.
 2. **Redaction fixture**: one hook document containing `config.secret`,
    `config.authorization_header`, `authorization_header`, `metadata`, and an
    unknown config key. Assert absence in the list item, the get response, create

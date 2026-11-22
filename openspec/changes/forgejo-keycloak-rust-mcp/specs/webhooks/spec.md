@@ -281,17 +281,16 @@ URL longer than 2048 bytes.
 
 `create_webhook` SHALL accept only `type: "forgejo"`, `content_type` `json` or
 `form` (default `json`), an explicit boolean `active`, one to fifty unique
-allowlisted events, and an optional bounded `branch_filter`. Unknown fields
-SHALL be rejected.
+allowlisted selector events, and an optional bounded `branch_filter`. Unknown
+fields SHALL be rejected.
 
-#### Scenario: Event allowlist
+#### Scenario: Event selector allowlist
 
 - **WHEN** `events` contains a value other than the pinned Forgejo `17.0.1`
-  hook events (`create`, `delete`, `fork`, `push`, `issues`, `issue_assign`,
-  `issue_label`, `issue_milestone`, `issue_comment`, `pull_request`,
-  `pull_request_assign`, `pull_request_label`, `pull_request_milestone`,
-  `pull_request_comment`, `pull_request_review_approved`,
-  `pull_request_review_rejected`, `pull_request_review_comment`,
+  selector vocabulary (`create`, `delete`, `fork`, `push`, `issues`,
+  `issue_assign`, `issue_label`, `issue_milestone`, `issue_comment`,
+  `pull_request`, `pull_request_assign`, `pull_request_label`,
+  `pull_request_milestone`, `pull_request_comment`, `pull_request_review`,
   `pull_request_sync`, `pull_request_review_request`, `wiki`, `repository`,
   `release`, `package`, `action_run_failure`, `action_run_success`,
   `workflow_run_blocked`, `workflow_run_cancelled`, `workflow_run_failure`,
@@ -302,22 +301,35 @@ SHALL be rejected.
 - **THEN** the gateway SHALL return HTTP `400`
 - **AND** SHALL NOT call Forgejo.
 
-#### Scenario: Empty or unbounded events
+#### Scenario: Output-only event names
+
+- **WHEN** `events` contains `pull_request_review_approved`,
+  `pull_request_review_rejected`, or `pull_request_review_comment`
+- **THEN** the gateway SHALL return HTTP `400`
+- **AND** SHALL explain that these are hook-document readback names, not
+  Forgejo selectors: use `pull_request_review` for the approved and rejected
+  reviews and `pull_request_comment` for the pull-request comment event.
+
+#### Scenario: Event expansion
+
+- **WHEN** the caller selects a group, review, or comment selector
+- **THEN** the gateway SHALL compute the expected hook-document event set for
+  readback from the pinned `17.0.1` mapping: `issues` also yields
+  `issue_assign`, `issue_label`, `issue_milestone`, and `issue_comment`;
+  `pull_request` also yields `pull_request_assign`, `pull_request_label`,
+  `pull_request_milestone`, `pull_request_comment`,
+  `pull_request_review_approved`, `pull_request_review_rejected`,
+  `pull_request_review_comment`, `pull_request_sync`, and
+  `pull_request_review_request`; `pull_request_review` yields
+  `pull_request_review_approved` and `pull_request_review_rejected`;
+  `pull_request_comment` also yields `pull_request_review_comment`
+- **AND** every other selector maps to its own name.
+
+#### Scenario: Duplicate and unbounded events
 
 - **WHEN** `events` is absent, empty, duplicated, or larger than fifty entries
 - **THEN** the gateway SHALL return HTTP `400`
 - **AND** SHALL NOT fall back to a Forgejo default such as push-only.
-
-#### Scenario: Event group expansion
-
-- **WHEN** the caller selects the group event `issues` or `pull_request`
-- **THEN** the gateway SHALL model Forgejo's documented expansion: `issues`
-  selects `issues`, `issue_assign`, `issue_label`, `issue_milestone`, and
-  `issue_comment`; `pull_request` selects `pull_request`,
-  `pull_request_assign`, `pull_request_label`, `pull_request_milestone`,
-  `pull_request_comment`, `pull_request_review_approved`,
-  `pull_request_review_rejected`, `pull_request_review_comment`,
-  `pull_request_sync`, and `pull_request_review_request`.
 
 #### Scenario: Type and content type
 
