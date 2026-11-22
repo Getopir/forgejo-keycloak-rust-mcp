@@ -574,9 +574,102 @@ class HostReleaseUpdateTests(unittest.TestCase):
         receipt = json.loads(stdout)
         self.assertEqual(receipt["status"], "unknown")
         self.assertEqual(receipt["phase"], "stopping")
-        self.assertEqual(receipt["recovery_stage"], "subprocess-timeout-unreconciled")
+        self.assertEqual(receipt["recovery_stage"], "stop-requested-state-unproven")
+        self.assertEqual(receipt["stop"]["observed_state"], "active")
         self.assertEqual(self.target_binary.read_bytes(), b"old-production-binary")
         self.assertNotIn("rolled_back", receipt["status"])
+
+    def test_nonzero_stop_after_quiescence_recovers_the_verified_previous_release(self):
+        self.stage()
+        self.dynamic_health(COMMIT)
+        original_systemctl = updater.systemctl
+        stops = {"count": 0}
+
+        def stop_nonzero_after_effects(executable, *arguments):
+            result = original_systemctl(executable, *arguments)
+            if arguments and arguments[0] == "stop":
+                stops["count"] += 1
+                if stops["count"] == 1:
+                    return subprocess.CompletedProcess(
+                        result.args, 1, result.stdout, "stop job failed"
+                    )
+            return result
+
+        with mock.patch(
+            "host_release_update.systemctl", side_effect=stop_nonzero_after_effects
+        ):
+            code, stdout, _ = self.activate()
+        self.assertEqual(code, 1)
+        receipt = json.loads(stdout)
+        self.assertEqual(receipt["status"], "rolled_back")
+        self.assertEqual(receipt["recovery_stage"], "verified-previous")
+        self.assertTrue(receipt["stop"]["quiesced"])
+        self.assertEqual(receipt["stop"]["observed_state"], "inactive")
+        self.assertEqual(self.target_binary.read_bytes(), b"old-production-binary")
+        self.assertGreaterEqual(stops["count"], 2)
+
+    def test_nonzero_stop_without_quiescence_records_unknown_without_retry(self):
+        self.stage()
+        self.dynamic_health(COMMIT)
+        original_systemctl = updater.systemctl
+        stops = {"count": 0}
+
+        def stop_fails_without_effect(executable, *arguments):
+            if arguments and arguments[0] == "stop":
+                stops["count"] += 1
+                return subprocess.CompletedProcess(
+                    [executable, *arguments], 1, "", "stop job failed"
+                )
+            return original_systemctl(executable, *arguments)
+
+        with mock.patch(
+            "host_release_update.systemctl", side_effect=stop_fails_without_effect
+        ):
+            code, stdout, _ = self.activate()
+        self.assertEqual(code, 1)
+        receipt = json.loads(stdout)
+        self.assertEqual(receipt["status"], "unknown")
+        self.assertEqual(receipt["phase"], "stopping")
+        self.assertEqual(receipt["recovery_stage"], "stop-requested-state-unproven")
+        self.assertFalse(receipt["stop"]["quiesced"])
+        self.assertEqual(receipt["stop"]["observed_state"], "active")
+        self.assertEqual(stops["count"], 1, "uncertain stop must not be retried")
+        self.assertEqual(self.target_binary.read_bytes(), b"old-production-binary")
+
+    def test_active_pointer_failure_preserves_healthy_daemon_and_returns_nonzero(self):
+        self.stage()
+        self.dynamic_health(COMMIT)
+        identifier = updater.release_id("4.14.0", COMMIT)
+        new_bytes = (self.dist / "forgejo-keycloak-rust-mcpd").read_bytes()
+        original_write = updater.atomic_write_json
+
+        def fail_active_pointer(path, payload):
+            target = Path(path)
+            if target.name == "active.json" and target.parent == self.release_root:
+                raise OSError(28, "active pointer write failed")
+            return original_write(path, payload)
+
+        with mock.patch(
+            "host_release_update.atomic_write_json", side_effect=fail_active_pointer
+        ):
+            code, stdout, stderr = self.activate()
+        self.assertEqual(code, 1)
+        receipt = json.loads(stdout)
+        self.assertEqual(receipt["status"], "active")
+        self.assertEqual(receipt["active_pointer_published"], False)
+        self.assertEqual(receipt["incomplete_publication"], "active-pointer")
+        self.assertIn("active pointer write failed", receipt["active_pointer_publish_error"])
+        self.assertEqual(self.target_binary.read_bytes(), new_bytes)
+        self.assertFalse((self.release_root / "active.json").exists())
+        self.assertIn("active_pointer_publish_error", stderr)
+        action_path = next(
+            (self.release_root / "receipts").glob("*-pointer-reconciliation-*.json")
+        )
+        action = json.loads(action_path.read_text(encoding="utf-8"))
+        self.assertEqual(action["kind"], "active-pointer-reconciliation")
+        self.assertEqual(action["status"], "pending")
+        self.assertEqual(action["release_id"], identifier)
+        self.assertEqual(receipt["pointer_reconciliation_receipt"], str(action_path))
 
     def test_reconcile_reports_drift_without_touching_the_service(self):
         self.stage()

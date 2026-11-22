@@ -171,9 +171,20 @@ reported as success while the replacement daemon may still be running. Rollback 
 finite stop policy, restores the previous binary, verifies its digest, starts
 it and verifies the previous health/build identity and a changed main PID.
 Only that complete proof records `rolled_back`. Missing proof records
-`rollback_failed` with a recovery stage. A service-manager timeout records
-`unknown`; it is not treated as proof that the service stopped and is not
-retried automatically. A failed receipt write goes to an independent
+`rollback_failed` with a recovery stage.
+
+A stop request is treated as consequential before it is invoked. A nonzero
+stop result, `OSError` or service-manager timeout causes the tool to inspect
+the actual unit state under the host lock: if the unit is proved inactive or
+failed, verified previous-release recovery proceeds; otherwise the receipt
+records `unknown` with `stop-requested-state-unproven` and the stop is never
+blindly retried.
+
+If the healthy new daemon starts but `active.json` cannot be published, the
+daemon is preserved and the command returns non-zero with
+`incomplete_publication=active-pointer` and a durable
+`active-pointer-reconciliation` receipt naming the required publication
+action. A failed activation-receipt write goes to an independent
 `activation-fallback.jsonl` diagnostic line.
 
 Durable receipts are written atomically under

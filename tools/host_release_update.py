@@ -738,11 +738,52 @@ def command_activate(args: argparse.Namespace) -> int:
             )
 
         persist_activation_phase(receipt_path, receipt, "stopping")
-        stopped = systemctl(args.systemctl, "stop", args.service)
-        if stopped.returncode != 0:
-            raise UpdateError(f"systemctl stop failed: {stopped.stderr.strip()}")
-        # The stop request was accepted; even if the subsequent state wait
-        # fails, recovery must treat the service as possibly stopped.
+        stop_error: str | None = None
+        try:
+            stopped = systemctl(args.systemctl, "stop", args.service)
+        except (OSError, subprocess.SubprocessError) as error:
+            stop_error = f"{type(error).__name__}: {error}"
+        else:
+            if stopped.returncode != 0:
+                stop_error = (
+                    f"systemctl stop returned {stopped.returncode}: "
+                    f"{stopped.stderr.strip()}"
+                )
+        if stop_error is not None:
+            # A stop request is consequential even when the command exits
+            # nonzero or raises. Inspect the actual unit state before deciding
+            # whether recovery is possible; never blindly retry the stop.
+            observed_state: str | None = None
+            observed_pid: str | None = None
+            try:
+                observed_state, observed_pid = service_state(
+                    args.systemctl, args.service
+                )
+            except (UpdateError, OSError, subprocess.SubprocessError):
+                pass
+            receipt["stop"] = {
+                "requested": True,
+                "error": stop_error,
+                "observed_state": observed_state,
+                "observed_main_pid": observed_pid,
+            }
+            if observed_state in {"inactive", "failed"}:
+                service_stopped = True
+                receipt["stop"]["quiesced"] = True
+                persist_activation_phase(receipt_path, receipt, "stopped")
+                raise UpdateError(
+                    f"systemctl stop reported failure after the unit quiesced: {stop_error}"
+                )
+            receipt["stop"]["quiesced"] = False
+            receipt["status"] = "unknown"
+            receipt["recovery_stage"] = "stop-requested-state-unproven"
+            persist_activation_phase(receipt_path, receipt, "stopping")
+            raise UpdateError(
+                f"systemctl stop result is uncertain ({stop_error}); "
+                f"observed state {observed_state!r}"
+            )
+        # The stop request succeeded; even if the subsequent state wait fails,
+        # recovery must treat the service as possibly stopped.
         service_stopped = True
         wait_for_state(
             args.systemctl, args.service, {"inactive", "failed"}, args.stop_timeout
@@ -791,30 +832,78 @@ def command_activate(args: argparse.Namespace) -> int:
             }
         )
         persisted = persist_activation_phase(receipt_path, receipt, "active")
+        pointer = {
+            "schema": SCHEMA,
+            "release_id": args.release_id,
+            "source_commit": plan["source_commit"],
+            "source_tree": plan["source_tree"],
+            "binary_sha256": installed_digest,
+            "health": health,
+            "activated_at": utc_now(),
+        }
+        pointer_published = False
         try:
-            atomic_write_json(
-                root / "active.json",
-                {
-                    "schema": SCHEMA,
-                    "release_id": args.release_id,
-                    "source_commit": plan["source_commit"],
-                    "source_tree": plan["source_tree"],
-                    "binary_sha256": installed_digest,
-                    "health": health,
-                    "activated_at": utc_now(),
-                },
-            )
+            atomic_write_json(root / "active.json", pointer)
+            pointer_published = True
         except OSError as error:
-            receipt["active_receipt_publish_error"] = str(error)
+            # The daemon is healthy and must not be rolled back for a metadata
+            # failure. Record an owned, durable pointer-reconciliation action
+            # and return non-success until the pointer is verified.
+            receipt["active_pointer_publish_error"] = str(error)
+            receipt["active_pointer_published"] = False
+            receipt["incomplete_publication"] = "active-pointer"
             print(
                 json.dumps(
-                    {"active_receipt_publish_error": str(error), "phase": "active"},
+                    {
+                        "active_pointer_publish_error": str(error),
+                        "operation_id": operation_id,
+                        "phase": "active",
+                    },
                     sort_keys=True,
                 ),
                 file=sys.stderr,
             )
+            action_path = (
+                root
+                / "receipts"
+                / f"{args.release_id}-pointer-reconciliation-{operation_id}.json"
+            )
+            action = {
+                "schema": RECEIPT_SCHEMA,
+                "kind": "active-pointer-reconciliation",
+                "status": "pending",
+                "operation_id": operation_id,
+                "release_id": args.release_id,
+                "required_action": "atomically publish and verify active.json for this release",
+                "active_pointer_path": str(root / "active.json"),
+                "pointer": pointer,
+                "created_at": utc_now(),
+                "host_id": args.host_id or socket.gethostname(),
+                "actor": args.actor,
+            }
+            try:
+                atomic_write_json(action_path, action)
+                receipt["pointer_reconciliation_receipt"] = str(action_path)
+            except OSError as action_error:
+                receipt["pointer_reconciliation_publish_error"] = str(action_error)
+                print(
+                    json.dumps(
+                        {
+                            "active_pointer_publish_error": str(error),
+                            "pointer_reconciliation_publish_error": str(action_error),
+                            "operation_id": operation_id,
+                        },
+                        sort_keys=True,
+                    ),
+                    file=sys.stderr,
+                )
+            persisted = persist_activation_phase(receipt_path, receipt, "active") and persisted
+        else:
+            receipt["active_pointer_published"] = True
             persisted = persist_activation_phase(receipt_path, receipt, "active") and persisted
         print(json.dumps(receipt, sort_keys=True))
+        if not pointer_published:
+            return 1
         return 0 if persisted else 1
     except Exception as error:
         receipt["error"] = str(error)
@@ -822,6 +911,8 @@ def command_activate(args: argparse.Namespace) -> int:
         if isinstance(error, subprocess.TimeoutExpired):
             receipt["status"] = "unknown"
             receipt["recovery_stage"] = "subprocess-timeout-unreconciled"
+            persist_activation_phase(receipt_path, receipt, receipt.get("phase", "unknown"))
+        elif receipt.get("status") == "unknown" and receipt.get("recovery_stage"):
             persist_activation_phase(receipt_path, receipt, receipt.get("phase", "unknown"))
         elif service_stopped and previous_copy is not None:
             rollback_to_previous(

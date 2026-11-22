@@ -42,9 +42,13 @@ Staging refuses a wrong host platform/architecture/target before creating host
 state, and a dry run does not rewrite an existing receipt. Activation persists
 an operation intent and each phase before mutating the service; rollback
 quiesces the failed daemon, restores and verifies the previous binary and
-previous health/PID before recording `rolled_back`. A service-manager timeout
-records `unknown` without automatic retry. Durable activation, rollback and
-reconciliation receipts are written under the release root. The tool preserves
+previous health/PID before recording `rolled_back`. A stop request is
+consequential before invocation: a nonzero result or timeout inspects the
+actual unit state, recovers only when quiescence is proved, and otherwise
+records `unknown` without retry. If `active.json` cannot be published after a
+healthy start, the daemon is preserved, the command returns non-zero and a
+durable pointer-reconciliation action is recorded. Durable activation,
+rollback and reconciliation receipts are written under the release root. The tool preserves
 the environment file, principal map, PAT references, approval/PR queue stores
 and operation receipts by digest only; activation refuses unresolved operation
 receipts until an operator explicitly acknowledges them.
