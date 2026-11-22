@@ -1165,6 +1165,25 @@ impl WebhookTarget {
         format!("{}/{hook_id}", self.hooks_path())
     }
 
+    /// Case-folded identity for rate-limit and reservation keys. Forgejo
+    /// resolves repository owner and name case-insensitively, so every
+    /// accepted spelling of one target must share one bucket.
+    pub fn canonical_identity(&self) -> String {
+        match self {
+            Self::Repository(target) => format!(
+                "forgejo://repository/{}/{}",
+                target.owner.to_ascii_lowercase(),
+                target.repo.to_ascii_lowercase()
+            ),
+            Self::Organization(organization) => {
+                format!(
+                    "forgejo://organization/{}",
+                    organization.to_ascii_lowercase()
+                )
+            }
+        }
+    }
+
     /// Stable audit target for the canonical parsed target, independent of the
     /// spelling the caller used.
     pub fn audit_uri(&self) -> String {

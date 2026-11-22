@@ -393,6 +393,7 @@ fn host_requires_explicit_entry(host: &str) -> bool {
     if let Ok(address) = host.parse::<IpAddr>() {
         return ip_requires_explicit_entry(address);
     }
+    let host = host.strip_suffix('.').unwrap_or(host);
     host.eq_ignore_ascii_case("localhost") || host.to_ascii_lowercase().ends_with(".localhost")
 }
 
@@ -1373,7 +1374,7 @@ async fn create_webhook_response(
             &state,
             principal,
             mapping.as_ref(),
-            body,
+            audit_body,
             &decision,
             "create_webhook",
             serde_json::to_value(&payload).unwrap_or_default(),
@@ -1463,7 +1464,7 @@ async fn create_webhook_response(
         active: payload.active,
         authorization_header: secrets.authorization_header.as_deref(),
     };
-    let (hook_id, _create_status) = match access
+    let (hook_id, create_status) = match access
         .forgejo
         .create_webhook(&access.token, &target, &request)
         .await
@@ -1521,7 +1522,7 @@ async fn create_webhook_response(
             &audit_body,
             &decision,
             AuditDecision::DownstreamFailure,
-            None,
+            Some(create_status),
             Some(&resource_uri),
             Some(validated.url.as_str()),
         );
@@ -1535,7 +1536,7 @@ async fn create_webhook_response(
         &audit_body,
         &decision,
         AuditDecision::Allow,
-        None,
+        Some(create_status),
         Some(&resource_uri),
         Some(validated.url.as_str()),
     );
@@ -1623,7 +1624,7 @@ async fn update_webhook_response(
             &state,
             principal,
             mapping.as_ref(),
-            body,
+            audit_body,
             &decision,
             "update_webhook",
             serde_json::to_value(&payload).unwrap_or_default(),
@@ -1753,25 +1754,28 @@ async fn update_webhook_response(
         active: payload.active,
         authorization_header: header.as_deref(),
     };
-    if let Err(error) = access
+    let edit_status = match access
         .forgejo
         .edit_webhook(&access.token, &target, payload.hook_id, &request)
         .await
     {
-        audit(
-            &state,
-            request_id,
-            &principal,
-            Some(&access.mapping),
-            &audit_body,
-            &decision,
-            AuditDecision::DownstreamFailure,
-            forgejo_status_from_error(&error),
-            Some(&resource_uri),
-            Some(validated.url.as_str()),
-        );
-        return upstream_error_response(request_id, "Forgejo webhook update failed", error);
-    }
+        Ok(status) => status,
+        Err(error) => {
+            audit(
+                &state,
+                request_id,
+                &principal,
+                Some(&access.mapping),
+                &audit_body,
+                &decision,
+                AuditDecision::DownstreamFailure,
+                forgejo_status_from_error(&error),
+                Some(&resource_uri),
+                Some(validated.url.as_str()),
+            );
+            return upstream_error_response(request_id, "Forgejo webhook update failed", error);
+        }
+    };
     let summary = match access
         .forgejo
         .get_webhook(&access.token, &target, payload.hook_id)
@@ -1807,7 +1811,7 @@ async fn update_webhook_response(
             &audit_body,
             &decision,
             AuditDecision::DownstreamFailure,
-            None,
+            Some(edit_status),
             Some(&resource_uri),
             Some(validated.url.as_str()),
         );
@@ -1821,7 +1825,7 @@ async fn update_webhook_response(
         &audit_body,
         &decision,
         AuditDecision::Allow,
-        None,
+        Some(edit_status),
         Some(&resource_uri),
         Some(validated.url.as_str()),
     );
@@ -1905,7 +1909,7 @@ async fn delete_webhook_response(
             &state,
             principal,
             mapping.as_ref(),
-            body,
+            audit_body,
             &decision,
             "delete_webhook",
             serde_json::to_value(&payload).unwrap_or_default(),
@@ -2005,7 +2009,12 @@ async fn delete_webhook_response(
             return upstream_error_response(request_id, "Forgejo webhook pre-read failed", error);
         }
     };
-    let audit_url = current.summary.url.clone();
+    let audit_url = current
+        .summary
+        .url
+        .as_deref()
+        .and_then(|raw| normalize_webhook_url(raw).ok())
+        .map(|validated| validated.url);
     let approval = match store.consume(&body, &principal, &access.mapping) {
         Ok(approval) => approval,
         Err(error) => {
@@ -2024,13 +2033,13 @@ async fn delete_webhook_response(
             return error_response(StatusCode::FORBIDDEN, request_id, &error.to_string());
         }
     };
-    let already_absent = match access
+    let (already_absent, delete_status) = match access
         .forgejo
         .delete_webhook(&access.token, &target, payload.hook_id)
         .await
     {
-        Ok(_) => false,
-        Err(ForgejoError::WebhookNotFound { .. }) => true,
+        Ok(status) => (false, status),
+        Err(ForgejoError::WebhookNotFound { .. }) => (true, StatusCode::NOT_FOUND.as_u16()),
         Err(error) => {
             audit(
                 &state,
@@ -2061,7 +2070,7 @@ async fn delete_webhook_response(
                 &audit_body,
                 &decision,
                 AuditDecision::DownstreamFailure,
-                None,
+                Some(delete_status),
                 Some(&resource_uri),
                 audit_url.as_deref(),
             );
@@ -2101,7 +2110,7 @@ async fn delete_webhook_response(
         &audit_body,
         &decision,
         AuditDecision::Allow,
-        Some(StatusCode::NO_CONTENT.as_u16()),
+        Some(delete_status),
         Some(&resource_uri),
         audit_url.as_deref(),
     );
@@ -2162,7 +2171,7 @@ async fn test_webhook_response(
     let resource_uri = target.hook_resource_uri(payload.hook_id);
     match state.webhook_write.test_limiter.check(&format!(
         "{}:{}",
-        target.audit_uri(),
+        target.canonical_identity(),
         payload.hook_id
     )) {
         rate_limit::RateLimitDecision::Allowed => {}
@@ -2463,6 +2472,15 @@ mod tests {
             )
         );
         assert!(WebhookUrlAllowlist::parse(&["::1".to_string()]).is_err());
+    }
+
+    #[test]
+    fn localhost_name_spellings_require_explicit_entries() {
+        assert!(host_requires_explicit_entry("localhost"));
+        assert!(host_requires_explicit_entry("localhost."));
+        assert!(host_requires_explicit_entry("Hooks.LocalHost."));
+        assert!(host_requires_explicit_entry("nested.localhost."));
+        assert!(!host_requires_explicit_entry("localhost.example.net"));
     }
 
     #[test]

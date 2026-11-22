@@ -440,6 +440,142 @@ async fn create_webhook_rejects_raw_and_unresolvable_secret_references() {
 }
 
 #[tokio::test]
+async fn webhook_validation_failures_do_not_consume_the_approval() {
+    // A non-allowlisted destination is rejected before the approval is used.
+    let harness = WebhookHarness::with_allowlist(&["other.example.net"]);
+    let state = harness.state.clone();
+    let request = approved(
+        &state,
+        webhook_request(
+            "create_webhook",
+            "Rawholding/example",
+            serde_json::json!({
+                "url": "https://hooks.example.net/forgejo",
+                "events": ["push"],
+                "active": true
+            }),
+        ),
+    );
+    let (status, payload, requests, _, _) = harness.call(executor(), request.clone()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{payload}");
+    assert!(requests.is_empty());
+    assert_approval_unconsumed(&state, &request);
+
+    // An unresolved secret reference is rejected before the approval is used.
+    let harness = WebhookHarness::with_allowlist(&["hooks.example.net"]);
+    let state = harness.state.clone();
+    let request = approved(
+        &state,
+        webhook_request(
+            "create_webhook",
+            "Rawholding/example",
+            serde_json::json!({
+                "url": "https://hooks.example.net/forgejo",
+                "events": ["push"],
+                "active": true,
+                "secret_ref": "env:WEBHOOK_TEST_ABSENT_REFERENCE_5DB1AC0"
+            }),
+        ),
+    );
+    let (status, payload, requests, _, _) = harness.call(executor(), request.clone()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{payload}");
+    assert!(requests.is_empty());
+    assert_approval_unconsumed(&state, &request);
+}
+
+fn assert_approval_unconsumed(state: &AppState, request: &McpProbeRequest) {
+    let mapping = state
+        .principal_mapper
+        .as_ref()
+        .unwrap()
+        .resolve(&executor())
+        .unwrap()
+        .clone();
+    assert!(
+        state
+            .approval_store
+            .as_ref()
+            .unwrap()
+            .validate(request, &executor(), &mapping)
+            .is_ok(),
+        "the rejected call must not consume the approval"
+    );
+}
+
+#[tokio::test]
+async fn organization_webhook_create_and_delete_are_governed() {
+    let harness = WebhookHarness::build_with_responses(
+        &["hooks.example.net"],
+        vec![
+            (201, serde_json::json!({"id": 17}).to_string()),
+            (200, hook_document_with_branch_filter("main")),
+        ],
+        3,
+    );
+    let request = approved(
+        &harness.state,
+        webhook_request(
+            "create_webhook",
+            "Rawholding",
+            serde_json::json!({
+                "url": "https://hooks.example.net/forgejo",
+                "events": ["push"],
+                "branch_filter": "main",
+                "active": true
+            }),
+        ),
+    );
+    let (status, payload, requests, events, audit_text) = harness.call(executor(), request).await;
+    assert_eq!(status, StatusCode::OK, "{payload}");
+    assert_eq!(
+        requests.iter().map(|request| request.line.as_str()).collect::<Vec<_>>(),
+        vec![
+            "POST /api/v1/orgs/Rawholding/hooks HTTP/1.1",
+            "GET /api/v1/orgs/Rawholding/hooks/17 HTTP/1.1",
+        ]
+    );
+    assert_eq!(
+        payload["result"]["webhook"]["resource_uri"],
+        "forgejo://organization-webhook/Rawholding/17"
+    );
+    let allow = events.last().unwrap();
+    assert_eq!(
+        allow.resource_uri.as_deref(),
+        Some("forgejo://organization-webhook/Rawholding/17")
+    );
+    assert_no_secret_leak(&payload, &audit_text, &visible_forbidden_values());
+
+    let harness = WebhookHarness::build_with_responses(
+        &["hooks.example.net"],
+        vec![
+            (200, hook_document()),
+            (204, String::new()),
+            (404, String::new()),
+        ],
+        3,
+    );
+    let request = approved(
+        &harness.state,
+        webhook_request(
+            "delete_webhook",
+            "Rawholding",
+            serde_json::json!({"hook_id": 17}),
+        ),
+    );
+    let (status, payload, requests, _, _) = harness.call(executor(), request).await;
+    assert_eq!(status, StatusCode::OK, "{payload}");
+    assert_eq!(
+        requests.iter().map(|request| request.line.as_str()).collect::<Vec<_>>(),
+        vec![
+            "GET /api/v1/orgs/Rawholding/hooks/17 HTTP/1.1",
+            "DELETE /api/v1/orgs/Rawholding/hooks/17 HTTP/1.1",
+            "GET /api/v1/orgs/Rawholding/hooks/17 HTTP/1.1",
+        ]
+    );
+    assert_eq!(payload["result"]["deleted"], true);
+}
+
+#[tokio::test]
 async fn create_webhook_sends_the_reference_value_and_returns_a_redacted_readback() {
     let secret_dir = std::env::temp_dir().join(format!("webhook-files-{}", Uuid::now_v7()));
     std::fs::create_dir_all(&secret_dir).unwrap();
@@ -510,6 +646,7 @@ async fn create_webhook_sends_the_reference_value_and_returns_a_redacted_readbac
         allow.resource_uri.as_deref(),
         Some("forgejo://repository-webhook/Rawholding/example/17")
     );
+    assert_eq!(allow.forgejo_status, Some(201));
     assert!(allow.approval_id.is_some());
     std::fs::remove_dir_all(secret_dir).unwrap();
 }
@@ -736,10 +873,9 @@ async fn create_webhook_reports_a_readback_mismatch_instead_of_success() {
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{payload}");
     assert_eq!(requests.len(), 2);
     assert!(payload["error"].as_str().unwrap().contains("active"));
-    assert_eq!(
-        events.last().unwrap().decision,
-        audit::AuditDecision::DownstreamFailure
-    );
+    let last = events.last().unwrap();
+    assert_eq!(last.decision, audit::AuditDecision::DownstreamFailure);
+    assert_eq!(last.forgejo_status, Some(201));
 }
 
 #[tokio::test]
@@ -782,7 +918,9 @@ async fn update_webhook_preserves_an_omitted_header_and_verifies_the_named_field
     assert!(requests[1].body.contains("\"branch_filter\":\"main\""));
     assert_eq!(payload["result"]["readback"]["verified"], true);
     assert_no_secret_leak(&payload, &audit_text, &visible_forbidden_values());
-    assert_eq!(events.last().unwrap().decision, audit::AuditDecision::Allow);
+    let allow = events.last().unwrap();
+    assert_eq!(allow.decision, audit::AuditDecision::Allow);
+    assert_eq!(allow.forgejo_status, Some(200));
 }
 
 #[tokio::test]
@@ -886,6 +1024,7 @@ async fn delete_webhook_proves_existence_and_requires_a_404_readback() {
     assert_no_secret_leak(&payload, &audit_text, &visible_forbidden_values());
     let allow = events.last().unwrap();
     assert_eq!(allow.url.as_deref(), Some("https://hooks.example.net/forgejo"));
+    assert_eq!(allow.forgejo_status, Some(204));
     assert!(allow.approval_id.is_some());
 }
 
@@ -993,7 +1132,14 @@ async fn test_webhook_is_repository_only_bounded_and_rate_limited() {
     assert_eq!(status, StatusCode::OK);
     let mut harness = WebhookHarness::build_with_responses(&["hooks.example.net"], Vec::new(), 1);
     harness.state.webhook_write = state.webhook_write.clone();
-    let (status, payload, requests, _, _) = harness.call(executor(), request).await;
+    // Forgejo resolves owner/repo case-insensitively, so a different case must
+    // hit the same per-hook bucket instead of minting a second allowance.
+    let mixed_case = webhook_request(
+        "test_webhook",
+        "rawholding/EXAMPLE",
+        serde_json::json!({"hook_id": 17}),
+    );
+    let (status, payload, requests, _, _) = harness.call(executor(), mixed_case).await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{payload}");
     assert!(requests.is_empty());
 }
@@ -1132,6 +1278,10 @@ async fn dry_run_previews_without_an_approval_or_forgejo_call() {
     assert_eq!(status, StatusCode::OK, "{payload}");
     assert!(requests.is_empty());
     assert_eq!(payload["result"]["would_execute"], false);
+    assert_eq!(
+        payload["target"],
+        "forgejo://repository/Rawholding/example"
+    );
     assert_eq!(
         payload["result"]["payload"]["secret_ref"],
         "env:WEBHOOK_TEST_DRY_RUN_SECRET"
