@@ -20,6 +20,7 @@ import fcntl
 import hashlib
 import json
 import os
+import platform
 import re
 import shutil
 import socket
@@ -44,6 +45,10 @@ SCHEMA = "forgejo-keycloak-rust-mcp-host-update/1"
 RECEIPT_SCHEMA = "forgejo-keycloak-rust-mcp-host-update-receipt/1"
 RELEASE_ID = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+-[0-9a-f]{12}$")
 DEFAULT_BINARY = "forgejo-keycloak-rust-mcpd"
+HOST_TARGETS = {
+    "x86_64": "x86_64-unknown-linux-gnu",
+    "aarch64": "aarch64-unknown-linux-gnu",
+}
 
 
 class UpdateError(Exception):
@@ -98,13 +103,37 @@ def release_directory(root: Path, identifier: str) -> Path:
     return root / "releases" / identifier
 
 
-def verify_staged_release(path: Path, expected_commit: str | None) -> dict[str, Any]:
+def host_expectations() -> dict[str, str]:
+    """Return the one validated source target this host may activate."""
+    system = platform.system().lower()
+    if system != "linux":
+        raise UpdateError(f"unsupported host platform: {system!r}; only Linux is supported")
+    machine = platform.machine().lower()
+    arch = {
+        "x86_64": "x86_64",
+        "amd64": "x86_64",
+        "aarch64": "aarch64",
+        "arm64": "aarch64",
+    }.get(machine)
+    if arch is None:
+        raise UpdateError(f"unsupported host architecture: {machine!r}")
+    target = HOST_TARGETS[arch]
+    return {"platform": "linux", "arch": arch, "target": target}
+
+
+def verify_staged_release(
+    path: Path,
+    expected_commit: str | None,
+    expectations: dict[str, str] | None = None,
+) -> dict[str, Any]:
     manifest_path = path / "manifest.json"
-    expectations = {"commit": expected_commit} if expected_commit else None
+    combined = dict(expectations or {})
+    if expected_commit:
+        combined["commit"] = expected_commit
     manifest = release_artifact.verify_manifest(
         manifest_path,
         path,
-        expectations=expectations,
+        expectations=combined or None,
         sums_path=path / "SHA256SUMS",
     )
     return manifest
@@ -264,7 +293,8 @@ def staging_receipt(
 
 def command_stage(args: argparse.Namespace) -> int:
     artifact_dir = Path(args.artifact_dir).resolve()
-    expectations = {"commit": args.expect_commit}
+    host = host_expectations()
+    expectations = {"commit": args.expect_commit, **host}
     if args.expect_tree:
         expectations["tree"] = args.expect_tree
     manifest = release_artifact.verify_manifest(
@@ -286,10 +316,15 @@ def command_stage(args: argparse.Namespace) -> int:
     )
 
     if target.exists():
-        installed = verify_staged_release(target, manifest["source"]["commit"])
+        installed = verify_staged_release(
+            target, manifest["source"]["commit"], host
+        )
         if installed["artifacts"] != manifest["artifacts"]:
             raise UpdateError(f"existing staged release differs from the manifest: {target}")
-        atomic_write_json(target / "staging-receipt.json", receipt)
+        if args.apply:
+            atomic_write_json(target / "staging-receipt.json", receipt)
+        else:
+            receipt["dry_run"] = True
         print(json.dumps(receipt, sort_keys=True))
         return 0
 
@@ -310,7 +345,7 @@ def command_stage(args: argparse.Namespace) -> int:
         shutil.copyfile(artifact_dir / "manifest.json", temporary / "manifest.json")
         shutil.copyfile(artifact_dir / "SHA256SUMS", temporary / "SHA256SUMS")
         atomic_write_json(temporary / "staging-receipt.json", receipt)
-        verify_staged_release(temporary, manifest["source"]["commit"])
+        verify_staged_release(temporary, manifest["source"]["commit"], host)
         for entry in temporary.iterdir():
             with entry.open("rb") as handle:
                 os.fsync(handle.fileno())
@@ -389,10 +424,216 @@ def plan_activation(
     }
 
 
+def activation_receipt_path(root: Path, identifier: str, operation_id: str) -> Path:
+    return root / "receipts" / f"{identifier}-activation-{operation_id}.json"
+
+
+def persist_activation_phase(
+    path: Path,
+    receipt: dict[str, Any],
+    phase: str,
+    *,
+    status: str | None = None,
+) -> bool:
+    """Persist one consequential phase, with an independent fallback on failure."""
+    receipt["phase"] = phase
+    receipt["updated_at"] = utc_now()
+    if status is not None:
+        receipt["status"] = status
+    try:
+        atomic_write_json(path, receipt)
+        return True
+    except OSError as error:
+        fallback = path.parent / "activation-fallback.jsonl"
+        record = {
+            "operation_id": receipt.get("operation_id"),
+            "release_id": receipt.get("release_id"),
+            "phase": phase,
+            "status": receipt.get("status"),
+            "error": str(error),
+            "created_at": utc_now(),
+        }
+        try:
+            fallback.parent.mkdir(parents=True, exist_ok=True)
+            with fallback.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(record, sort_keys=True) + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+        except OSError:
+            pass
+        print(json.dumps({"receipt_write_failed": record}, sort_keys=True), file=sys.stderr)
+        return False
+
+
+def health_matches_previous(health: dict[str, Any] | None, previous: dict[str, Any] | None) -> bool:
+    if not health or not previous or health.get("status") != "ok":
+        return False
+    if previous.get("build_commit") is not None:
+        return health.get("build_commit") == previous["build_commit"]
+    # A legacy build may not embed build_commit/build_tree. Match the identity
+    # it did expose and refuse a replacement build that suddenly adds one.
+    if health.get("build_commit") is not None:
+        return False
+    return (
+        health.get("service") == previous.get("service")
+        and health.get("version") == previous.get("version")
+    )
+
+
+def wait_for_previous_health(
+    url: str, previous: dict[str, Any], timeout_seconds: float
+) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout_seconds
+    last: dict[str, Any] | None = None
+    while time.monotonic() < deadline:
+        health = fetch_health(url)
+        if health is not None:
+            last = health
+            if health_matches_previous(health, previous):
+                return health
+        time.sleep(0.2)
+    raise UpdateError(
+        f"rollback health did not match the verified previous identity: {last!r}"
+    )
+
+
+def rollback_to_previous(
+    args: argparse.Namespace,
+    root: Path,
+    receipt_path: Path,
+    receipt: dict[str, Any],
+    previous_copy: Path | None,
+    previous_digest: str | None,
+    previous_health: dict[str, Any] | None,
+    failed_main_pid: str | None,
+    cause: Exception,
+) -> str:
+    """Quiesce the failed replacement, restore, and verify the previous process."""
+    receipt["failure"] = {"class": type(cause).__name__, "detail": str(cause)}
+    if (
+        previous_copy is None
+        or not previous_copy.is_file()
+        or not previous_digest
+        or not previous_health
+    ):
+        receipt["status"] = "rollback_failed"
+        receipt["recovery_stage"] = "previous-baseline-missing"
+        persist_activation_phase(receipt_path, receipt, "rollback_failed")
+        return "rollback_failed"
+
+    # The failed new daemon may still be active even when systemctl start
+    # returned; stop it under the same finite policy before restoring bytes.
+    if failed_main_pid is None:
+        try:
+            _, failed_main_pid = service_state(args.systemctl, args.service)
+        except (UpdateError, OSError, subprocess.SubprocessError):
+            failed_main_pid = None
+    persist_activation_phase(
+        receipt_path, receipt, "rollback_stopping", status="rollback_pending"
+    )
+    try:
+        stopped = systemctl(args.systemctl, "stop", args.service)
+    except (OSError, subprocess.SubprocessError) as error:
+        receipt["status"] = "rollback_failed"
+        receipt["recovery_stage"] = "stop-unproved-new-daemon-possibly-active"
+        receipt["rollback_detail"] = str(error)
+        persist_activation_phase(receipt_path, receipt, "rollback_failed")
+        return "rollback_failed"
+    if stopped.returncode != 0:
+        receipt["status"] = "rollback_failed"
+        receipt["recovery_stage"] = "stop-failed-new-daemon-still-active"
+        receipt["rollback_detail"] = stopped.stderr.strip()
+        persist_activation_phase(receipt_path, receipt, "rollback_failed")
+        return "rollback_failed"
+    try:
+        wait_for_state(
+            args.systemctl, args.service, {"inactive", "failed"}, args.stop_timeout
+        )
+    except (UpdateError, OSError, subprocess.SubprocessError) as error:
+        receipt["status"] = "rollback_failed"
+        receipt["recovery_stage"] = "new-daemon-stop-unproved"
+        receipt["rollback_detail"] = str(error)
+        persist_activation_phase(receipt_path, receipt, "rollback_failed")
+        return "rollback_failed"
+
+    persist_activation_phase(receipt_path, receipt, "rollback_installing")
+    binary_target = Path(args.binary_target)
+    try:
+        temporary = binary_target.with_name(
+            f".{binary_target.name}.{uuid.uuid4().hex}.rollback"
+        )
+        shutil.copyfile(previous_copy, temporary)
+        temporary.chmod(0o755)
+        with temporary.open("rb") as handle:
+            os.fsync(handle.fileno())
+        os.replace(temporary, binary_target)
+        directory = os.open(binary_target.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+        restored_digest = sha256_file(binary_target)
+        if restored_digest != previous_digest:
+            raise UpdateError("restored binary digest does not match the verified previous binary")
+    except (OSError, UpdateError) as error:
+        receipt["status"] = "rollback_failed"
+        receipt["recovery_stage"] = "restore-failed"
+        receipt["rollback_detail"] = str(error)
+        persist_activation_phase(receipt_path, receipt, "rollback_failed")
+        return "rollback_failed"
+
+    persist_activation_phase(receipt_path, receipt, "rollback_starting")
+    try:
+        started = systemctl(args.systemctl, "start", args.service)
+    except (OSError, subprocess.SubprocessError) as error:
+        receipt["status"] = "rollback_failed"
+        receipt["recovery_stage"] = "previous-start-unproved"
+        receipt["rollback_detail"] = str(error)
+        persist_activation_phase(receipt_path, receipt, "rollback_failed")
+        return "rollback_failed"
+    if started.returncode != 0:
+        receipt["status"] = "rollback_failed"
+        receipt["recovery_stage"] = "previous-start-failed"
+        receipt["rollback_detail"] = started.stderr.strip()
+        persist_activation_phase(receipt_path, receipt, "rollback_failed")
+        return "rollback_failed"
+    try:
+        health = wait_for_previous_health(
+            args.health_url, previous_health, args.start_timeout
+        )
+        state, main_pid = service_state(args.systemctl, args.service)
+        if state != "active":
+            raise UpdateError(f"rollback service state is {state!r}, not active")
+        if failed_main_pid is not None and main_pid == failed_main_pid:
+            raise UpdateError(
+                "rollback active PID is still the failed replacement process"
+            )
+    except (UpdateError, OSError, subprocess.SubprocessError) as error:
+        receipt["status"] = "rollback_failed"
+        receipt["recovery_stage"] = "previous-identity-unproved"
+        receipt["rollback_detail"] = str(error)
+        persist_activation_phase(receipt_path, receipt, "rollback_failed")
+        return "rollback_failed"
+
+    receipt.update(
+        {
+            "status": "rolled_back",
+            "recovery_stage": "verified-previous",
+            "rolled_back_sha256": restored_digest,
+            "rolled_back_health": health,
+            "active_main_pid": main_pid,
+            "rolled_back_at": utc_now(),
+        }
+    )
+    persist_activation_phase(receipt_path, receipt, "rolled_back")
+    return "rolled_back"
+
+
 def command_activate(args: argparse.Namespace) -> int:
     root = Path(args.release_root).resolve()
     target = release_directory(root, args.release_id)
-    manifest = verify_staged_release(target, None)
+    host = host_expectations()
+    manifest = verify_staged_release(target, None, host)
     plan = plan_activation(args, manifest, args.release_id, target)
     if plan["operation_receipts"]["ambiguous"] and not args.acknowledge_ambiguous_receipts:
         raise UpdateError(
@@ -402,12 +643,15 @@ def command_activate(args: argparse.Namespace) -> int:
     if plan["already_active"]:
         plan["status"] = "already_active"
         if args.apply:
+            identifier = uuid.uuid4().hex
             atomic_write_json(
-                root / "receipts" / f"{args.release_id}-activation-{time.time_ns()}.json",
+                activation_receipt_path(root, args.release_id, identifier),
                 {
                     "schema": RECEIPT_SCHEMA,
                     "kind": "activation",
                     "status": "already_active",
+                    "phase": "verified-already-active",
+                    "operation_id": identifier,
                     "created_at": utc_now(),
                     "host_id": args.host_id or socket.gethostname(),
                     "actor": args.actor,
@@ -420,40 +664,92 @@ def command_activate(args: argparse.Namespace) -> int:
         plan["status"] = "planned"
         print(json.dumps(plan, sort_keys=True))
         return 0
+    if not plan["health"] or plan["health"].get("status") != "ok":
+        raise UpdateError(
+            "pre-activation health is not ready; refusing an update without a "
+            "verifiable rollback baseline"
+        )
 
     lock = ensure_lock(root)
-    service_stopped = False
+    operation_id = uuid.uuid4().hex
+    receipt_path = activation_receipt_path(root, args.release_id, operation_id)
+    binary_target = Path(args.binary_target)
     previous_copy: Path | None = None
+    previous_digest: str | None = plan["current_binary_sha256"]
+    previous_health: dict[str, Any] | None = plan["health"]
+    service_stopped = False
+    failed_main_pid: str | None = None
+    receipt: dict[str, Any] = {
+        "schema": RECEIPT_SCHEMA,
+        "kind": "activation",
+        "status": "prepared",
+        "phase": "prepared",
+        "operation_id": operation_id,
+        "release_id": args.release_id,
+        "host_id": args.host_id or socket.gethostname(),
+        "actor": args.actor,
+        "created_at": utc_now(),
+        "updated_at": utc_now(),
+        "plan": plan,
+    }
     try:
-        receipt: dict[str, Any] = {
-            "schema": RECEIPT_SCHEMA,
-            "kind": "activation",
-            "release_id": args.release_id,
-            "host_id": args.host_id or socket.gethostname(),
-            "actor": args.actor,
-            "created_at": utc_now(),
-            "plan": plan,
-        }
-        binary_target = Path(args.binary_target)
+        # Re-read the live baseline under the host lock. The plan may be a few
+        # seconds old; an intervening restart or binary swap must not make a
+        # stale digest the rollback target.
+        live_digest = (
+            sha256_file(binary_target) if binary_target.is_file() else None
+        )
+        if live_digest != previous_digest:
+            raise UpdateError(
+                "the live binary changed after planning; re-run activate against the current state"
+            )
+        live_health = fetch_health(args.health_url) if args.health_url else None
+        if live_health is None or live_health.get("status") != "ok":
+            raise UpdateError(
+                "the live gateway health is unavailable after planning; refusing an update without a current baseline"
+            )
+        previous_digest = live_digest
+        previous_health = live_health
+        receipt["baseline_health"] = live_health
+
+        # A verified backup is part of the durable intent. It is a filesystem
+        # copy only; no service or live binary changes yet.
         if binary_target.is_file():
-            previous_dir = root / "previous" / f"{time.time_ns()}-{sha256_file(binary_target)[:12]}"
+            previous_dir = root / "previous" / f"{time.time_ns()}-{(previous_digest or 'none')[:12]}"
             previous_dir.mkdir(parents=True, exist_ok=False)
             previous_copy = previous_dir / binary_target.name
             shutil.copy2(binary_target, previous_copy)
+            copied_digest = sha256_file(previous_copy)
+            if previous_digest is not None and copied_digest != previous_digest:
+                raise UpdateError("backup copy does not match the current binary digest")
+            previous_digest = copied_digest
             receipt["previous_binary"] = {
                 "path": str(previous_copy),
-                "sha256": sha256_file(previous_copy),
+                "sha256": copied_digest,
             }
+        elif previous_digest is not None:
+            raise UpdateError("current binary digest exists but the binary is missing")
 
+        # Persist operation identity, intended revision, verified backup and
+        # phase before the first service/binary mutation.
+        if not persist_activation_phase(receipt_path, receipt, "prepared"):
+            raise UpdateError(
+                "activation intent could not be persisted; no service change was made"
+            )
+
+        persist_activation_phase(receipt_path, receipt, "stopping")
         stopped = systemctl(args.systemctl, "stop", args.service)
         if stopped.returncode != 0:
-            receipt["status"] = "stop_failed"
-            receipt["detail"] = stopped.stderr.strip()
-            atomic_write_json(root / "receipts" / f"{args.release_id}-activation-{time.time_ns()}.json", receipt)
             raise UpdateError(f"systemctl stop failed: {stopped.stderr.strip()}")
-        wait_for_state(args.systemctl, args.service, {"inactive", "failed"}, args.stop_timeout)
+        # The stop request was accepted; even if the subsequent state wait
+        # fails, recovery must treat the service as possibly stopped.
         service_stopped = True
+        wait_for_state(
+            args.systemctl, args.service, {"inactive", "failed"}, args.stop_timeout
+        )
+        persist_activation_phase(receipt_path, receipt, "stopped")
 
+        persist_activation_phase(receipt_path, receipt, "installing")
         temporary = binary_target.with_name(f".{binary_target.name}.{uuid.uuid4().hex}.new")
         shutil.copyfile(target / args.binary_name, temporary)
         temporary.chmod(0o755)
@@ -468,12 +764,16 @@ def command_activate(args: argparse.Namespace) -> int:
         installed_digest = sha256_file(binary_target)
         if installed_digest != plan["staged_binary_sha256"]:
             raise UpdateError("installed binary digest does not match the staged manifest")
+        persist_activation_phase(receipt_path, receipt, "installed")
 
+        persist_activation_phase(receipt_path, receipt, "starting")
         started = systemctl(args.systemctl, "start", args.service)
         if started.returncode != 0:
-            receipt["status"] = "start_failed"
-            receipt["detail"] = started.stderr.strip()
             raise UpdateError(f"systemctl start failed: {started.stderr.strip()}")
+        try:
+            _, failed_main_pid = service_state(args.systemctl, args.service)
+        except (UpdateError, OSError, subprocess.SubprocessError):
+            failed_main_pid = None
         health = wait_for_health(
             args.health_url, plan["source_commit"], args.start_timeout
         )
@@ -490,48 +790,59 @@ def command_activate(args: argparse.Namespace) -> int:
                 "completed_at": utc_now(),
             }
         )
-        atomic_write_json(
-            root / "receipts" / f"{args.release_id}-activation-{time.time_ns()}.json",
-            receipt,
-        )
-        atomic_write_json(
-            root / "active.json",
-            {
-                "schema": SCHEMA,
-                "release_id": args.release_id,
-                "source_commit": plan["source_commit"],
-                "source_tree": plan["source_tree"],
-                "binary_sha256": installed_digest,
-                "health": health,
-                "activated_at": utc_now(),
-            },
-        )
+        persisted = persist_activation_phase(receipt_path, receipt, "active")
+        try:
+            atomic_write_json(
+                root / "active.json",
+                {
+                    "schema": SCHEMA,
+                    "release_id": args.release_id,
+                    "source_commit": plan["source_commit"],
+                    "source_tree": plan["source_tree"],
+                    "binary_sha256": installed_digest,
+                    "health": health,
+                    "activated_at": utc_now(),
+                },
+            )
+        except OSError as error:
+            receipt["active_receipt_publish_error"] = str(error)
+            print(
+                json.dumps(
+                    {"active_receipt_publish_error": str(error), "phase": "active"},
+                    sort_keys=True,
+                ),
+                file=sys.stderr,
+            )
+            persisted = persist_activation_phase(receipt_path, receipt, "active") and persisted
         print(json.dumps(receipt, sort_keys=True))
-        return 0
-    except UpdateError as error:
-        # A failed start is not silently left running; roll back if we have a
-        # copied previous binary and the service is not healthy.
-        receipt_path = root / "receipts" / f"{args.release_id}-activation-{time.time_ns()}.json"
-        if service_stopped and previous_copy and previous_copy.is_file():
-            try:
-                temporary = Path(args.binary_target).with_name(
-                    f".{Path(args.binary_target).name}.{uuid.uuid4().hex}.rollback"
-                )
-                shutil.copyfile(previous_copy, temporary)
-                temporary.chmod(0o755)
-                os.replace(temporary, args.binary_target)
-                systemctl(args.systemctl, "start", args.service)
-                receipt["status"] = "rolled_back"
-                receipt["detail"] = str(error)
-                receipt["rolled_back_at"] = utc_now()
-                receipt["rolled_back_sha256"] = sha256_file(Path(args.binary_target))
-            except OSError as rollback_error:
-                receipt["status"] = "rollback_failed"
-                receipt["detail"] = f"{error}; rollback also failed: {rollback_error}"
+        return 0 if persisted else 1
+    except Exception as error:
+        receipt["error"] = str(error)
+        receipt["error_class"] = type(error).__name__
+        if isinstance(error, subprocess.TimeoutExpired):
+            receipt["status"] = "unknown"
+            receipt["recovery_stage"] = "subprocess-timeout-unreconciled"
+            persist_activation_phase(receipt_path, receipt, receipt.get("phase", "unknown"))
+        elif service_stopped and previous_copy is not None:
+            rollback_to_previous(
+                args,
+                root,
+                receipt_path,
+                receipt,
+                previous_copy,
+                previous_digest,
+                previous_health,
+                failed_main_pid,
+                error,
+            )
+        elif service_stopped:
+            receipt["status"] = "rollback_failed"
+            receipt["recovery_stage"] = "no-previous-binary-service-stopped"
+            persist_activation_phase(receipt_path, receipt, receipt.get("phase", "failed"))
         else:
             receipt["status"] = "activation_failed"
-            receipt["detail"] = str(error)
-        atomic_write_json(receipt_path, receipt)
+            receipt["recovery_stage"] = "before-service-mutation"
+            persist_activation_phase(receipt_path, receipt, receipt.get("phase", "failed"))
         print(json.dumps(receipt, sort_keys=True))
         raise
     finally:
@@ -547,7 +858,7 @@ def command_reconcile(args: argparse.Namespace) -> int:
     if not identifier:
         raise UpdateError("no release id was supplied and no active receipt exists")
     target = release_directory(root, identifier)
-    manifest = verify_staged_release(target, None)
+    manifest = verify_staged_release(target, None, host_expectations())
     health = fetch_health(args.health_url) if args.health_url else None
     binary = Path(args.binary_target)
     installed_digest = sha256_file(binary) if binary.is_file() else None
@@ -644,7 +955,12 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return args.handler(args)
-    except (UpdateError, release_artifact.ReleaseArtifactError, OSError) as error:
+    except (
+        UpdateError,
+        release_artifact.ReleaseArtifactError,
+        OSError,
+        subprocess.SubprocessError,
+    ) as error:
         print(f"host update error: {error}", file=sys.stderr)
         return 1
 

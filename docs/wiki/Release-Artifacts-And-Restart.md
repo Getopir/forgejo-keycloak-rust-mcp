@@ -38,11 +38,16 @@ The gateway service never updates itself. A separate host coordinator uses
 `tools/host_release_update.py` to stage a verified artifact, record a staging
 receipt, stop the service, atomically replace the binary, start the service and
 wait for `/health` to confirm the expected build and `operation_receipts=configured`.
-Durable activation, rollback and reconciliation receipts are written under the
-release root. The tool preserves the environment file, principal map, PAT
-references, approval/PR queue stores and operation receipts by digest only;
-activation refuses unresolved operation receipts until an operator explicitly
-acknowledges them.
+Staging refuses a wrong host platform/architecture/target before creating host
+state, and a dry run does not rewrite an existing receipt. Activation persists
+an operation intent and each phase before mutating the service; rollback
+quiesces the failed daemon, restores and verifies the previous binary and
+previous health/PID before recording `rolled_back`. A service-manager timeout
+records `unknown` without automatic retry. Durable activation, rollback and
+reconciliation receipts are written under the release root. The tool preserves
+the environment file, principal map, PAT references, approval/PR queue stores
+and operation receipts by digest only; activation refuses unresolved operation
+receipts until an operator explicitly acknowledges them.
 
 The full command sequence, preserved paths and rollback behavior are documented
 in the repository at

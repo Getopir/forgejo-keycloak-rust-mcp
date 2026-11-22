@@ -128,7 +128,28 @@ where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
     let (http_drain_tx, http_drain_rx) = tokio::sync::oneshot::channel::<()>();
-    let (signal_seen_tx, signal_seen_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            let _ = http_drain_rx.await;
+        })
+        .into_future();
+    serve_gateway_future(server, lifecycle, drain_timeout, shutdown, http_drain_tx).await
+}
+
+/// The actual bounded lifecycle barrier, factored out so every completion
+/// path is exercised with the same tracked-work drain.
+async fn serve_gateway_future<S, F>(
+    server: S,
+    lifecycle: ServiceLifecycle,
+    drain_timeout: Duration,
+    shutdown: F,
+    http_drain_tx: tokio::sync::oneshot::Sender<()>,
+) -> anyhow::Result<ShutdownOutcome>
+where
+    S: std::future::Future<Output = std::io::Result<()>>,
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let (signal_seen_tx, mut signal_seen_rx) = tokio::sync::oneshot::channel::<()>();
     let signal_lifecycle = lifecycle.clone();
     tokio::spawn(async move {
         shutdown.await;
@@ -137,29 +158,33 @@ where
         let _ = signal_seen_tx.send(());
     });
 
-    let server = axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            let _ = http_drain_rx.await;
-        })
-        .into_future();
     tokio::pin!(server);
 
-    tokio::select! {
+    // Either a signal or the HTTP server completing ends ingress. Both paths
+    // must then join the same tracked-work drain: a disconnected caller can
+    // leave a durable operation task while the server itself has no remaining
+    // connection, so returning as soon as the server future is ready would
+    // report a clean drain with unfinished work.
+    let server_completed = tokio::select! {
         result = &mut server => {
             result.map_err(anyhow::Error::from)?;
-            return Ok(ShutdownOutcome::Drained);
+            lifecycle.begin_shutdown();
+            true
         }
-        _ = signal_seen_rx => {}
-    }
+        _ = &mut signal_seen_rx => false,
+    };
 
     tracing::info!(
         drain_timeout_seconds = drain_timeout.as_secs(),
         outstanding_operations = lifecycle.outstanding(),
+        server_completed,
         "graceful shutdown started; refusing new work and draining accepted work"
     );
 
     let drain = async {
-        (&mut server).await.map_err(anyhow::Error::from)?;
+        if !server_completed {
+            (&mut server).await.map_err(anyhow::Error::from)?;
+        }
         lifecycle.wait().await;
         Ok::<(), anyhow::Error>(())
     };
@@ -232,6 +257,70 @@ mod tests {
             assert_eq!(lifecycle.outstanding(), 1);
             never.notify_one();
         });
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_already_completed_server_cannot_bypass_the_tracked_work_drain() {
+        let lifecycle = ServiceLifecycle::new();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let signal = release.clone();
+        let handle = lifecycle
+            .spawn(async move {
+                signal.notified().await;
+            })
+            .expect("work admitted before shutdown");
+
+        // The HTTP server is already complete while one detached task is held.
+        let outcome = serve_gateway_future(
+            async { Ok::<(), std::io::Error>(()) },
+            lifecycle.clone(),
+            Duration::from_millis(75),
+            std::future::pending(),
+            tokio::sync::oneshot::channel().0,
+        )
+        .await
+        .expect("barrier result");
+        assert_eq!(
+            outcome,
+            ShutdownOutcome::ForcedTimeout,
+            "a completed server must not report a clean drain with held work"
+        );
+        assert_eq!(lifecycle.outstanding(), 1);
+
+        release.notify_one();
+        handle.await.unwrap();
+        lifecycle.wait().await;
+        assert_eq!(lifecycle.outstanding(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_already_completed_server_reports_drained_only_after_tracked_work_finishes() {
+        let lifecycle = ServiceLifecycle::new();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let signal = release.clone();
+        let handle = lifecycle
+            .spawn(async move {
+                signal.notified().await;
+            })
+            .expect("work admitted before shutdown");
+        let releaser = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            release.notify_one();
+        });
+
+        let outcome = serve_gateway_future(
+            async { Ok::<(), std::io::Error>(()) },
+            lifecycle.clone(),
+            Duration::from_secs(2),
+            std::future::pending(),
+            tokio::sync::oneshot::channel().0,
+        )
+        .await
+        .expect("barrier result");
+        assert_eq!(outcome, ShutdownOutcome::Drained);
+        releaser.await.unwrap();
+        handle.await.unwrap();
+        assert_eq!(lifecycle.outstanding(), 0);
     }
 
     #[test]

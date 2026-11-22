@@ -134,7 +134,11 @@ python3 tools/host_release_update.py stage \
 
 The release id is `<version>-<commit-prefix>`; staged files live under
 `/var/lib/forgejo-mcpd/releases/<release-id>/` with
-`staging-receipt.json`.
+`staging-receipt.json`. Staging verifies the manifest against the actual host
+platform, architecture and target (`linux`, `x86_64`/`aarch64`) before creating
+any host state, so a correctly hashed artifact for another platform is refused.
+A dry run on an already staged release verifies and reports it without
+rewriting its receipt.
 
 Inspect the activation plan without changing the host:
 
@@ -154,12 +158,23 @@ python3 tools/host_release_update.py activate \
 ```
 
 Add `--apply` only after an independent review of the plan. With `--apply` the
-tool takes an exclusive host lock, copies the current binary to a versioned
-`previous/` directory, stops the service, atomically replaces the binary,
-starts the service and waits for `/health` to report `status=ok`, the expected
-`build_commit` and `operation_receipts=configured`. Activation fails if any of
-those do not hold, and a failed start restores the previous binary and records
-a `rolled_back` receipt.
+tool takes an exclusive host lock, copies and verifies the current binary into
+a versioned `previous/` directory, persists and fsyncs an activation intent
+with an operation id and the verified previous digest, and only then stops the
+service. It records each consequential phase (`prepared`, `stopping`,
+`stopped`, `installing`, `installed`, `starting`, `active`) so an interrupted
+or failed process can be reconstructed.
+
+Activation refuses to proceed without a ready pre-activation health baseline,
+so rollback always has a previous identity to verify. A failed start is never
+reported as success while the replacement daemon may still be running. Rollback first stops and quiesces the failed unit under the
+finite stop policy, restores the previous binary, verifies its digest, starts
+it and verifies the previous health/build identity and a changed main PID.
+Only that complete proof records `rolled_back`. Missing proof records
+`rollback_failed` with a recovery stage. A service-manager timeout records
+`unknown`; it is not treated as proof that the service stopped and is not
+retried automatically. A failed receipt write goes to an independent
+`activation-fallback.jsonl` diagnostic line.
 
 Durable receipts are written atomically under
 `/var/lib/forgejo-mcpd/receipts/` and the current release is recorded in
