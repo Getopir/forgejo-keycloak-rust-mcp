@@ -93,8 +93,12 @@ The endpoint validates the token and evaluates policy for these registered opera
 - `create_release`
 - `upload_release_asset`
 - `merge_pull_request`
+- `get_pull_request_operation_receipt`
+- `release_pull_request_operation`
 - `update_pull_request_branch`
 - `delete_repository`
+
+A merge may carry an `operation_lease` binding one exact operation to a stable `operation_id`, the canonical payload digest, and the broker lease, fence, host and instance. With `FORGEJO_MCPD_OPERATION_RECEIPT_DIR`, the gateway persists a durable record before dispatch, marks it `dispatched` immediately before the upstream call, and writes a terminal receipt only from authoritative readback. `get_pull_request_operation_receipt` reconciles an interrupted call after restart without trusting a caller PID or a self-reported status; an unchanged object stays `unknown`. `release_pull_request_operation` refuses any dispatched or unknown operation. The receipt store is one shared directory with exclusive file locking and atomic replacement; a corrupt record fails closed.
 
 `gateway_probe` returns identity and policy metadata. `list_repository_metadata` executes a read-only Forgejo API lookup when principal mapping and Forgejo URL settings are configured.
 

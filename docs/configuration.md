@@ -30,6 +30,8 @@
 | `--audit-log` | `FORGEJO_MCPD_AUDIT_LOG` | No | Path to an append-only JSONL file that receives structured audit events. |
 | `--approval-ttl-seconds` | `FORGEJO_MCPD_APPROVAL_TTL_SECONDS` | No | Approval lifetime in seconds. Defaults to `900`. |
 | `--require-merge-reservation` | `FORGEJO_MCPD_REQUIRE_MERGE_RESERVATION` | No | Require one atomic per-pull-request merge reservation, admitted by `create_approval` only after the ordered pre-merge checks. Off by default; an unconfigured gateway keeps the pre-reservation approval behavior. |
+| `--operation-receipt-dir` | `FORGEJO_MCPD_OPERATION_RECEIPT_DIR` | No | Durable directory for gateway-owned operation receipts. When unset the receipt provider is disabled and any call that supplies `operation_lease` fails closed before dispatch. Use one persistent directory shared by every gateway process. |
+| `--operation-observer-id` | `FORGEJO_MCPD_OPERATION_OBSERVER_ID` | No | Identity this gateway records as the authoritative observer on every receipt. Defaults to `forgejo-mcpd-gateway`; it is never a caller argument. |
 | `--runner-token-dir` | `FORGEJO_MCPD_RUNNER_TOKEN_DIR` | No | Directory for mode-0600 staged runner registration-token files. Defaults to `runner-tokens` beside the approval store. Required for `get_action_runner_registration_token`; configure it beneath a volume the bounded host step can read. |
 | `--runner-token-ttl-seconds` | `FORGEJO_MCPD_RUNNER_TOKEN_TTL_SECONDS` | No | Lifetime of a staged runner registration-token file in seconds. Defaults to `900`; accepted range is 60 through 3600. |
 | `--agent-rate-limit-requests` | `FORGEJO_MCPD_AGENT_RATE_LIMIT_REQUESTS` | No | Token-bucket capacity for each enabled mapped agent. Defaults to `600`. |
@@ -42,7 +44,7 @@
 
 ## Forgejo Compatibility Check
 
-Repository queue limits use `FORGEJO_MCPD_PR_QUEUE_LIMITS=example/project=5` and a persistent `FORGEJO_MCPD_PR_QUEUE_DIR`. Create and reopen share atomic admission across gateway processes using that store. Dry runs never reserve capacity. See [queue configuration, receipts and uncertain-attempt recovery](pr-queue-admission.md) before enabling multiple writers.
+Repository queue limits use `FORGEJO_MCPD_PR_QUEUE_LIMITS=example/project=5` and a persistent `FORGEJO_MCPD_PR_QUEUE_DIR`. Create and reopen share atomic admission across gateway processes using that store. Dry runs never reserve capacity. See [queue configuration, receipts and uncertain-attempt recovery](pr-queue-admission.md) before enabling multiple writers. Operation-receipt configuration and restart reconciliation are described in [durable operation receipts](mcp-functions.md#durable-operation-receipts).
 
 Review listing and pull-request diff reads use the configured Forgejo request timeout as one whole-operation deadline. Diff metadata and text cannot each consume a separate full timeout. `RUST_LOG=info` enables request-ID and phase-only diagnostic progress; it never logs review bodies, logs, tokens, or upstream error bodies. Configure `FORGEJO_MCPD_AUDIT_LOG` for durable authorization and downstream-failure records. Keep the caller timeout longer than the configured operation deadline and leave time for identity validation and response delivery.
 

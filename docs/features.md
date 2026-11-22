@@ -77,6 +77,8 @@ Enabled mapped agents use bounded in-memory token buckets keyed by normalized Ke
 - `update_webhook`
 - `delete_webhook`
 - `test_webhook`
+- `get_pull_request_operation_receipt`
+- `release_pull_request_operation`
 
 List tools use server-capped `limit` and page-token `cursor` values. Summaries return stable `forgejo://...` resource URIs.
 
@@ -101,6 +103,8 @@ High-risk operations use file-backed, single-use approval records:
 With `FORGEJO_MCPD_REQUIRE_MERGE_RESERVATION`, a merge approval is additionally the pull request's single integration reservation: the ordered open/unmerged, exact-head, independent-approval and required-check answers are recorded on it, a second principal is refused while it is active, an active takeover needs a bounded justification, expiry is explicit, and an already-merged pull request settles without error while revoking the unused record.
 
 Webhook writes are the persistent data-egress surface: `create_webhook`, `update_webhook`, and `delete_webhook` use `forgejo:webhook:write`, `write_mutating`/`destructive` risk, and a different-principal exact-payload approval whose payload is the normalized hook body. `secret_ref` and `authorization_header_ref` are `env:`/`file:` references only; values resolve server-side and never enter a response, audit record, error, or log. The destination must match `FORGEJO_MCPD_WEBHOOK_URL_ALLOWLIST` with no default entries, and `test_webhook` revalidates the stored URL before one rate-limited delivery. Create and update verify a redacted readback; delete proves existence and requires a `404` readback.
+
+A merge may carry an `operation_lease` with a stable `operation_id`, the canonical merge-payload digest, and the exact broker lease, fence, host and instance. With `FORGEJO_MCPD_OPERATION_RECEIPT_DIR` configured, the gateway persists a durable intent before dispatch, records `dispatched` immediately before the upstream call, and returns a terminal receipt only from its own authoritative readback. `get_pull_request_operation_receipt` reconciles after a caller or gateway restart: merge readback proves success, an unchanged object stays `unknown` and never authorises release, and `release_pull_request_operation` refuses every dispatched or unknown operation. A receipt-bearing call without a configured store fails closed.
 
 Protected-branch merge and destructive repository administration retain approval. Ordinary file, branch, pull-request, release, release-asset, and wiki work relies on mapped identity, scopes, Forgejo ACLs, and audit records without requiring a second principal. `upload_release_asset` consumes an at-most-8-MiB hash-bound staged payload only after Forgejo accepts the multipart upload. Successful `create_pull_request` responses return a normalized PR directly at `result.pull_request` and a richer `result.readback`; sparse Forgejo create responses trigger authoritative base/head or open-PR readback. Merge reads back the PR by number, reports exact failing check contexts, and closes open no-diff PRs as stale with a comment.
 

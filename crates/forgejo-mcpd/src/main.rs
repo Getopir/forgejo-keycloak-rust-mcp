@@ -16,14 +16,19 @@ use forgejo::{
     ActionLogError, ActionLogLimits, ActionLogRequest, ActionRunJobsRequest, BranchTarget,
     CreateBranchOptions, CreateIssueOptions, CreateOrganizationTeamOptions,
     CreatePullRequestOptions, CreateReleaseOptions, DeleteActionRunnerOptions, ForgejoClient,
-    ForgejoError, MergePullRequestOptions, NumberedTarget, PageRequest, REQUIRED_FORGEJO_VERSION,
-    REVIEWER_SELECTION_RULE, RepositoryFileTarget, RepositoryFileWriteOptions, RepositoryMetadata,
-    RepositoryTarget, RequestReviewersOptions, RunnerScopeTarget, UpdateBranchProtectionOptions,
-    UpdateIssueStateOptions, UpdatePullRequestBranchOptions, UpdatePullRequestOptions,
-    UpdateRepositoryOptions, UploadReleaseAssetOptions, WebhookHookOptions, WebhookTarget,
-    WikiPageOptions, blocking_required_contexts_for_checks,
+    ForgejoError, MergePullRequestOptions, NumberedTarget, PageRequest, PullRequestReadback,
+    REQUIRED_FORGEJO_VERSION, REVIEWER_SELECTION_RULE, RepositoryFileTarget,
+    RepositoryFileWriteOptions, RepositoryMetadata, RepositoryTarget, RequestReviewersOptions,
+    RunnerScopeTarget, UpdateBranchProtectionOptions, UpdateIssueStateOptions,
+    UpdatePullRequestBranchOptions, UpdatePullRequestOptions, UpdateRepositoryOptions,
+    UploadReleaseAssetOptions, WebhookHookOptions, WebhookTarget, WikiPageOptions,
+    blocking_required_contexts_for_checks,
 };
 use identity::JwtValidator;
+use operation_receipt::{
+    OperationLease, OperationReceipt, OperationReceiptStore, ReceiptError, ReceiptPrincipal,
+    ReceiptReadback, ReceiptStatus,
+};
 use policy::OperationRegistry;
 use pr_queue::{AdmissionAttempt, AdmissionReceipt, PrQueueStore, QueueError, QueueLease};
 use principal::{DelegatedHeader, PrincipalMapper, PrincipalMapping, TrustedHeaderConfig};
@@ -51,6 +56,9 @@ mod commit_manifest;
 mod content_staging;
 mod forgejo;
 mod hex;
+mod operation_receipt;
+#[cfg(test)]
+mod operation_receipt_tests;
 mod pr_queue;
 #[cfg(test)]
 mod pr_queue_tests;
@@ -187,6 +195,20 @@ struct Args {
     pr_queue_dir: Option<PathBuf>,
     #[arg(long, env = "FORGEJO_MCPD_PR_QUEUE_LIMITS", value_delimiter = ',')]
     pr_queue_limit: Vec<String>,
+    /// Durable directory for gateway-owned operation receipts. When unset the
+    /// receipt provider is disabled and every receipt-bearing call fails
+    /// closed rather than executing without durable evidence.
+    #[arg(long, env = "FORGEJO_MCPD_OPERATION_RECEIPT_DIR")]
+    operation_receipt_dir: Option<PathBuf>,
+    /// Identity this gateway records as the authoritative observer of a
+    /// terminal operation receipt. It is deployment-owned and never a caller
+    /// argument.
+    #[arg(
+        long,
+        env = "FORGEJO_MCPD_OPERATION_OBSERVER_ID",
+        default_value = "forgejo-mcpd-gateway"
+    )]
+    operation_observer_id: String,
     #[arg(
         long,
         env = "FORGEJO_MCPD_AGENT_RATE_LIMIT_REQUESTS",
@@ -253,6 +275,7 @@ struct AppState {
     content_staging_store: Option<ContentStagingStore>,
     runner_token_store: Option<RunnerTokenStore>,
     pr_queue: PrQueueStore,
+    operation_receipts: OperationReceiptStore,
     agent_rate_limiter: AgentRateLimiter,
     webhook_write: webhook_write::WebhookWriteConfig,
 }
@@ -313,6 +336,12 @@ struct McpProbeRequest {
     body: Option<String>,
     #[serde(default)]
     approval_id: Option<String>,
+    /// Exact broker lease and stable operation identity for the durable
+    /// gateway receipt. Optional: a call without it keeps the legacy
+    /// behaviour, while a call that supplies it is refused unless the gateway
+    /// can persist the receipt before dispatch.
+    #[serde(default)]
+    operation_lease: Option<OperationLease>,
     /// Explicit justification required to take over an active merge reservation
     /// for the same pull request. It is recorded on the approval record and is
     /// never part of the approved operation body.
@@ -547,6 +576,11 @@ async fn main() -> anyhow::Result<()> {
         content_staging_store,
         runner_token_store,
         pr_queue,
+        operation_receipts: OperationReceiptStore::new(
+            args.operation_receipt_dir.clone(),
+            &args.operation_observer_id,
+        )
+        .context("failed to configure the operation receipt store")?,
         agent_rate_limiter: AgentRateLimiter::new(
             args.agent_rate_limit_requests,
             Duration::from_secs(args.agent_rate_limit_window_seconds),
@@ -1593,6 +1627,8 @@ fn mcp_operation_input_schema(operation: &str) -> serde_json::Value {
         "create_release",
         "upload_release_asset",
         "merge_pull_request",
+        "get_pull_request_operation_receipt",
+        "release_pull_request_operation",
         "list_webhooks",
         "get_webhook",
         "create_webhook",
@@ -1776,6 +1812,14 @@ fn mcp_operation_input_schema(operation: &str) -> serde_json::Value {
         );
         required.push("commit_id");
     }
+    if matches!(
+        operation,
+        "merge_pull_request"
+            | "get_pull_request_operation_receipt"
+            | "release_pull_request_operation"
+    ) {
+        add(&mut properties, "operation_lease", operation_lease_schema());
+    }
     let approval_operations = [
         "update_repository",
         "update_branch_protection",
@@ -1837,6 +1881,33 @@ fn mcp_operation_input_schema(operation: &str) -> serde_json::Value {
         "additionalProperties": false,
         "properties": properties,
         "required": required,
+    })
+}
+
+/// The exact broker lease and stable operation identity bound into one
+/// gateway-owned durable receipt. Every field is verified against the recorded
+/// binding on read and release; none of them authorizes the operation, which
+/// stays governed by the authenticated principal and existing approvals.
+fn operation_lease_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Stable operation identity and exact broker lease/fence for a durable gateway receipt. Supplying this field makes the call fail closed unless the receipt store is configured and the record is persisted before dispatch.",
+        "properties": {
+            "operation_id": {"type": "string", "minLength": 1, "maxLength": 200,
+                "description": "Stable identity of this exact mutation. Retries reuse it; a new mutation uses a new identity."},
+            "request_digest": {"type": "string", "pattern": "^[0-9a-f]{64}$",
+                "description": "SHA-256 of the canonical operation payload the caller intends to submit."},
+            "lease_id": {"type": "string", "minLength": 1, "maxLength": 200,
+                "description": "Broker lease identity that authorised the operation."},
+            "fence": {"type": "integer", "minimum": 0,
+                "description": "Broker fence that settlement must present."},
+            "host_id": {"type": "string", "minLength": 1, "maxLength": 200,
+                "description": "Resource-owning host recorded on the lease."},
+            "instance_id": {"type": "string", "minLength": 1, "maxLength": 200,
+                "description": "Resource-owning process generation recorded on the lease."}
+        },
+        "required": ["operation_id", "request_digest", "lease_id", "fence", "host_id", "instance_id"]
     })
 }
 
@@ -2084,6 +2155,7 @@ async fn download_action_artifact(
         commit_id: None,
         body: None,
         approval_id: None,
+        operation_lease: None,
         takeover_reason: None,
         dry_run: false,
         unknown_fields: BTreeMap::new(),
@@ -2355,6 +2427,20 @@ async fn execute_mcp_operation_for_principal(
     principal: identity::Principal,
     body: McpProbeRequest,
 ) -> Response {
+    if body.operation_lease.is_some()
+        && !matches!(
+            body.operation.as_str(),
+            "merge_pull_request"
+                | "get_pull_request_operation_receipt"
+                | "release_pull_request_operation"
+        )
+    {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            request_id,
+            "operation_lease is only accepted by merge_pull_request, get_pull_request_operation_receipt, and release_pull_request_operation",
+        );
+    }
     let decision = match policy_decision_for_request(&state.registry, &body, &principal.scopes) {
         Ok(decision) => decision,
         Err(err) => {
@@ -2456,6 +2542,14 @@ async fn execute_mcp_operation_for_principal(
             }
             "merge_pull_request" => {
                 return merge_pull_request_response(request_id, state, principal, body, decision)
+                    .await;
+            }
+            "get_pull_request_operation_receipt" => {
+                return operation_receipt_response(request_id, state, principal, body, decision)
+                    .await;
+            }
+            "release_pull_request_operation" => {
+                return release_operation_response(request_id, state, principal, body, decision)
                     .await;
             }
             "update_pull_request_branch" => {
@@ -4018,6 +4112,44 @@ async fn merge_pull_request_response(
             request_id, state, principal, body, decision, target, options,
         );
     }
+    let receipt_lease = body.operation_lease.clone();
+    let receipt_identity = match receipt_lease.as_ref() {
+        Some(lease) => {
+            let digest = match merge_request_digest(body.body.as_deref()) {
+                Ok(digest) => digest,
+                Err(message) => {
+                    return error_response(StatusCode::BAD_REQUEST, request_id, &message);
+                }
+            };
+            if lease.request_digest != digest {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    request_id,
+                    "operation_lease.request_digest does not match the canonical merge payload",
+                );
+            }
+            if !state.operation_receipts.enabled() {
+                return receipt_error_response(request_id, ReceiptError::NotConfigured);
+            }
+            let receipt_principal = receipt_principal(&principal);
+            match state.operation_receipts.get_bound(
+                lease,
+                &receipt_principal,
+                "merge_pull_request",
+                &receipt_target(&target),
+            ) {
+                Ok(receipt) if receipt.status != ReceiptStatus::Recorded => {
+                    return existing_merge_receipt_response(
+                        request_id, &state, principal, body, &decision, receipt,
+                    );
+                }
+                Ok(_) | Err(ReceiptError::NotFound) => {}
+                Err(err) => return receipt_error_response(request_id, err),
+            }
+            Some((digest, receipt_principal))
+        }
+        None => None,
+    };
     let access = match forgejo_access(&state, &principal, request_id) {
         Ok(access) => access,
         Err(response) => return response,
@@ -4270,6 +4402,16 @@ async fn merge_pull_request_response(
         let released = store.release_attempt(&body, &principal, &access.mapping);
         return merge_already_merged_response(request_id, &target, released);
     }
+    if receipt_lease.is_some()
+        && pre_merge_readback.stale.is_stale
+        && pre_merge_readback.state.as_deref() == Some("open")
+    {
+        return error_response(
+            StatusCode::CONFLICT,
+            request_id,
+            "a receipt-bearing merge does not implicitly close a stale pull request; resolve the pull request explicitly and start a new operation identity",
+        );
+    }
     if pre_merge_readback.stale.is_stale && pre_merge_readback.state.as_deref() == Some("open") {
         let (closed_readback, forgejo_status) = match access
             .forgejo
@@ -4343,6 +4485,36 @@ async fn merge_pull_request_response(
             "approval consumed and stale pull request closed because it has no diff ahead of base",
         );
     }
+    let dispatch_receipt = match (receipt_lease.as_ref(), receipt_identity.as_ref()) {
+        (Some(lease), Some((digest, receipt_principal))) => {
+            let receipt_store = state.operation_receipts.clone();
+            let receipt = match receipt_store.record_intent(
+                lease,
+                receipt_principal,
+                "merge_pull_request",
+                &receipt_target(&target),
+                digest,
+            ) {
+                Ok(receipt) => receipt,
+                Err(err) => return receipt_error_response(request_id, err),
+            };
+            if receipt.status != ReceiptStatus::Recorded {
+                return existing_merge_receipt_response(
+                    request_id, &state, principal, body, &decision, receipt,
+                );
+            }
+            match receipt_store.claim_dispatch(&lease.operation_id, receipt_principal) {
+                Ok(receipt) => Some((
+                    receipt_store,
+                    receipt_principal.clone(),
+                    receipt.operation_id,
+                )),
+                Err(err) => return receipt_error_response(request_id, err),
+            }
+        }
+        _ => None,
+    };
+    let mut operation_receipt_record: Option<OperationReceipt> = None;
     let (merge_result, forgejo_status) = match access
         .forgejo
         .merge_pull_request_with_readback(&access.token, &target, &options, &pre_merge_readback)
@@ -4367,6 +4539,34 @@ async fn merge_pull_request_response(
                     .ok()
                     .filter(|(readback, _)| readback.merged == Some(true));
                 if let Some((readback, _)) = reconciled {
+                    if let Some((receipt_store, receipt_principal, operation_id)) =
+                        dispatch_receipt.as_ref()
+                    {
+                        match receipt_store.record_success(
+                            operation_id,
+                            receipt_principal,
+                            receipt_readback(&target, &readback),
+                        ) {
+                            Ok(receipt) => operation_receipt_record = Some(receipt),
+                            Err(receipt_err) => {
+                                audit_success(
+                                    request_id,
+                                    &principal,
+                                    &access.mapping,
+                                    &body,
+                                    &decision,
+                                    forgejo_status_of_merge_error(&err),
+                                );
+                                return error_response(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    request_id,
+                                    &format!(
+                                        "the pull request merge was confirmed by readback but the durable operation receipt could not be finalized: {receipt_err}; read the operation receipt before retrying"
+                                    ),
+                                );
+                            }
+                        }
+                    }
                     let approval = match store.complete_attempt(&body, &principal, &access.mapping)
                     {
                         Ok(approval) => approval,
@@ -4390,7 +4590,7 @@ async fn merge_pull_request_response(
                         &decision,
                         forgejo_status_of_merge_error(&err),
                     );
-                    let result = serde_json::json!({
+                    let mut result = serde_json::json!({
                         "approval": approval,
                         "pre_merge_readback": pre_merge_readback,
                         "merge": {
@@ -4399,6 +4599,9 @@ async fn merge_pull_request_response(
                             "readback": readback,
                         },
                     });
+                    if let Some(receipt) = operation_receipt_record.as_ref() {
+                        result["operation_receipt"] = serde_json::json!(receipt);
+                    }
                     log_gateway_readback(
                         request_id,
                         &body.operation,
@@ -4418,10 +4621,36 @@ async fn merge_pull_request_response(
                         "approval consumed and pull request merge confirmed by readback after an uncertain Forgejo response",
                     );
                 }
+                if let Some((receipt_store, receipt_principal, operation_id)) =
+                    dispatch_receipt.as_ref()
+                    && let Err(receipt_err) = receipt_store.record_unknown(
+                        operation_id,
+                        receipt_principal,
+                        None,
+                        &format!("Forgejo merge outcome is unknown: {err}"),
+                    )
+                {
+                    warn!(
+                        request_id = %request_id,
+                        error = %receipt_err,
+                        "failed to record an unknown merge operation receipt"
+                    );
+                }
                 let failed = store.record_failed_attempt(&body, &principal, &access.mapping);
                 return merge_outcome_unknown_response(request_id, &err, failed);
             }
             let reason = resolve_merge_refusal_reason(&access, &target, &err).await;
+            if let Some((receipt_store, receipt_principal, operation_id)) =
+                dispatch_receipt.as_ref()
+                && let Err(receipt_err) =
+                    receipt_store.record_refused(operation_id, receipt_principal, &reason)
+            {
+                warn!(
+                    request_id = %request_id,
+                    error = %receipt_err,
+                    "failed to record a refused merge operation receipt"
+                );
+            }
             let released = store.release_attempt(&body, &principal, &access.mapping);
             return merge_failed_after_claim(
                 request_id,
@@ -4432,6 +4661,32 @@ async fn merge_pull_request_response(
             );
         }
     };
+    if let Some((receipt_store, receipt_principal, operation_id)) = dispatch_receipt.as_ref() {
+        match receipt_store.record_success(
+            operation_id,
+            receipt_principal,
+            receipt_readback(&target, &merge_result.readback),
+        ) {
+            Ok(receipt) => operation_receipt_record = Some(receipt),
+            Err(receipt_err) => {
+                audit_success(
+                    request_id,
+                    &principal,
+                    &access.mapping,
+                    &body,
+                    &decision,
+                    forgejo_status,
+                );
+                return error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    request_id,
+                    &format!(
+                        "the pull request merge completed but the durable operation receipt could not be finalized: {receipt_err}; read the operation receipt before retrying the merge"
+                    ),
+                );
+            }
+        }
+    }
     let approval = match store.complete_attempt(&body, &principal, &access.mapping) {
         Ok(approval) => approval,
         Err(err) => {
@@ -4473,12 +4728,15 @@ async fn merge_pull_request_response(
     } else {
         Vec::new()
     };
-    let result = serde_json::json!({
+    let mut result = serde_json::json!({
         "approval": approval,
         "pre_merge_readback": pre_merge_readback,
         "merge": merge_result,
         "cleaned_approval_ids": cleaned,
     });
+    if let Some(receipt) = operation_receipt_record.as_ref() {
+        result["operation_receipt"] = serde_json::json!(receipt);
+    }
     log_gateway_readback(
         request_id,
         &body.operation,
@@ -4497,6 +4755,424 @@ async fn merge_pull_request_response(
         result,
         "approval consumed and pull request merged by Forgejo",
     )
+}
+
+fn receipt_principal(principal: &identity::Principal) -> ReceiptPrincipal {
+    ReceiptPrincipal::from_principal(principal)
+}
+
+fn receipt_target(target: &NumberedTarget) -> String {
+    format!(
+        "forgejo://pull/{}/{}/{}",
+        target.repository.owner, target.repository.repo, target.number
+    )
+}
+
+/// Canonical merge payload digest. The body is the exact merge options object
+/// the gateway forwards; JSON key order and whitespace do not change it.
+fn merge_request_digest(body: Option<&str>) -> Result<String, String> {
+    let payload = match body {
+        None | Some("") => serde_json::json!({}),
+        Some(text) => serde_json::from_str::<serde_json::Value>(text)
+            .map_err(|err| format!("merge body is not valid JSON: {err}"))?,
+    };
+    if !payload.is_object() {
+        return Err("merge body must be a JSON object".into());
+    }
+    Ok(operation_receipt::payload_digest(&payload))
+}
+
+fn receipt_readback(target: &NumberedTarget, readback: &PullRequestReadback) -> ReceiptReadback {
+    let resource = receipt_target(target);
+    let merged = readback.merged == Some(true);
+    let readback_ref = if merged {
+        match readback.merge_commit_sha.as_deref() {
+            Some(sha) => format!("{resource}?merged=true&merge_commit={sha}"),
+            None => format!("{resource}?merged=true"),
+        }
+    } else {
+        format!(
+            "{resource}?merged=false&state={}&head={}",
+            readback.state.as_deref().unwrap_or("unknown"),
+            readback.head_sha.as_deref().unwrap_or("unknown")
+        )
+    };
+    ReceiptReadback {
+        resource,
+        merged,
+        state: readback.state.clone(),
+        head_sha: readback.head_sha.clone(),
+        merge_commit_sha: readback.merge_commit_sha.clone(),
+        readback_ref,
+    }
+}
+
+fn receipt_error_response(request_id: Uuid, err: ReceiptError) -> axum::response::Response {
+    let status = match &err {
+        ReceiptError::NotConfigured | ReceiptError::Storage(_) => StatusCode::SERVICE_UNAVAILABLE,
+        ReceiptError::Busy => StatusCode::CONFLICT,
+        ReceiptError::Invalid(_) => StatusCode::BAD_REQUEST,
+        ReceiptError::NotFound | ReceiptError::ForeignPrincipal => StatusCode::NOT_FOUND,
+        ReceiptError::Binding(_) | ReceiptError::ReleaseRefused { .. } => StatusCode::CONFLICT,
+    };
+    let message = match &err {
+        // A different principal must not learn whether the operation id exists.
+        ReceiptError::ForeignPrincipal => ReceiptError::NotFound.to_string(),
+        other => other.to_string(),
+    };
+    error_response(status, request_id, &message)
+}
+
+fn receipt_only_request_error(body: &McpProbeRequest) -> Option<&'static str> {
+    (body.requested_operation.is_some()
+        || body.query.is_some()
+        || body.limit.is_some()
+        || body.cursor.is_some()
+        || body.state.is_some()
+        || body.commit_id.is_some()
+        || body.body.is_some()
+        || body.approval_id.is_some()
+        || body.takeover_reason.is_some()
+        || body.dry_run
+        || !body.unknown_fields.is_empty())
+    .then_some("this operation accepts only operation, target, and operation_lease fields")
+}
+
+fn receipt_result(receipt: &OperationReceipt, reconciled: bool) -> serde_json::Value {
+    serde_json::json!({
+        "operation_receipt": receipt,
+        "terminal": receipt.status.is_terminal(),
+        "reconciled": reconciled,
+    })
+}
+
+/// Read one gateway-owned receipt for the exact authenticated owner. A
+/// non-terminal dispatched operation is reconciled through authoritative
+/// Forgejo readback; a readback that still shows no merge stays `unknown` and
+/// never authorises a lease release.
+async fn operation_receipt_response(
+    request_id: Uuid,
+    state: AppState,
+    principal: identity::Principal,
+    body: McpProbeRequest,
+    decision: policy::PolicyDecision,
+) -> axum::response::Response {
+    let mapping = state
+        .principal_mapper
+        .as_ref()
+        .and_then(|mapper| mapper.resolve(&principal).ok().cloned());
+    if let Some(message) = receipt_only_request_error(&body) {
+        audit_decision(
+            request_id,
+            &principal,
+            mapping.as_ref(),
+            &body,
+            &decision,
+            AuditDecision::Deny,
+            None,
+        );
+        return error_response(StatusCode::BAD_REQUEST, request_id, message);
+    }
+    let target = match parse_numbered_target(&body, request_id) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let Some(lease) = body.operation_lease.as_ref() else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            request_id,
+            "operation_lease is required to read a durable operation receipt",
+        );
+    };
+    if !state.operation_receipts.enabled() {
+        return receipt_error_response(request_id, ReceiptError::NotConfigured);
+    }
+    let access = match forgejo_access(&state, &principal, request_id) {
+        Ok(access) => access,
+        Err(response) => return response,
+    };
+    let receipt_principal = receipt_principal(&principal);
+    let resource = receipt_target(&target);
+    let record = match state.operation_receipts.get_bound(
+        lease,
+        &receipt_principal,
+        "merge_pull_request",
+        &resource,
+    ) {
+        Ok(record) => record,
+        Err(err) => {
+            audit_decision(
+                request_id,
+                &principal,
+                mapping.as_ref(),
+                &body,
+                &decision,
+                AuditDecision::Deny,
+                None,
+            );
+            return receipt_error_response(request_id, err);
+        }
+    };
+    let (record, reconciled) = match record.status {
+        ReceiptStatus::Dispatched | ReceiptStatus::Unknown => match access
+            .forgejo
+            .pull_request_readback(&access.token, &target)
+            .await
+        {
+            Ok((readback, _)) if readback.merged == Some(true) => {
+                match state.operation_receipts.record_success(
+                    &record.operation_id,
+                    &receipt_principal,
+                    receipt_readback(&target, &readback),
+                ) {
+                    Ok(record) => (record, true),
+                    Err(err) => {
+                        audit_decision(
+                            request_id,
+                            &principal,
+                            mapping.as_ref(),
+                            &body,
+                            &decision,
+                            AuditDecision::Deny,
+                            None,
+                        );
+                        return receipt_error_response(request_id, err);
+                    }
+                }
+            }
+            Ok((readback, _)) => match state.operation_receipts.record_unknown(
+                &record.operation_id,
+                &receipt_principal,
+                Some(receipt_readback(&target, &readback)),
+                "authoritative readback shows the pull request is not merged; the dispatched outcome remains unresolved",
+            ) {
+                Ok(record) => (record, true),
+                Err(err) => {
+                    audit_decision(
+                        request_id,
+                        &principal,
+                        mapping.as_ref(),
+                        &body,
+                        &decision,
+                        AuditDecision::Deny,
+                        None,
+                    );
+                    return receipt_error_response(request_id, err);
+                }
+            },
+            Err(_) => (record, false),
+        },
+        _ => (record, false),
+    };
+    audit_decision(
+        request_id,
+        &principal,
+        mapping.as_ref(),
+        &body,
+        &decision,
+        AuditDecision::Allow,
+        None,
+    );
+    (
+        StatusCode::OK,
+        Json(McpResponse {
+            request_id,
+            subject: principal.subject,
+            oauth_client: principal.oauth_client,
+            preferred_username: principal.preferred_username,
+            forgejo_login: Some(access.mapping.forgejo_login.clone()),
+            forgejo_user_id: access.mapping.forgejo_user_id,
+            trusted_delegation_headers: state.trusted_headers.delegated_headers(&access.mapping),
+            operation: body.operation.clone(),
+            allowed: true,
+            reason: if record.status.is_terminal() {
+                "durable operation receipt is terminal".to_string()
+            } else {
+                "durable operation receipt is not terminal; release is refused".to_string()
+            },
+            required_scope: decision.required_scope.to_string(),
+            approval_required: decision.approval_required,
+            target: body.target,
+            repository: None,
+            result: Some(receipt_result(&record, reconciled)),
+            limit: None,
+            next_cursor: None,
+        }),
+    )
+        .into_response()
+}
+
+/// Release one recorded intent that was never dispatched. Any dispatched,
+/// unknown or terminal operation is refused so a caller cannot drop a live
+/// remote mutation.
+async fn release_operation_response(
+    request_id: Uuid,
+    state: AppState,
+    principal: identity::Principal,
+    body: McpProbeRequest,
+    decision: policy::PolicyDecision,
+) -> axum::response::Response {
+    let mapping = state
+        .principal_mapper
+        .as_ref()
+        .and_then(|mapper| mapper.resolve(&principal).ok().cloned());
+    if let Some(message) = receipt_only_request_error(&body) {
+        audit_decision(
+            request_id,
+            &principal,
+            mapping.as_ref(),
+            &body,
+            &decision,
+            AuditDecision::Deny,
+            None,
+        );
+        return error_response(StatusCode::BAD_REQUEST, request_id, message);
+    }
+    let target = match parse_numbered_target(&body, request_id) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let Some(lease) = body.operation_lease.as_ref() else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            request_id,
+            "operation_lease is required to release a durable operation",
+        );
+    };
+    if !state.operation_receipts.enabled() {
+        return receipt_error_response(request_id, ReceiptError::NotConfigured);
+    }
+    let receipt_principal = receipt_principal(&principal);
+    let resource = receipt_target(&target);
+    if let Err(err) = state.operation_receipts.get_bound(
+        lease,
+        &receipt_principal,
+        "merge_pull_request",
+        &resource,
+    ) {
+        return receipt_error_response(request_id, err);
+    }
+    let released = match state
+        .operation_receipts
+        .release(&lease.operation_id, &receipt_principal)
+    {
+        Ok(record) => record,
+        Err(err) => return receipt_error_response(request_id, err),
+    };
+    audit_decision(
+        request_id,
+        &principal,
+        mapping.as_ref(),
+        &body,
+        &decision,
+        AuditDecision::Allow,
+        None,
+    );
+    (
+        StatusCode::OK,
+        Json(McpResponse {
+            request_id,
+            subject: principal.subject,
+            oauth_client: principal.oauth_client,
+            preferred_username: principal.preferred_username,
+            forgejo_login: mapping
+                .as_ref()
+                .map(|mapping| mapping.forgejo_login.clone()),
+            forgejo_user_id: mapping.as_ref().and_then(|mapping| mapping.forgejo_user_id),
+            trusted_delegation_headers: mapping
+                .as_ref()
+                .map(|mapping| state.trusted_headers.delegated_headers(mapping))
+                .unwrap_or_default(),
+            operation: body.operation.clone(),
+            allowed: true,
+            reason: "recorded operation was released before upstream dispatch".to_string(),
+            required_scope: decision.required_scope.to_string(),
+            approval_required: decision.approval_required,
+            target: body.target,
+            repository: None,
+            result: Some(receipt_result(&released, false)),
+            limit: None,
+            next_cursor: None,
+        }),
+    )
+        .into_response()
+}
+
+/// An existing receipt for the exact operation identity: a completed
+/// operation is returned idempotently, and a dispatched or terminal operation
+/// is never dispatched a second time.
+fn existing_merge_receipt_response(
+    request_id: Uuid,
+    state: &AppState,
+    principal: identity::Principal,
+    body: McpProbeRequest,
+    decision: &policy::PolicyDecision,
+    receipt: OperationReceipt,
+) -> axum::response::Response {
+    let mapping = state
+        .principal_mapper
+        .as_ref()
+        .and_then(|mapper| mapper.resolve(&principal).ok().cloned());
+    if receipt.status == ReceiptStatus::Succeeded {
+        audit_decision(
+            request_id,
+            &principal,
+            mapping.as_ref(),
+            &body,
+            decision,
+            AuditDecision::Allow,
+            None,
+        );
+        return (
+            StatusCode::OK,
+            Json(McpResponse {
+                request_id,
+                subject: principal.subject,
+                oauth_client: principal.oauth_client,
+                preferred_username: principal.preferred_username,
+                forgejo_login: mapping.as_ref().map(|mapping| mapping.forgejo_login.clone()),
+                forgejo_user_id: mapping.as_ref().and_then(|mapping| mapping.forgejo_user_id),
+                trusted_delegation_headers: mapping
+                    .as_ref()
+                    .map(|mapping| state.trusted_headers.delegated_headers(mapping))
+                    .unwrap_or_default(),
+                operation: body.operation.clone(),
+                allowed: true,
+                reason: "operation already succeeded; the stored durable receipt was returned with no second dispatch"
+                    .to_string(),
+                required_scope: decision.required_scope.to_string(),
+                approval_required: decision.approval_required,
+                target: body.target,
+                repository: None,
+                result: Some(receipt_result(&receipt, false)),
+                limit: None,
+                next_cursor: None,
+            }),
+        )
+            .into_response();
+    }
+    audit_decision(
+        request_id,
+        &principal,
+        mapping.as_ref(),
+        &body,
+        decision,
+        AuditDecision::Deny,
+        None,
+    );
+    let message = match receipt.status {
+        ReceiptStatus::Dispatched | ReceiptStatus::Unknown => format!(
+            "operation {} was already dispatched with status {}; no second dispatch is allowed. Read get_pull_request_operation_receipt to reconcile it",
+            receipt.operation_id,
+            receipt.status.as_str()
+        ),
+        _ => format!(
+            "operation {} is already {}; start a new operation_id for a new mutation",
+            receipt.operation_id,
+            receipt.status.as_str()
+        ),
+    };
+    error_response(StatusCode::CONFLICT, request_id, &message)
 }
 
 /// A merge refusal is definitive only when Forgejo answered with a client
@@ -8852,6 +9528,7 @@ mod tests {
     use std::collections::BTreeSet;
     use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
     use std::net::TcpListener;
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -9621,6 +10298,7 @@ mod tests {
             commit_id: None,
             body: Some(exact_body.clone()),
             approval_id: None,
+            operation_lease: None,
             takeover_reason: None,
             dry_run: false,
             unknown_fields: Default::default(),
@@ -9655,6 +10333,7 @@ mod tests {
             commit_id: None,
             body: Some(exact_body.clone()),
             approval_id: Some(approval_id.clone()),
+            operation_lease: None,
             takeover_reason: None,
             dry_run: false,
             unknown_fields: Default::default(),
@@ -9942,6 +10621,7 @@ mod tests {
             content_staging_store: None,
             runner_token_store: None,
             pr_queue: crate::pr_queue::PrQueueStore::default(),
+            operation_receipts: crate::operation_receipt::OperationReceiptStore::default(),
             agent_rate_limiter: AgentRateLimiter::new(100, Duration::from_secs(60), 100),
             webhook_write: crate::webhook_write::WebhookWriteConfig::default_unconfigured(),
         }
@@ -10578,6 +11258,7 @@ mod tests {
             commit_id: None,
             body: Some(r#"{"head_commit_id":"0123456789abcdef"}"#.to_string()),
             approval_id: None,
+            operation_lease: None,
             takeover_reason: None,
             dry_run: false,
             unknown_fields: Default::default(),
@@ -10654,6 +11335,7 @@ mod tests {
                 commit_id: None,
                 body: Some(exact_body.to_string()),
                 approval_id: None,
+                operation_lease: None,
                 takeover_reason: None,
                 dry_run: false,
                 unknown_fields: Default::default(),
@@ -10681,6 +11363,7 @@ mod tests {
             commit_id: None,
             body: Some(exact_body.to_string()),
             approval_id: Some(approval_id),
+            operation_lease: None,
             takeover_reason: None,
             dry_run: false,
             unknown_fields: Default::default(),
@@ -10840,6 +11523,7 @@ mod tests {
             commit_id: None,
             body: Some(body.to_string()),
             approval_id: approval_id.map(str::to_string),
+            operation_lease: None,
             takeover_reason: None,
             dry_run: false,
             unknown_fields: Default::default(),
@@ -11229,6 +11913,7 @@ mod tests {
             commit_id: None,
             body: Some(approved_body.to_string()),
             approval_id: None,
+            operation_lease: None,
             takeover_reason: None,
             dry_run: false,
             unknown_fields: Default::default(),
@@ -11846,6 +12531,7 @@ mod tests {
                 r#"{"branch":"main","sha":"abc123","staging_id":"01932f4a-7b6e-7000-8000-000000000099","content_sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","message":"update"}"#.to_string(),
             ),
             approval_id: Some(Uuid::now_v7().to_string()),
+            operation_lease: None,
             takeover_reason: None,
             dry_run: false,
             unknown_fields: Default::default(),
@@ -11990,7 +12676,7 @@ mod tests {
     }
 
     #[derive(Clone, Copy)]
-    enum MergeResponse {
+    pub(super) enum MergeResponse {
         Success,
         RefuseFirst,
         RefuseEmptyFirst,
@@ -11998,15 +12684,27 @@ mod tests {
         AlreadyMerged,
     }
 
-    struct MergeMock {
+    pub(super) struct MergeMock {
         address: std::net::SocketAddr,
         stop: Arc<AtomicBool>,
         merge_attempts: Arc<AtomicUsize>,
         merged: Arc<AtomicBool>,
+        receipt_status_at_dispatch: Arc<Mutex<Option<String>>>,
     }
 
     impl MergeMock {
-        fn spawn(response: MergeResponse) -> Self {
+        pub(super) fn spawn(response: MergeResponse) -> Self {
+            Self::spawn_inner(response, None)
+        }
+
+        pub(super) fn spawn_with_receipt_probe(
+            response: MergeResponse,
+            directory: PathBuf,
+        ) -> Self {
+            Self::spawn_inner(response, Some(directory))
+        }
+
+        fn spawn_inner(response: MergeResponse, receipt_dir: Option<PathBuf>) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             listener.set_nonblocking(true).unwrap();
             let address = listener.local_addr().unwrap();
@@ -12019,6 +12717,9 @@ mod tests {
                 MergeResponse::AlreadyMerged
             )));
             let thread_merged = Arc::clone(&merged);
+            let receipt_status_at_dispatch = Arc::new(Mutex::new(None::<String>));
+            let thread_receipt_status = Arc::clone(&receipt_status_at_dispatch);
+            let thread_receipt_dir = receipt_dir.clone();
             std::thread::spawn(move || {
                 while !thread_stop.load(Ordering::Relaxed) {
                     match listener.accept() {
@@ -12028,6 +12729,8 @@ mod tests {
                                 response,
                                 &thread_merged,
                                 &thread_attempts,
+                                thread_receipt_dir.as_deref(),
+                                &thread_receipt_status,
                             );
                         }
                         Err(err) if err.kind() == ErrorKind::WouldBlock => {
@@ -12042,12 +12745,24 @@ mod tests {
                 stop,
                 merge_attempts,
                 merged,
+                receipt_status_at_dispatch,
             }
+        }
+
+        /// Read the durable receipt status from the store at the moment the
+        /// upstream merge request arrives, proving the intent was persisted
+        /// before dispatch.
+        pub(super) fn observed_receipt_status(&self) -> Option<String> {
+            self.receipt_status_at_dispatch.lock().unwrap().clone()
+        }
+
+        pub(super) fn merge_attempts(&self) -> usize {
+            self.merge_attempts.load(Ordering::SeqCst)
         }
 
         /// Model the PR being merged by another identity while this gateway
         /// still holds a live reservation.
-        fn mark_merged_by_another_party(&self) {
+        pub(super) fn mark_merged_by_another_party(&self) {
             self.merged.store(true, Ordering::SeqCst);
         }
     }
@@ -12058,14 +12773,29 @@ mod tests {
         }
     }
 
-    const MOCK_REPOSITORY: &str = "/api/v1/repos/Rawholding/example";
-    const MOCK_HEAD_SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    pub(super) const MOCK_REPOSITORY: &str = "/api/v1/repos/Rawholding/example";
+    pub(super) const MOCK_HEAD_SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    fn read_only_receipt_status(directory: &std::path::Path) -> Option<String> {
+        let entry = std::fs::read_dir(directory).ok()?.flatten().find(|entry| {
+            entry
+                .path()
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| extension == "json")
+        })?;
+        let bytes = std::fs::read(entry.path()).ok()?;
+        let record: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        record["status"].as_str().map(str::to_string)
+    }
 
     fn handle_merge_mock_request(
         stream: &mut std::net::TcpStream,
         response: MergeResponse,
         merged: &AtomicBool,
         merge_attempts: &AtomicUsize,
+        receipt_dir: Option<&std::path::Path>,
+        receipt_status: &Mutex<Option<String>>,
     ) -> std::io::Result<()> {
         let mut reader = BufReader::new(stream.try_clone()?);
         let mut request_line = String::new();
@@ -12093,6 +12823,13 @@ mod tests {
             .split('?')
             .next()
             .unwrap_or_default();
+        if method == "POST"
+            && path.ends_with("/merge")
+            && let Some(directory) = receipt_dir
+            && let Some(status) = read_only_receipt_status(directory)
+        {
+            *receipt_status.lock().unwrap() = Some(status);
+        }
         let (status, body) = merge_mock_response(method, path, response, merged, merge_attempts);
         write!(
             stream,
@@ -12189,7 +12926,10 @@ mod tests {
         ("404 Not Found", "{}".to_string())
     }
 
-    fn merge_regression_state(mock: &MergeMock, approval_path: &std::path::Path) -> AppState {
+    pub(super) fn merge_regression_state(
+        mock: &MergeMock,
+        approval_path: &std::path::Path,
+    ) -> AppState {
         let boundary = RecordingForgejoBoundary::bind();
         let mut state = review_test_state(&boundary);
         state.forgejo = Some(
@@ -12214,7 +12954,7 @@ mod tests {
         record["status"].as_str().unwrap().to_string()
     }
 
-    async fn issue_merge_approval(state: AppState, body: &str) -> String {
+    pub(super) async fn issue_merge_approval(state: AppState, body: &str) -> String {
         let approver = Principal {
             issuer: TEST_ISSUER.to_string(),
             subject: TEST_SUBJECT.to_string(),
@@ -12233,6 +12973,7 @@ mod tests {
             commit_id: None,
             body: Some(body.to_string()),
             approval_id: None,
+            operation_lease: None,
             takeover_reason: None,
             dry_run: false,
             unknown_fields: Default::default(),
@@ -12250,7 +12991,7 @@ mod tests {
             .to_string()
     }
 
-    async fn execute_merge_with_approval(
+    pub(super) async fn execute_merge_with_approval(
         state: AppState,
         approval_id: &str,
         body: &str,
@@ -12273,6 +13014,7 @@ mod tests {
             commit_id: None,
             body: Some(body.to_string()),
             approval_id: Some(approval_id.to_string()),
+            operation_lease: None,
             takeover_reason: None,
             dry_run: false,
             unknown_fields: Default::default(),
@@ -12312,6 +13054,7 @@ mod tests {
             commit_id: None,
             body: Some(body.to_string()),
             approval_id: None,
+            operation_lease: None,
             takeover_reason: takeover_reason.map(str::to_string),
             dry_run: false,
             unknown_fields: Default::default(),

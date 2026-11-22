@@ -556,6 +556,20 @@ impl OperationRegistry {
                 description: "Merge a pull request after policy and Forgejo ACL checks.",
             },
             Operation {
+                name: "get_pull_request_operation_receipt",
+                scope: "forgejo:pr:read",
+                risk: RiskClass::ReadPrivate,
+                approval_required: false,
+                description: "Read one gateway-owned durable pull-request operation receipt and reconcile only from authoritative Forgejo readback.",
+            },
+            Operation {
+                name: "release_pull_request_operation",
+                scope: "forgejo:pr:merge",
+                risk: RiskClass::WriteMutating,
+                approval_required: false,
+                description: "Release a recorded pull-request operation only when it was never dispatched; a dispatched or unknown operation is refused.",
+            },
+            Operation {
                 name: "delete_repository",
                 scope: "forgejo:org:admin",
                 risk: RiskClass::Destructive,
