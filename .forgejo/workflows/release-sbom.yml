@@ -1,4 +1,4 @@
-name: release-sbom
+name: release-artifacts
 
 on:
   release:
@@ -15,7 +15,7 @@ jobs:
         run: |
           set -eu
           apt-get update
-          apt-get install -y --no-install-recommends curl git jq nodejs openssl
+          apt-get install -y --no-install-recommends curl git jq nodejs openssl python3
           ca_dir="$(mktemp -d /tmp/forgejo-release-ca.XXXXXX)"
           chain="${ca_dir}/forgejo-chain.pem"
           intermediate="${ca_dir}/forgejo-intermediate-ca.pem"
@@ -41,9 +41,64 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ forgejo.event.release.tag_name }}
+          fetch-depth: 0
+      - name: Verify the exact released source and required checks
+        env:
+          FORGEJO_API_URL: ${{ forgejo.api_url }}
+          FORGEJO_REPOSITORY: ${{ forgejo.repository }}
+          FORGEJO_TOKEN: ${{ forgejo.token }}
+        run: |
+          set -eu
+          test -z "$(git status --porcelain)"
+          commit="$(git rev-parse HEAD)"
+          tree="$(git rev-parse HEAD^{tree})"
+          git fetch --no-tags origin main
+          git merge-base --is-ancestor HEAD origin/main
+          status="$(curl --fail --silent --show-error \
+            -H "Authorization: token ${FORGEJO_TOKEN}" \
+            "${FORGEJO_API_URL}/repos/${FORGEJO_REPOSITORY}/commits/${commit}/status" \
+            | jq -r '.state // empty')"
+          test "${status}" = "success"
+          {
+            echo "SOURCE_COMMIT=${commit}"
+            echo "SOURCE_TREE=${tree}"
+            echo "FORGEJO_MCPD_BUILD_COMMIT=${commit}"
+            echo "FORGEJO_MCPD_BUILD_TREE=${tree}"
+            echo "REQUIRED_CHECKS_URL=${FORGEJO_API_URL}/repos/${FORGEJO_REPOSITORY}/commits/${commit}/status"
+          } >> "${GITHUB_ENV}"
       - name: Generate CycloneDX SBOMs
         run: cargo cyclonedx --format json
-      - name: Attach SBOMs to the hosted release
+      - name: Build locked production binaries
+        run: |
+          set -eu
+          cargo build --locked --release --target x86_64-unknown-linux-gnu \
+            -p forgejo-keycloak-rust-mcp \
+            --bin forgejo-keycloak-rust-mcpd --bin forgejo-mcpctl
+      - name: Create and verify the source-bound manifest
+        run: |
+          set -eu
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' crates/forgejo-mcpd/Cargo.toml | head -n1)"
+          test -n "$version"
+          binary_dir="target/x86_64-unknown-linux-gnu/release"
+          python3 tools/test_release_artifact.py
+          python3 tools/release_artifact.py create \
+            --output dist \
+            --binary "$binary_dir/forgejo-keycloak-rust-mcpd" \
+            --binary "$binary_dir/forgejo-mcpctl" \
+            --version "$version" \
+            --commit "$SOURCE_COMMIT" \
+            --tree "$SOURCE_TREE" \
+            --rustc "$(rustc -vV | head -n1)" \
+            --check "ci=success:${REQUIRED_CHECKS_URL}"
+          python3 tools/release_artifact.py verify \
+            --manifest dist/manifest.json \
+            --directory dist \
+            --sums dist/SHA256SUMS \
+            --expect "commit=$SOURCE_COMMIT" \
+            --expect "tree=$SOURCE_TREE" \
+            --expect "target=x86_64-unknown-linux-gnu" \
+            --expect "version=$version"
+      - name: Attach binaries, manifest and SBOMs to the hosted release
         env:
           FORGEJO_API_URL: ${{ forgejo.api_url }}
           FORGEJO_REPOSITORY: ${{ forgejo.repository }}
@@ -56,6 +111,13 @@ jobs:
             "${FORGEJO_API_URL}/repos/${FORGEJO_REPOSITORY}/releases/tags/${FORGEJO_RELEASE_TAG}" \
             | jq -r '.id')"
           test -n "${release_id}"
+          find dist -maxdepth 1 -type f -print | while read -r artifact; do
+            name="$(basename "${artifact}")"
+            curl --fail --silent --show-error \
+              -H "Authorization: token ${FORGEJO_TOKEN}" \
+              -F "attachment=@${artifact};filename=${name};type=application/octet-stream" \
+              "${FORGEJO_API_URL}/repos/${FORGEJO_REPOSITORY}/releases/${release_id}/assets?name=${name}"
+          done
           find crates -name '*.cdx.json' -type f -print | while read -r sbom; do
             name="$(basename "${sbom}")"
             curl --fail --silent --show-error \

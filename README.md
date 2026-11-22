@@ -181,6 +181,15 @@ cargo build --release -p forgejo-keycloak-rust-mcp
 cargo build --release -p forgejo-keycloak-rust-mcp --bin forgejo-mcpctl
 ```
 
+Hosted production releases publish `forgejo-keycloak-rust-mcpd`,
+`forgejo-mcpctl`, `manifest.json` and `SHA256SUMS`; the manifest binds the exact
+source commit and tree, platform, artifact sizes and SHA-256 values, and the
+required CI checks. The daemon refuses new MCP work on `SIGTERM`, drains
+accepted handlers and tracked detached operations to durable receipt outcomes,
+and exits only after that drain or a bounded deadline. A separate host
+coordinator stages, activates and reconciles the release; the service never
+updates itself. See [release binaries, graceful shutdown and host activation](docs/operations/release-artifacts-and-restart.md).
+
 Install from crates.io after publication:
 
 ```sh
@@ -282,6 +291,7 @@ curl -sS \
 - [Threat Model](docs/threat-model.md)
 - [JWKS Cache Limits And Key Rotation](docs/jwks-cache-and-key-rotation.md)
 - [Release Artifact Verification](docs/release-verification.md)
+- [Release Artifacts And Restart](docs/operations/release-artifacts-and-restart.md)
 - [Credential Rotation and Incident Response](docs/credential-rotation-and-incident-response.md)
 - [Codeberg Publishing](docs/codeberg-publishing.md)
 - [Crates.io Publishing](docs/crates-io-publishing.md)

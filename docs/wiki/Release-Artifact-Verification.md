@@ -27,3 +27,12 @@ each entry with PowerShell `Get-FileHash -Algorithm SHA256`.
 The canonical public signer entry is in `RELEASE_SIGNING_KEYS`. Never accept a
 replacement key supplied only alongside downloaded artifacts without checking
 it against the repository and release history.
+
+## Source-Bound Binary Manifest
+
+Hosted production releases also attach `manifest.json` and `SHA256SUMS` beside
+`forgejo-keycloak-rust-mcpd` and `forgejo-mcpctl`. The manifest records the
+exact source commit and tree, the locked dependency digest, the release target
+and platform, each binary's size, SHA-256 and mode, and the required checks
+that passed. Verify it with `tools/release_artifact.py verify`; see
+[Release Artifacts And Restart](Release-Artifacts-And-Restart.md).

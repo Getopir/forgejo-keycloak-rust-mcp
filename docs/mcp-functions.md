@@ -23,14 +23,18 @@ preview and never submits a Forgejo review.
 
 ### `GET /health`
 
-Returns service health:
+Returns service health and the running build identity:
 
 ```json
-{"service":"forgejo-mcpd","status":"ok","required_forgejo_version":"16.0.0","verified_forgejo_version":"16.0.0+gitea-1.22.0"}
+{"service":"forgejo-mcpd","status":"ok","version":"4.14.0","build_commit":"<40-hex>","build_tree":"<40-hex>","operation_receipts":"configured","shutdown_drain_timeout_seconds":75,"required_forgejo_version":"16.0.0","verified_forgejo_version":"16.0.0+gitea-1.22.0"}
 ```
 
 `verified_forgejo_version` is `null` only when the daemon runs without a
 configured Forgejo URL, in which case Forgejo-backed tools are unavailable.
+`status` is `draining` after a shutdown signal. `operation_receipts` is
+`configured` or `disabled`. Release builds embed `build_commit` and
+`build_tree`; a source build that does not set the build environment leaves
+those fields `null`.
 
 ### `GET /.well-known/oauth-protected-resource`
 

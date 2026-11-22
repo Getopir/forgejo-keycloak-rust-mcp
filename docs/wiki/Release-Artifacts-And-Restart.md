@@ -1,0 +1,49 @@
+# Release Artifacts And Restart
+
+Production releases publish `forgejo-keycloak-rust-mcpd`, `forgejo-mcpctl`, a
+source-bound `manifest.json` and `SHA256SUMS`. The manifest binds the exact Git
+commit and tree, clean checkout, locked dependency digest, release profile,
+target platform, per-artifact size/SHA-256/mode and the required CI checks.
+Verify a downloaded set before staging:
+
+```sh
+python3 tools/release_artifact.py verify \
+  --manifest dist/manifest.json \
+  --directory dist \
+  --sums dist/SHA256SUMS \
+  --expect commit=<source-commit> \
+  --expect tree=<source-tree> \
+  --expect target=x86_64-unknown-linux-gnu
+```
+
+A wrong revision, tree, platform, size, digest or file name is rejected.
+
+## Graceful Shutdown
+
+On `SIGTERM` or `SIGINT` the gateway refuses new MCP operations with `503`,
+stops accepting connections, drains accepted HTTP handlers and tracked detached
+operation tasks, and exits only after they reach durable receipt outcomes.
+`--shutdown-drain-timeout-seconds` (default `75`) bounds the drain and must stay
+below the service manager's `TimeoutStopSec`. On expiry the process exits
+non-zero and leaves a dispatched receipt ambiguous; restart reconciliation
+reports it as `unknown` and never fabricates success.
+
+`/health` reports `version`, `build_commit`, `build_tree`,
+`operation_receipts` (`configured` or `disabled`), the drain timeout and
+`status` (`ok` or `draining`).
+
+## Host Activation
+
+The gateway service never updates itself. A separate host coordinator uses
+`tools/host_release_update.py` to stage a verified artifact, record a staging
+receipt, stop the service, atomically replace the binary, start the service and
+wait for `/health` to confirm the expected build and `operation_receipts=configured`.
+Durable activation, rollback and reconciliation receipts are written under the
+release root. The tool preserves the environment file, principal map, PAT
+references, approval/PR queue stores and operation receipts by digest only;
+activation refuses unresolved operation receipts until an operator explicitly
+acknowledges them.
+
+The full command sequence, preserved paths and rollback behavior are documented
+in the repository at
+[docs/operations/release-artifacts-and-restart.md](https://codeberg.org/GetOpir/forgejo-keycloak-rust-mcp/src/branch/main/docs/operations/release-artifacts-and-restart.md).
