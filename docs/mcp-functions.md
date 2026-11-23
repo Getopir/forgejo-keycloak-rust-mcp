@@ -1048,3 +1048,11 @@ HTTP 204 yields `outcome=accepted`, the selected `job_id`, prior attempt/status,
 ```sh
 forgejo-mcpctl rerun-failed-action-job example/project#733 --expected-head-sha 0123456789abcdef0123456789abcdef01234567 --expected-attempt 2 --job-id 91 --allow-run-artifact-reset --dry-run
 ```
+
+## Governed repository collaborator access
+
+`grant_repository_collaborator_access` accepts a typed `owner/repository` target and `body: {"username":"worker","permission":"read"}` (or `write`). It requires `forgejo:org:admin`, a mapped Forgejo repository administrator, and a single-use exact-target/body approval from another mapped principal. It cannot grant admin, remove access, manage teams or forward arbitrary endpoints. Usernames are bounded ASCII logins; extra body fields are refused.
+
+A dry run validates inputs and performs bounded mapped repository administrator, username and current permission reads without consuming an approval or sending PUT. It returns before_permission, would_change and already_satisfied for reconciliation. Execution verifies the repository administrator ACL and existing username, then reads effective permissions. A verified equal or stronger permission returns `already_satisfied:true` without PUT. Missing, unreadable or unknown permission data fails closed; HTTP 404 is not treated as no access. A weaker verified permission permits one PUT and bounded fresh permission readback. Results contain only username, requested/before/after permissions and change flags; normal audit records bind the principal, operation, target, decision and downstream status.
+
+The complete operation, including gateway-local serialization, has the configured Forgejo request deadline; individual JSON responses are capped at 16KiB. Requests using the same shared client are serialized, including differently cased repository/user aliases. Forgejo collaborator PUT has no compare-and-swap: a simultaneous external administrator can race the permission read and write. Coordinate external permission writers; this operation preserves observed stronger access but does not promise globally monotonic permissions. No mutation is automatically replayed after a timeout, refusal or failed readback. Inspect current access before obtaining a new exact approval.

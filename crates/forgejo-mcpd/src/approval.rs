@@ -905,6 +905,44 @@ mod tests {
     }
 
     #[test]
+    fn collaborator_approval_binds_repository_username_permission_and_other_principal() {
+        let path =
+            std::env::temp_dir().join(format!("approval-collaborator-{}.jsonl", Uuid::now_v7()));
+        let store = ApprovalStore::new(path.clone(), 60);
+        let mut command = request("grant_repository_collaborator_access");
+        command.target = Some("example/repo".into());
+        command.body = Some(r#"{"username":"worker","permission":"read"}"#.into());
+        let approver = principal("approver");
+        let executor = principal("executor");
+        let am = mapping("approver");
+        let em = mapping("executor");
+        let grant = store
+            .create(&command.operation, &command, &approver, &am)
+            .unwrap();
+        command.approval_id = Some(grant.approval_id.to_string());
+        assert!(store.validate(&command, &approver, &am).is_err());
+        let valid = command.clone();
+        for body in [
+            r#"{"username":"other","permission":"read"}"#,
+            r#"{"username":"worker","permission":"write"}"#,
+        ] {
+            command.body = Some(body.into());
+            assert!(store.validate(&command, &executor, &em).is_err());
+        }
+        command = valid.clone();
+        command.target = Some("example/other".into());
+        assert!(store.validate(&command, &executor, &em).is_err());
+        store.consume(&valid, &executor, &em).unwrap();
+        assert!(store.consume(&valid, &executor, &em).is_err());
+        std::fs::remove_file(&path).unwrap();
+        let mut lock = path.as_os_str().to_os_string();
+        lock.push(".lock");
+        if std::path::Path::new(&lock).exists() {
+            std::fs::remove_file(lock).unwrap();
+        }
+    }
+
+    #[test]
     fn protection_upsert_approval_binds_every_field_and_requires_an_independent_executor() {
         let directory =
             std::env::temp_dir().join(format!("protection-approval-{}", Uuid::now_v7()));

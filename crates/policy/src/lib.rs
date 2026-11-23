@@ -248,6 +248,13 @@ impl OperationRegistry {
                 description: "Set branch approval and CI requirements, optionally creating an absent main rule, after independent exact-payload approval.",
             },
             Operation {
+                name: "grant_repository_collaborator_access",
+                scope: "forgejo:org:admin",
+                risk: RiskClass::WriteMutating,
+                approval_required: true,
+                description: "Grant one repository collaborator read or write access after independent approval; preserve observed stronger access. Concurrent external permission writes are not CAS-protected.",
+            },
+            Operation {
                 name: "create_organization_team",
                 scope: "forgejo:org:admin",
                 risk: RiskClass::WriteMutating,
@@ -985,6 +992,9 @@ fn semantic_operation(method: &str, path: &str) -> Option<&'static str> {
             Some("update_branch_protection")
         }
         ("POST", "/repos/{owner}/{repo}/branch_protections") => Some("update_branch_protection"),
+        ("PUT", "/repos/{owner}/{repo}/collaborators/{collaborator}") => {
+            Some("grant_repository_collaborator_access")
+        }
         ("POST", "/orgs/{org}/teams") => Some("create_organization_team"),
         ("DELETE", "/repos/{owner}/{repo}") => Some("delete_repository"),
         ("GET", "/repos/{owner}/{repo}/commits/{ref}/status") => Some("get_branch_status"),
@@ -1457,6 +1467,35 @@ mod tests {
     }
 
     #[test]
+    fn collaborator_grants_require_exact_admin_approval_and_only_one_overlay() {
+        let registry = OperationRegistry::current();
+        let operation = registry
+            .operation("grant_repository_collaborator_access")
+            .unwrap();
+        assert_eq!(operation.scope, "forgejo:org:admin");
+        assert_eq!(operation.risk, RiskClass::WriteMutating);
+        assert!(operation.approval_required);
+        let catalog = ForgejoApiCatalog::current().unwrap();
+        for endpoint in catalog
+            .endpoints
+            .iter()
+            .filter(|entry| entry.path.contains("/collaborators"))
+        {
+            if endpoint.method == "PUT"
+                && endpoint.path == "/repos/{owner}/{repo}/collaborators/{collaborator}"
+            {
+                assert_eq!(
+                    endpoint.semantic_operation.as_deref(),
+                    Some("grant_repository_collaborator_access")
+                );
+                assert!(endpoint.approval_required);
+            } else {
+                assert_eq!(endpoint.exposure, EndpointExposure::Disabled);
+            }
+        }
+    }
+
+    #[test]
     fn unknown_generated_endpoints_are_disabled_until_reviewed() {
         let catalog = ForgejoApiCatalog::current().unwrap();
         let semantic = catalog
@@ -1464,7 +1503,7 @@ mod tests {
             .iter()
             .filter(|endpoint| endpoint.exposure == EndpointExposure::SemanticOverlay)
             .count();
-        assert_eq!(semantic, 69);
+        assert_eq!(semantic, 70);
         assert!(
             catalog
                 .endpoints
@@ -1824,6 +1863,7 @@ mod tests {
             .filter_map(|endpoint| endpoint.semantic_operation.as_deref())
             .collect::<BTreeSet<_>>();
         let expected = BTreeSet::from([
+            "grant_repository_collaborator_access",
             "create_organization_team",
             "commit_repository_files",
             "create_branch",
@@ -1955,7 +1995,7 @@ mod tests {
         // The reviewed webhook reads add the `Hook` schema graph and the
         // reviewed webhook writes add the create and edit option schemas to the
         // 16.0.0-to-17.0.1 comparison; every referenced field is checked above.
-        assert_eq!(seen.len(), 134);
+        assert_eq!(seen.len(), 135);
         let catalog = ForgejoApiCatalog::current().unwrap();
         let mut added = 0;
         for endpoint in &catalog.endpoints {
