@@ -23,14 +23,18 @@ preview and never submits a Forgejo review.
 
 ### `GET /health`
 
-Returns service health:
+Returns service health and the running build identity:
 
 ```json
-{"service":"forgejo-mcpd","status":"ok","required_forgejo_version":"16.0.0","verified_forgejo_version":"16.0.0+gitea-1.22.0"}
+{"service":"forgejo-mcpd","status":"ok","version":"4.14.0","build_commit":"<40-hex>","build_tree":"<40-hex>","operation_receipts":"configured","shutdown_drain_timeout_seconds":75,"required_forgejo_version":"16.0.0","verified_forgejo_version":"16.0.0+gitea-1.22.0"}
 ```
 
 `verified_forgejo_version` is `null` only when the daemon runs without a
 configured Forgejo URL, in which case Forgejo-backed tools are unavailable.
+`status` is `draining` after a shutdown signal. `operation_receipts` is
+`configured` or `disabled`. Release builds embed `build_commit` and
+`build_tree`; a source build that does not set the build environment leaves
+those fields `null`.
 
 ### `GET /.well-known/oauth-protected-resource`
 
@@ -285,6 +289,12 @@ Resource summaries include `resource_uri` values. Current forms are:
 | `get_action_job_logs` | `forgejo:repo:read` | Read private | No | Reads one exact terminal job attempt, checks the current candidate before and after transfer, and returns bounded redacted text with explicit completeness and SHA-256 metadata. |
 | `list_releases` | `forgejo:release:read` | Read private | No | Lists bounded release summaries for `owner/repository`. |
 | `list_notifications` | `forgejo:notification:read` | Read private | No | Lists bounded notification summaries for the mapped Forgejo principal. |
+| `list_webhooks` | `forgejo:webhook:read` | Secret | No | Lists one bounded page of repository or organization hooks. Each item is rebuilt from the closed redacted allowlist; `config`, secrets, authorization headers, metadata, and unknown keys never leave the gateway. |
+| `get_webhook` | `forgejo:webhook:read` | Secret | No | Reads one repository or organization hook by positive `hook_id` with the same closed redacted allowlist. |
+| `create_webhook` | `forgejo:webhook:write` | Write mutating | Yes | Creates one repository or organization hook after different-principal exact-payload approval. `secret_ref`/`authorization_header_ref` are `env:`/`file:` references only, the URL must match the deployment allowlist, and the redacted readback is verified before success. |
+| `update_webhook` | `forgejo:webhook:write` | Write mutating | Yes | Replaces the named mutable hook fields after different-principal exact-payload approval. Requires `url`, `events`, `branch_filter`, and `active`; preserves an omitted authorization header, rejects `secret_ref` rotation, and verifies the redacted readback. |
+| `delete_webhook` | `forgejo:webhook:write` | Destructive | Yes | Deletes one exact repository or organization hook after different-principal exact-payload approval, proving existence first and requiring a `404` readback afterwards. |
+| `test_webhook` | `forgejo:webhook:write` | Network egress | No | Requests one Forgejo test delivery for an existing repository hook after revalidating its stored URL. Repository only, per-hook rate-limited, and accepts no caller payload, URL, events, or organization target. |
 | `list_wiki_pages` | `forgejo:wiki:read` | Read private | No | Lists bounded wiki page metadata for `owner/repository`. |
 | `get_wiki_page` | `forgejo:wiki:read` | Read private | No | Reads bounded wiki page metadata for `owner/repository`; `query` is the page name. |
 | `create_wiki_page` | `forgejo:wiki:write` | Write mutating | No | Creates a wiki page. The body contains `title`, `content_base64`, and optional `message`. |
@@ -295,6 +305,8 @@ Resource summaries include `resource_uri` values. Current forms are:
 | `create_release` | `forgejo:release:write` | Write mutating | No | Create an ordinary release through mapped identity and Forgejo ACLs. |
 | `upload_release_asset` | `forgejo:release:write` | Write additive | No | Upload one at-most-8-MiB hash-bound staged binary asset to an existing release. |
 | `merge_pull_request` | `forgejo:pr:merge` | Write mutating | Yes | Dry-run preview without approval, or approval-backed merge execution with single-use approval consumption. |
+| `get_pull_request_operation_receipt` | `forgejo:pr:read` | Read private | No | Reads one durable gateway receipt for an exact `operation_id` and reconciles a dispatched operation only from authoritative Forgejo readback. A non-merged readback stays `unknown`. |
+| `release_pull_request_operation` | `forgejo:pr:merge` | Write mutating | No | Releases a recorded operation only before dispatch; a dispatched, unknown or terminal operation is refused. |
 | `delete_repository` | `forgejo:org:admin` | Destructive | Yes | Deletes one repository after exact-payload, different-principal, single-use approval and Forgejo ACL enforcement. |
 
 Unknown operations return `400`. Missing or invalid tokens return `401`. Missing required scope returns `403`.
@@ -542,6 +554,38 @@ After execution, `result.pull_request` always contains a normalized PR object wi
 
 Reviewer selection reports the class Forgejo actually returned. Forgejo answers a refused reviewer selection with `422 Unprocessable Entity` and the reason `Doer can't choose reviewer` (`ErrNotValidReviewRequest`); a `403` carrying the same reason text is accepted as a bounded compatibility branch. The gateway recognises exactly that status/message pair and returns a message naming the grant rule — and, for `request_reviewers`, the mapped principal — never the raw upstream body. Any other rejection keeps its own status and body. The inline reviewer request after `create_pull_request` uses the same predicate and reports the outcome in `reviewer_request_status` and `reviewer_request_error`; the created pull request is still returned.
 
+### Webhook reads
+
+`list_webhooks` and `get_webhook` are the reviewed read half of the webhook capability in `openspec/changes/forgejo-keycloak-rust-mcp/specs/webhooks/spec.md`. They require the dedicated `forgejo:webhook:read` scope; repository, organization, issue, pull-request, and approval scopes never authorize them. Until the Keycloak client and the agent profile provision that scope, both tools stay hidden from scope-filtered `tools/list` and every call is denied.
+
+Both operations accept a repository target (`owner/repository` or `forgejo://repository/owner/repository`) or an organization target (a bare organization name or `forgejo://organization/<name>`). A bare name is never interpreted as a repository, and user, site-admin, and repository Git-hook routes remain disabled. `get_webhook` takes one positive integer `hook_id` in its body; missing, zero, negative, fractional, or extra body fields return `400` before any Forgejo call.
+
+`list_webhooks` accepts only `limit` and `cursor` in addition to the target. The effective page size is capped by the configured maximum, `limit` below one becomes one, and `next_cursor` is present only when another page may exist. `get_webhook` returns one redacted summary.
+
+Every response item is rebuilt from the closed allowlist: `id`, `resource_uri`, `type`, `url`, `content_type`, `events`, `active`, `branch_filter`, `created_at`, and `updated_at`. The gateway never returns `config`, `config.secret`, `config.authorization_header`, `authorization_header`, `metadata`, an unknown config key, or a masked or presence-revealing variant of any of them. A repository hook has `forgejo://repository-webhook/{owner}/{repository}/{id}` as its resource URI; an organization hook has `forgejo://organization-webhook/{organization}/{id}`. Upstream status classes keep their meaning, but the raw downstream body, hook config, and secret-bearing error text never reach an MCP error, the audit record, or the log.
+
+```json
+{"operation":"list_webhooks","target":"Rawholding/example","limit":25}
+```
+
+```json
+{"operation":"get_webhook","target":"Rawholding","body":{"hook_id":17}}
+```
+
+### Webhook writes
+
+`create_webhook`, `update_webhook`, and `delete_webhook` are the reviewed write half of the webhook capability. They require the dedicated `forgejo:webhook:write` scope; `forgejo:webhook:read`, repository, organization, issue, pull-request, and approval scopes never authorize them. Create and update use risk class `write_mutating`, delete uses `destructive`, and each requires a single-use exact-payload approval from a different mapped principal. `test_webhook` uses `network_egress`, requires no approval record, is limited to repository hooks, and is rate-limited per hook.
+
+The approval binds the normalized payload: required defaults such as `type: "forgejo"` and `content_type: "json"` are present even when omitted, `events` are sorted, and JSON key order or whitespace does not change the hash. A `secret_ref` or `authorization_header_ref` contributes only its reference string. `delete_webhook` binds the positive `hook_id`. A missing, expired, consumed, same-principal, or mismatched approval is refused before any Forgejo call.
+
+Secrets are reference-only: `env:NAME` with one to 128 ASCII letters, digits, or underscores, or `file:NAME` naming one entry in `FORGEJO_MCPD_WEBHOOK_SECRET_DIR` with no path separator and no `..` component. Raw `secret` and `authorization_header` values are rejected as unknown fields. The value is resolved after the approval is verified and is sent to Forgejo without ever entering an MCP response, audit record, error, or log. An absent or empty referenced value fails closed without consuming the approval. The resolved authorization header must be non-empty, at most 8192 bytes, and free of CR or LF.
+
+`create_webhook` and `update_webhook` accept only an absolute `http` or `https` URL of at most 2048 bytes whose host and port match `FORGEJO_MCPD_WEBHOOK_URL_ALLOWLIST`. The allowlist has no default entries, so webhook create and update stay closed until a deployment configures one. An entry without a port permits only the scheme default port (`443` for `https`, `80` for `http`); a non-default port requires an explicit `host:port` entry. Loopback, private, link-local, and metadata literal addresses, and `localhost` names, additionally require an explicit `host:port` entry. Userinfo, fragments, control characters, credential-named query parameters (`token`, `secret`, `password`, `key`, `signature`, `access_token`), and non-HTTP schemes are rejected. `test_webhook` revalidates the stored URL against the current allowlist before requesting one delivery.
+
+`events` must contain one to fifty unique pinned Forgejo `17.0.1` input selectors. The output-only readback names `pull_request_review_approved`, `pull_request_review_rejected`, and `pull_request_review_comment` are rejected with the selector to use instead. `branch_filter` is bounded to 255 UTF-8 bytes and a balanced glob. `update_webhook` requires `events` and `branch_filter` because the pinned PATCH route resets omitted values; an empty filter clears the stored one. Update also rejects `secret_ref` with the rotation procedure (an approved delete followed by an approved create), preserves an omitted authorization header by resending the current value internally, and exposes a separate `clear_authorization_header` flag.
+
+After a create or update the gateway reads the hook back and verifies the safe named fields under the pinned event expansion. A mismatch returns a bounded error naming the field instead of claiming success. Delete proves existence before the delete call, reports an absent hook as `already_absent` without consuming the approval, and requires a `404` readback after a successful delete. Every response uses the same closed redaction allowlist as the reads. Audit records add the stable `resource_uri` and the canonical validated `url`, and never a secret value, authorization-header value, hook config object, or raw upstream body.
+
 ## Phase 3 Generated API Coverage
 
 `forgejo_api_coverage` returns metadata from the pinned Forgejo `16.0.0` Swagger document in `vendor/forgejo-api`.
@@ -740,6 +784,18 @@ With `FORGEJO_MCPD_REQUIRE_MERGE_RESERVATION=1`, a merge approval is also the pu
 A second principal receives `403` naming the current holder and its expiry epoch; no competing grant is minted. An active reservation may be taken over only by supplying `takeover_reason` (bounded to 500 characters), which is stored on the new record and revokes the previous one. Once a reservation expires, a new record replaces it and the expired one is revoked. The reservation carries its owner login, creation and expiry epochs, exact head and base, and the recorded takeover lineage.
 
 `merge_pull_request` must name the active reservation's `approval_id`, and its body must bind the reserved head; a moved head or a retargeted base branch is refused. If another party merged the pull request first, the merge returns `200` with `already_merged: true` and revokes the unused record instead of returning an error. A successful merge revokes any other unfinished merge record for the same pull request. The reservation lives in the same append-only approval JSONL, so a restart preserves it and an expired reservation is explicitly revoked rather than left uncertain. Direct Forgejo API or UI writers bypass this store; automated merges must use the gateway for the reservation to be authoritative.
+
+### Durable operation receipts
+
+The maintained Punch governance layer injects an `X-Punch-Operation-Lease` HTTP header containing a compact JSON object with `operation_id`, an optional `broker_payload_digest`, `lease_id`, `fence`, `host_id`, and `instance_id`. The header is added after real broker admission, below model tool arguments; it is not a JSON body field and is deliberately absent from the model-visible tool schema. The gateway rejects an `operation_lease` body or tool argument. Any reverse proxy in front of the gateway must forward `X-Punch-Operation-Lease` unchanged. It never treats a caller-supplied lease as verified broker ownership. It is recorded as opaque context; none of its fields replaces the authenticated principal, Keycloak scope, approval or Forgejo ACL. The gateway does not verify the broker lease, generation or resource owner. `Engine.attest` remains the authority for those, and the maintained consumer wiring is tracked separately in Punch#1367.
+
+The gateway computes its own `operation_digest`: the SHA-256 of the canonical merge-options body, compact JSON with recursively sorted object keys, so key order and whitespace do not change it. This digest is distinct from the optional broker `broker_payload_digest`, which Engine hashes per endpoint over different bytes; the two are recorded separately, never required to be equal.
+
+With `FORGEJO_MCPD_OPERATION_RECEIPT_DIR` configured, a receipt-bearing merge persists a record before the Forgejo merge call. The record is `recorded` while no upstream call has been made, `dispatched` immediately before dispatch, and terminal only after the gateway observes the authoritative object. `succeeded` is written only when this gateway's own upstream merge call returned a successful status for the exact recorded operation and head; that receipt carries `evidence.gateway_upstream_call` with the upstream status. A definitive pre-mutation refusal is `refused`; a transport failure, 5xx, readback failure, caller disconnect or gateway restart leaves `unknown`. A readback after a restart is recorded as `evidence.authoritative_readback`, including a `merged=true` object, but it never becomes `succeeded`: another actor may have merged the pull request, and a generic readback does not prove this operation terminated. The outcome remains held for the existing authorized resolution path.
+
+The deployment-owned `FORGEJO_MCPD_OPERATION_OBSERVER_ID` is recorded verbatim as `observed_by`; set it to the host identity the resolving authority authorizes as observer, and remember that a caller-supplied observer value is never accepted. The response contains `result.operation_receipt`; a replayed merge with an already succeeded receipt returns that receipt without a second dispatch, and a dispatched or unknown receipt refuses a second dispatch. `get_pull_request_operation_receipt` returns the same record after a caller or gateway restart and performs the authoritative readback for a non-terminal operation, recording it as evidence without changing `unknown` to success. It is bound to the authenticated principal, target, operation digest, broker digest, lease, fence, host and instance: another principal receives `404`, and a changed binding receives `409`. `release_pull_request_operation` releases only a `recorded` operation that never reached dispatch; every `dispatched`, `unknown`, `succeeded` or `refused` operation refuses the release. Only `succeeded`, `refused` and `cancelled` are terminal. A receipt-bearing call without a configured store fails closed with `503` before any Forgejo mutation.
+
+The store keeps one bounded JSON record per operation in a directory shared by every gateway process, uses exclusive OS file locking, and replaces records atomically and durably. Restrict the directory to the gateway service account. Incomplete temporary files are never authoritative, and a corrupt record fails closed rather than returning a receipt. Recovery after an unresolved operation is a read-only reconciliation through `get_pull_request_operation_receipt`; the existing authorized resolution and `Engine.attest` lease/fence/replay controls decide the outcome, and `unknown` stays held until they do. Do not delete or rewrite a record to clear a holding, and do not release an `unknown` operation from a local PID check.
 
 Create a pull-request approval record:
 
@@ -992,3 +1048,11 @@ HTTP 204 yields `outcome=accepted`, the selected `job_id`, prior attempt/status,
 ```sh
 forgejo-mcpctl rerun-failed-action-job example/project#733 --expected-head-sha 0123456789abcdef0123456789abcdef01234567 --expected-attempt 2 --job-id 91 --allow-run-artifact-reset --dry-run
 ```
+
+## Governed repository collaborator access
+
+`grant_repository_collaborator_access` accepts a typed `owner/repository` target and `body: {"username":"worker","permission":"read"}` (or `write`). It requires `forgejo:org:admin`, a mapped Forgejo repository administrator, and a single-use exact-target/body approval from another mapped principal. It cannot grant admin, remove access, manage teams or forward arbitrary endpoints. Usernames are bounded ASCII logins; extra body fields are refused.
+
+A dry run validates inputs and performs bounded mapped repository administrator, username and current permission reads without consuming an approval or sending PUT. It returns before_permission, would_change and already_satisfied for reconciliation. Execution verifies the repository administrator ACL and existing username, then reads effective permissions. A verified equal or stronger permission returns `already_satisfied:true` without PUT. Missing, unreadable or unknown permission data fails closed; HTTP 404 is not treated as no access. A weaker verified permission permits one PUT and bounded fresh permission readback. Results contain only username, requested/before/after permissions and change flags; normal audit records bind the principal, operation, target, decision and downstream status.
+
+The complete operation, including gateway-local serialization, has the configured Forgejo request deadline; individual JSON responses are capped at 16KiB. Requests using the same shared client are serialized, including differently cased repository/user aliases. Forgejo collaborator PUT has no compare-and-swap: a simultaneous external administrator can race the permission read and write. Coordinate external permission writers; this operation preserves observed stronger access but does not promise globally monotonic permissions. No mutation is automatically replayed after a timeout, refusal or failed readback. Inspect current access before obtaining a new exact approval.

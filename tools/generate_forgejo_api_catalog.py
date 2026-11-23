@@ -76,6 +76,17 @@ SEMANTIC_OVERLAY = {
     ("POST", "/repos/{owner}/{repo}/wiki/new"): "create_wiki_page",
     ("PATCH", "/repos/{owner}/{repo}/wiki/page/{pageName}"): "update_wiki_page",
     ("GET", "/notifications"): "list_notifications",
+    ("GET", "/repos/{owner}/{repo}/hooks"): "list_webhooks",
+    ("GET", "/repos/{owner}/{repo}/hooks/{id}"): "get_webhook",
+    ("POST", "/repos/{owner}/{repo}/hooks"): "create_webhook",
+    ("PATCH", "/repos/{owner}/{repo}/hooks/{id}"): "update_webhook",
+    ("DELETE", "/repos/{owner}/{repo}/hooks/{id}"): "delete_webhook",
+    ("POST", "/repos/{owner}/{repo}/hooks/{id}/tests"): "test_webhook",
+    ("GET", "/orgs/{org}/hooks"): "list_webhooks",
+    ("GET", "/orgs/{org}/hooks/{id}"): "get_webhook",
+    ("POST", "/orgs/{org}/hooks"): "create_webhook",
+    ("PATCH", "/orgs/{org}/hooks/{id}"): "update_webhook",
+    ("DELETE", "/orgs/{org}/hooks/{id}"): "delete_webhook",
     ("POST", "/repos/{owner}/{repo}/pulls/{index}/merge"): "merge_pull_request",
 }
 
@@ -143,8 +154,12 @@ def endpoints(spec: dict) -> list[dict]:
             tags = operation.get("tags") or []
             op_id = operation.get("operationId") or ""
             kind = target_type(path, tags)
-            risk_name = risk(method_name, path, op_id, kind)
             semantic = SEMANTIC_OVERLAY.get((method_name, path))
+            risk_name = risk(method_name, path, op_id, kind)
+            if semantic in {"create_webhook", "update_webhook"}:
+                risk_name = "write_mutating"
+            elif semantic == "test_webhook":
+                risk_name = "network_egress"
             rows.append(
                 {
                     "method": method_name,
@@ -159,6 +174,9 @@ def endpoints(spec: dict) -> list[dict]:
                         "rerun_failed_action_job",
                         "list_action_runners",
                         "get_action_runner_registration_token",
+                        "list_webhooks",
+                        "get_webhook",
+                        "test_webhook",
                     }
                     and approval_required(risk_name),
                     "exposure": "semantic_overlay" if semantic else "disabled",

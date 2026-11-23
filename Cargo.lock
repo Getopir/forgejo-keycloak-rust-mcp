@@ -606,7 +606,7 @@ dependencies = [
 
 [[package]]
 name = "forgejo-keycloak-mcp-policy"
-version = "4.12.0"
+version = "4.15.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -615,7 +615,7 @@ dependencies = [
 
 [[package]]
 name = "forgejo-keycloak-rust-mcp"
-version = "4.12.0"
+version = "4.15.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -638,6 +638,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-rustls",
+ "tokio-util",
  "tracing",
  "tracing-subscriber",
  "uuid",
@@ -2142,6 +2143,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "futures-util",
  "pin-project-lite",
  "tokio",
 ]

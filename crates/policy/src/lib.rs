@@ -18,6 +18,13 @@ pub const PULL_REQUEST_REVIEW_LEGACY_SCOPE: &str = "forgejo:pr:write";
 pub const APPROVAL_GRANT_SCOPE: &str = "forgejo:approval:grant";
 pub const ACTION_RUNNER_READ_SCOPE: &str = "forgejo:runner:read";
 pub const ACTION_RUNNER_ADMIN_SCOPE: &str = "forgejo:runner:admin";
+/// Webhook reads are their own authority: ordinary repository read must not
+/// reveal hook inventory, delivery URLs, or event configuration.
+pub const WEBHOOK_READ_SCOPE: &str = "forgejo:webhook:read";
+/// Webhook writes are a persistent data-egress capability, so they never reuse
+/// `forgejo:repo:write`. Create, update, delete, and test deliveries all
+/// require this dedicated scope.
+pub const WEBHOOK_WRITE_SCOPE: &str = "forgejo:webhook:write";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -241,6 +248,13 @@ impl OperationRegistry {
                 description: "Set branch approval and CI requirements, optionally creating an absent main rule, after independent exact-payload approval.",
             },
             Operation {
+                name: "grant_repository_collaborator_access",
+                scope: "forgejo:org:admin",
+                risk: RiskClass::WriteMutating,
+                approval_required: true,
+                description: "Grant one repository collaborator read or write access after independent approval; preserve observed stronger access. Concurrent external permission writes are not CAS-protected.",
+            },
+            Operation {
                 name: "create_organization_team",
                 scope: "forgejo:org:admin",
                 risk: RiskClass::WriteMutating,
@@ -358,6 +372,48 @@ impl OperationRegistry {
                 risk: RiskClass::ReadPrivate,
                 approval_required: false,
                 description: "List bounded notification summaries for the mapped Forgejo principal.",
+            },
+            Operation {
+                name: "list_webhooks",
+                scope: WEBHOOK_READ_SCOPE,
+                risk: RiskClass::Secret,
+                approval_required: false,
+                description: "List one bounded page of repository or organization hooks after reducing every hook document to the reviewed redacted allowlist.",
+            },
+            Operation {
+                name: "get_webhook",
+                scope: WEBHOOK_READ_SCOPE,
+                risk: RiskClass::Secret,
+                approval_required: false,
+                description: "Read one repository or organization hook by id after reducing the secret-bearing document to the reviewed redacted allowlist.",
+            },
+            Operation {
+                name: "create_webhook",
+                scope: WEBHOOK_WRITE_SCOPE,
+                risk: RiskClass::WriteMutating,
+                approval_required: true,
+                description: "Create one repository or organization hook after an independent single-use approval of the exact normalized payload, resolve secret and authorization-header references server-side, enforce the URL allowlist, and verify the redacted readback.",
+            },
+            Operation {
+                name: "update_webhook",
+                scope: WEBHOOK_WRITE_SCOPE,
+                risk: RiskClass::WriteMutating,
+                approval_required: true,
+                description: "Replace the named mutable fields of one repository or organization hook after an independent single-use approval of the exact normalized payload, preserving an omitted authorization header, and verify the redacted readback.",
+            },
+            Operation {
+                name: "delete_webhook",
+                scope: WEBHOOK_WRITE_SCOPE,
+                risk: RiskClass::Destructive,
+                approval_required: true,
+                description: "Delete one repository or organization hook after an independent single-use approval of the exact hook identity, proving existence before the delete and a 404 readback afterwards.",
+            },
+            Operation {
+                name: "test_webhook",
+                scope: WEBHOOK_WRITE_SCOPE,
+                risk: RiskClass::NetworkEgress,
+                approval_required: false,
+                description: "Request one bounded Forgejo test delivery for an existing repository hook after revalidating its stored URL against the current allowlist. Accepts no caller payload, URL, events, or organization target.",
             },
             Operation {
                 name: "dispatch_workflow",
@@ -505,6 +561,20 @@ impl OperationRegistry {
                 risk: RiskClass::WriteMutating,
                 approval_required: true,
                 description: "Merge a pull request after policy and Forgejo ACL checks.",
+            },
+            Operation {
+                name: "get_pull_request_operation_receipt",
+                scope: "forgejo:pr:read",
+                risk: RiskClass::ReadPrivate,
+                approval_required: false,
+                description: "Read one gateway-owned durable pull-request operation receipt and reconcile only from authoritative Forgejo readback.",
+            },
+            Operation {
+                name: "release_pull_request_operation",
+                scope: "forgejo:pr:merge",
+                risk: RiskClass::WriteMutating,
+                approval_required: false,
+                description: "Release a recorded pull-request operation only when it was never dispatched; a dispatched or unknown operation is refused.",
             },
             Operation {
                 name: "delete_repository",
@@ -797,7 +867,16 @@ fn classify_endpoint(
         .filter(|value| !value.is_empty());
     let target_type = classify_target_type(path, &tags);
     let semantic_operation = semantic_operation(&method, path).map(ToString::to_string);
-    let risk = classify_risk(&method, path, operation_id.as_deref(), target_type);
+    // The generated classifier treats every `/hooks` path as secret-bearing,
+    // which is right for reads and for the credential fields. The reviewed
+    // write contract names a different risk for the mutating operations, so
+    // the semantic surface keeps coverage metadata aligned with the operation
+    // registry instead of reporting a write as a secret read.
+    let risk = match semantic_operation.as_deref() {
+        Some("create_webhook" | "update_webhook") => RiskClass::WriteMutating,
+        Some("test_webhook") => RiskClass::NetworkEgress,
+        _ => classify_risk(&method, path, operation_id.as_deref(), target_type),
+    };
     let approval_required = !matches!(
         semantic_operation.as_deref(),
         Some(
@@ -806,6 +885,9 @@ fn classify_endpoint(
                 | "rerun_failed_action_job"
                 | "list_action_runners"
                 | "get_action_runner_registration_token"
+                | "list_webhooks"
+                | "get_webhook"
+                | "test_webhook"
         )
     ) && matches!(
         risk,
@@ -910,6 +992,9 @@ fn semantic_operation(method: &str, path: &str) -> Option<&'static str> {
             Some("update_branch_protection")
         }
         ("POST", "/repos/{owner}/{repo}/branch_protections") => Some("update_branch_protection"),
+        ("PUT", "/repos/{owner}/{repo}/collaborators/{collaborator}") => {
+            Some("grant_repository_collaborator_access")
+        }
         ("POST", "/orgs/{org}/teams") => Some("create_organization_team"),
         ("DELETE", "/repos/{owner}/{repo}") => Some("delete_repository"),
         ("GET", "/repos/{owner}/{repo}/commits/{ref}/status") => Some("get_branch_status"),
@@ -981,6 +1066,17 @@ fn semantic_operation(method: &str, path: &str) -> Option<&'static str> {
         ("POST", "/repos/{owner}/{repo}/wiki/new") => Some("create_wiki_page"),
         ("PATCH", "/repos/{owner}/{repo}/wiki/page/{pageName}") => Some("update_wiki_page"),
         ("GET", "/notifications") => Some("list_notifications"),
+        ("GET", "/repos/{owner}/{repo}/hooks") => Some("list_webhooks"),
+        ("GET", "/repos/{owner}/{repo}/hooks/{id}") => Some("get_webhook"),
+        ("POST", "/repos/{owner}/{repo}/hooks") => Some("create_webhook"),
+        ("PATCH", "/repos/{owner}/{repo}/hooks/{id}") => Some("update_webhook"),
+        ("DELETE", "/repos/{owner}/{repo}/hooks/{id}") => Some("delete_webhook"),
+        ("POST", "/repos/{owner}/{repo}/hooks/{id}/tests") => Some("test_webhook"),
+        ("GET", "/orgs/{org}/hooks") => Some("list_webhooks"),
+        ("GET", "/orgs/{org}/hooks/{id}") => Some("get_webhook"),
+        ("POST", "/orgs/{org}/hooks") => Some("create_webhook"),
+        ("PATCH", "/orgs/{org}/hooks/{id}") => Some("update_webhook"),
+        ("DELETE", "/orgs/{org}/hooks/{id}") => Some("delete_webhook"),
         ("POST", "/repos/{owner}/{repo}/pulls/{index}/merge") => Some("merge_pull_request"),
         _ => None,
     }
@@ -1371,6 +1467,35 @@ mod tests {
     }
 
     #[test]
+    fn collaborator_grants_require_exact_admin_approval_and_only_one_overlay() {
+        let registry = OperationRegistry::current();
+        let operation = registry
+            .operation("grant_repository_collaborator_access")
+            .unwrap();
+        assert_eq!(operation.scope, "forgejo:org:admin");
+        assert_eq!(operation.risk, RiskClass::WriteMutating);
+        assert!(operation.approval_required);
+        let catalog = ForgejoApiCatalog::current().unwrap();
+        for endpoint in catalog
+            .endpoints
+            .iter()
+            .filter(|entry| entry.path.contains("/collaborators"))
+        {
+            if endpoint.method == "PUT"
+                && endpoint.path == "/repos/{owner}/{repo}/collaborators/{collaborator}"
+            {
+                assert_eq!(
+                    endpoint.semantic_operation.as_deref(),
+                    Some("grant_repository_collaborator_access")
+                );
+                assert!(endpoint.approval_required);
+            } else {
+                assert_eq!(endpoint.exposure, EndpointExposure::Disabled);
+            }
+        }
+    }
+
+    #[test]
     fn unknown_generated_endpoints_are_disabled_until_reviewed() {
         let catalog = ForgejoApiCatalog::current().unwrap();
         let semantic = catalog
@@ -1378,7 +1503,7 @@ mod tests {
             .iter()
             .filter(|endpoint| endpoint.exposure == EndpointExposure::SemanticOverlay)
             .count();
-        assert_eq!(semantic, 58);
+        assert_eq!(semantic, 70);
         assert!(
             catalog
                 .endpoints
@@ -1563,6 +1688,173 @@ mod tests {
     }
 
     #[test]
+    fn webhook_reads_require_the_dedicated_scope_and_keep_other_hook_routes_disabled() {
+        let registry = OperationRegistry::current();
+        for name in ["list_webhooks", "get_webhook"] {
+            let operation = registry.operation(name).unwrap();
+            assert_eq!(operation.scope, WEBHOOK_READ_SCOPE);
+            assert_eq!(operation.risk, RiskClass::Secret);
+            assert!(!operation.approval_required);
+            let decision = registry
+                .decide(
+                    name,
+                    &BTreeSet::from([
+                        "forgejo:repo:read".to_string(),
+                        "forgejo:repo:write".to_string(),
+                        "forgejo:org:admin".to_string(),
+                        "forgejo:approval:grant".to_string(),
+                    ]),
+                )
+                .unwrap();
+            assert!(
+                !decision.allowed,
+                "{name} must not accept repository scopes"
+            );
+            assert_eq!(decision.required_scope, WEBHOOK_READ_SCOPE);
+        }
+
+        let catalog = ForgejoApiCatalog::current().unwrap();
+        for (method, path, operation) in [
+            ("GET", "/repos/{owner}/{repo}/hooks", "list_webhooks"),
+            ("GET", "/repos/{owner}/{repo}/hooks/{id}", "get_webhook"),
+            ("GET", "/orgs/{org}/hooks", "list_webhooks"),
+            ("GET", "/orgs/{org}/hooks/{id}", "get_webhook"),
+        ] {
+            let endpoint = catalog
+                .endpoints
+                .iter()
+                .find(|endpoint| endpoint.method == method && endpoint.path == path)
+                .unwrap();
+            assert_eq!(endpoint.risk, RiskClass::Secret);
+            assert!(!endpoint.approval_required);
+            assert_eq!(endpoint.exposure, EndpointExposure::SemanticOverlay);
+            assert_eq!(endpoint.semantic_operation.as_deref(), Some(operation));
+        }
+
+        for (method, path, operation, risk, approval) in [
+            (
+                "POST",
+                "/repos/{owner}/{repo}/hooks",
+                "create_webhook",
+                RiskClass::WriteMutating,
+                true,
+            ),
+            (
+                "PATCH",
+                "/repos/{owner}/{repo}/hooks/{id}",
+                "update_webhook",
+                RiskClass::WriteMutating,
+                true,
+            ),
+            (
+                "DELETE",
+                "/repos/{owner}/{repo}/hooks/{id}",
+                "delete_webhook",
+                RiskClass::Destructive,
+                true,
+            ),
+            (
+                "POST",
+                "/repos/{owner}/{repo}/hooks/{id}/tests",
+                "test_webhook",
+                RiskClass::NetworkEgress,
+                false,
+            ),
+            (
+                "POST",
+                "/orgs/{org}/hooks",
+                "create_webhook",
+                RiskClass::WriteMutating,
+                true,
+            ),
+            (
+                "PATCH",
+                "/orgs/{org}/hooks/{id}",
+                "update_webhook",
+                RiskClass::WriteMutating,
+                true,
+            ),
+            (
+                "DELETE",
+                "/orgs/{org}/hooks/{id}",
+                "delete_webhook",
+                RiskClass::Destructive,
+                true,
+            ),
+        ] {
+            let endpoint = catalog
+                .endpoints
+                .iter()
+                .find(|endpoint| endpoint.method == method && endpoint.path == path)
+                .unwrap();
+            assert_eq!(endpoint.exposure, EndpointExposure::SemanticOverlay);
+            assert_eq!(endpoint.semantic_operation.as_deref(), Some(operation));
+            assert_eq!(endpoint.risk, risk);
+            assert_eq!(endpoint.approval_required, approval);
+        }
+
+        for (method, path) in [
+            ("GET", "/user/hooks"),
+            ("GET", "/admin/hooks"),
+            ("GET", "/repos/{owner}/{repo}/hooks/git"),
+            ("PATCH", "/repos/{owner}/{repo}/hooks/git/{id}"),
+        ] {
+            let endpoint = catalog
+                .endpoints
+                .iter()
+                .find(|endpoint| endpoint.method == method && endpoint.path == path)
+                .unwrap();
+            assert_eq!(endpoint.exposure, EndpointExposure::Disabled);
+            assert!(endpoint.semantic_operation.is_none());
+        }
+    }
+
+    #[test]
+    fn webhook_writes_require_the_dedicated_write_scope_and_approval() {
+        let registry = OperationRegistry::current();
+        for (name, risk, approval) in [
+            ("create_webhook", RiskClass::WriteMutating, true),
+            ("update_webhook", RiskClass::WriteMutating, true),
+            ("delete_webhook", RiskClass::Destructive, true),
+            ("test_webhook", RiskClass::NetworkEgress, false),
+        ] {
+            let operation = registry.operation(name).unwrap();
+            assert_eq!(operation.scope, WEBHOOK_WRITE_SCOPE);
+            assert_eq!(operation.risk, risk);
+            assert_eq!(operation.approval_required, approval);
+            let decision = registry
+                .decide(
+                    name,
+                    &BTreeSet::from([
+                        "forgejo:repo:read".to_string(),
+                        "forgejo:repo:write".to_string(),
+                        "forgejo:org:admin".to_string(),
+                        "forgejo:approval:grant".to_string(),
+                        WEBHOOK_READ_SCOPE.to_string(),
+                    ]),
+                )
+                .unwrap();
+            assert!(!decision.allowed, "{name} must not accept other scopes");
+            assert_eq!(decision.required_scope, WEBHOOK_WRITE_SCOPE);
+            assert!(
+                registry
+                    .decide(name, &BTreeSet::from([WEBHOOK_WRITE_SCOPE.to_string()]))
+                    .unwrap()
+                    .allowed
+            );
+        }
+        assert!(
+            registry
+                .decide(
+                    "create_webhook",
+                    &BTreeSet::from([WEBHOOK_WRITE_SCOPE.to_string()])
+                )
+                .unwrap()
+                .approval_required
+        );
+    }
+
+    #[test]
     fn forgejo_17_contract_covers_every_existing_semantic_operation() {
         let catalog = ForgejoApiCatalog::current().unwrap();
         let actual = catalog
@@ -1571,6 +1863,7 @@ mod tests {
             .filter_map(|endpoint| endpoint.semantic_operation.as_deref())
             .collect::<BTreeSet<_>>();
         let expected = BTreeSet::from([
+            "grant_repository_collaborator_access",
             "create_organization_team",
             "commit_repository_files",
             "create_branch",
@@ -1579,10 +1872,12 @@ mod tests {
             "create_pull_request",
             "create_release",
             "create_repository_file",
+            "create_webhook",
             "create_wiki_page",
             "delete_branch",
             "delete_action_runner",
             "delete_repository",
+            "delete_webhook",
             "download_action_artifact",
             "dispatch_workflow",
             "rerun_action_run",
@@ -1592,6 +1887,7 @@ mod tests {
             "get_repository_file",
             "get_branch_status",
             "get_wiki_page",
+            "get_webhook",
             "list_notifications",
             "list_action_run_artifacts",
             "list_action_runs",
@@ -1606,16 +1902,19 @@ mod tests {
             "list_repository_branches",
             "list_repository_assignees",
             "list_repository_metadata",
+            "list_webhooks",
             "list_wiki_pages",
             "merge_pull_request",
             "request_reviewers",
             "submit_pull_request_review",
+            "test_webhook",
             "update_pull_request",
             "update_pull_request_branch",
             "update_issue_state",
             "update_branch_protection",
             "update_repository",
             "update_repository_file",
+            "update_webhook",
             "update_wiki_page",
             "upload_release_asset",
         ]);
@@ -1693,7 +1992,10 @@ mod tests {
                 }
             }
         }
-        assert_eq!(seen.len(), 127);
+        // The reviewed webhook reads add the `Hook` schema graph and the
+        // reviewed webhook writes add the create and edit option schemas to the
+        // 16.0.0-to-17.0.1 comparison; every referenced field is checked above.
+        assert_eq!(seen.len(), 135);
         let catalog = ForgejoApiCatalog::current().unwrap();
         let mut added = 0;
         for endpoint in &catalog.endpoints {

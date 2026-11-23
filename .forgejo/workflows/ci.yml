@@ -65,6 +65,11 @@ jobs:
         run: python3 tools/test_nginx_forgejo_locations.py -v
       - name: Validate dependency-update workflow
         run: python3 tools/test_dependency_updates_workflow.py -v
+      - name: Validate release artifact and host update tooling
+        run: |
+          python3 tools/test_release_artifact.py -v
+          python3 tools/test_host_release_update.py -v
+          python3 tools/test_release_artifact_workflow.py -v
       - name: Verify pinned Forgejo CAS source adaptation
         env:
           FORGEJO_ORIGIN: ${{ forgejo.server_url }}
@@ -107,3 +112,98 @@ jobs:
       - name: Generate SBOM
         if: ${{ forgejo.server_url != 'https://codeberg.org' }}
         run: cargo cyclonedx --format json
+
+  release-artifact:
+    name: release artifact
+    needs: rust
+    if: ${{ forgejo.server_url != 'https://codeberg.org' }}
+    runs-on: ${{ forgejo.server_url == 'https://codeberg.org' && 'codeberg-medium' || 'ci-ci1' }}
+    container:
+      image: rust:1.95
+    steps:
+      - name: Install checkout runtime
+        run: |
+          set -eu
+          apt-get update
+          apt-get install -y --no-install-recommends curl git nodejs openssl python3
+          rm -rf /var/lib/apt/lists/*
+      - name: Trust internal checkout certificate
+        if: ${{ forgejo.server_url != 'https://codeberg.org' }}
+        run: |
+          set -eu
+          ca_dir="$(mktemp -d /tmp/forgejo-ci-ca.XXXXXX)"
+          chain="${ca_dir}/forgejo-chain.pem"
+          intermediate="${ca_dir}/forgejo-intermediate-ca.pem"
+          bundle="${ca_dir}/ca-certificates.crt"
+          echo | openssl s_client -showcerts -connect forgejo.lan:443 -servername forgejo.lan 2>/dev/null > "${chain}"
+          awk '/BEGIN CERTIFICATE/{n++} n==2{print} n==2 && /END CERTIFICATE/{exit}' "${chain}" > "${intermediate}"
+          test "$(openssl x509 -in "${intermediate}" -noout -fingerprint -sha256)" = "sha256 Fingerprint=CB:A6:94:A4:AB:BA:22:8A:31:EA:F5:1E:B2:20:CF:DD:AC:69:30:BF:D5:40:43:B7:18:34:50:F0:21:5F:44:96"
+          test -s /etc/ssl/certs/ca-certificates.crt
+          cp /etc/ssl/certs/ca-certificates.crt "${bundle}"
+          cat "${intermediate}" >> "${bundle}"
+          chmod 0755 "${ca_dir}"
+          chmod 0444 "${bundle}"
+          {
+            echo "SSL_CERT_FILE=${bundle}"
+            echo "CURL_CA_BUNDLE=${bundle}"
+            echo "GIT_SSL_CAINFO=${bundle}"
+            echo "CARGO_HTTP_CAINFO=${bundle}"
+            echo "NODE_EXTRA_CA_CERTS=${bundle}"
+          } >> "${GITHUB_ENV}"
+          rm -f "${chain}"
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Bind the exact clean source revision
+        run: |
+          set -eu
+          test -z "$(git status --porcelain)"
+          commit="$(git rev-parse HEAD)"
+          tree="$(git rev-parse HEAD^{tree})"
+          printf 'SOURCE_COMMIT=%s\n' "$commit" >> "$GITHUB_ENV"
+          printf 'SOURCE_TREE=%s\n' "$tree" >> "$GITHUB_ENV"
+          printf 'FORGEJO_MCPD_BUILD_COMMIT=%s\n' "$commit" >> "$GITHUB_ENV"
+          printf 'FORGEJO_MCPD_BUILD_TREE=%s\n' "$tree" >> "$GITHUB_ENV"
+      - name: Test release artifact verification
+        run: |
+          python3 tools/test_release_artifact.py -v
+          python3 tools/test_host_release_update.py -v
+          python3 tools/test_release_artifact_workflow.py -v
+      - name: Build locked production binaries
+        run: |
+          set -eu
+          cargo build --locked --release --jobs 1 --target x86_64-unknown-linux-gnu \
+            -p forgejo-keycloak-rust-mcp \
+            --bin forgejo-keycloak-rust-mcpd --bin forgejo-mcpctl
+      - name: Create and verify the source-bound manifest
+        env:
+          RUN_URL: ${{ forgejo.server_url }}/${{ forgejo.repository }}/actions/runs/${{ forgejo.run_number }}
+        run: |
+          set -eu
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' crates/forgejo-mcpd/Cargo.toml | head -n1)"
+          test -n "$version"
+          binary_dir="target/x86_64-unknown-linux-gnu/release"
+          python3 tools/release_artifact.py create \
+            --output dist \
+            --binary "$binary_dir/forgejo-keycloak-rust-mcpd" \
+            --binary "$binary_dir/forgejo-mcpctl" \
+            --version "$version" \
+            --commit "$SOURCE_COMMIT" \
+            --tree "$SOURCE_TREE" \
+            --rustc "$(rustc -vV | head -n1)" \
+            --check "ci=success:$RUN_URL"
+          python3 tools/release_artifact.py verify \
+            --manifest dist/manifest.json \
+            --directory dist \
+            --sums dist/SHA256SUMS \
+            --expect "commit=$SOURCE_COMMIT" \
+            --expect "tree=$SOURCE_TREE" \
+            --expect "target=x86_64-unknown-linux-gnu" \
+            --expect "version=$version"
+      - name: Publish the binary artifact and manifest
+        uses: https://forgejo.lan/Rawholding/Punch/.forgejo/actions/upload-artifact@0441a3eddb0571b096a347c033b5ffb4f1bde2b2
+        with:
+          name: forgejo-keycloak-rust-mcp-${{ env.SOURCE_COMMIT }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30

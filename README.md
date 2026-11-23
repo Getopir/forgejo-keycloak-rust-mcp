@@ -27,6 +27,9 @@ Clean-room Rust MCP gateway for Forgejo with Keycloak identity and Forgejo ACL e
 | `4.10.0` | Stable Forgejo `16.0.x` and `17.0.x` from `17.0.1`; adds the governed pull-request branch update |
 | `4.11.0` | Same compatibility line; adds the dedicated `forgejo:pr:review` scope and exact-head review submission |
 | `4.12.0` | Same compatibility line; adds governed per-pull-request merge reservations |
+| `4.13.0` | Same compatibility line; adds the governed webhook write surface (`create_webhook`, `update_webhook`, `delete_webhook`, `test_webhook`) with exact-payload approval, reference-only secrets, and a URL allowlist |
+| `4.14.0` | Same compatibility line; adds gateway-owned durable operation receipts for exact pull-request merges, bound to the authenticated operation id, canonical payload digest, broker lease and fence, with restart reconciliation and pre-dispatch release refusal |
+| `4.15.0` | Same compatibility line; adds independently approved read/write repository collaborator grants with mapped administrator ACLs and bounded permission readback |
 
 Version `4.3.0` adds bounded action-run artifact metadata and an authenticated gateway download stream that never exposes the mapped Forgejo credential or artifact bytes through MCP. Version `4.0.0` makes final MCP `2026-07-28` the primary stateless protocol,
 adds `server/discover` and Streamable HTTP metadata validation, and retains the
@@ -179,6 +182,15 @@ cargo build --release -p forgejo-keycloak-rust-mcp
 cargo build --release -p forgejo-keycloak-rust-mcp --bin forgejo-mcpctl
 ```
 
+Hosted production releases publish `forgejo-keycloak-rust-mcpd`,
+`forgejo-mcpctl`, `manifest.json` and `SHA256SUMS`; the manifest binds the exact
+source commit and tree, platform, artifact sizes and SHA-256 values, and the
+required CI checks. The daemon refuses new MCP work on `SIGTERM`, drains
+accepted handlers and tracked detached operations to durable receipt outcomes,
+and exits only after that drain or a bounded deadline. A separate host
+coordinator stages, activates and reconciles the release; the service never
+updates itself. See [release binaries, graceful shutdown and host activation](docs/operations/release-artifacts-and-restart.md).
+
 Install from crates.io after publication:
 
 ```sh
@@ -280,6 +292,7 @@ curl -sS \
 - [Threat Model](docs/threat-model.md)
 - [JWKS Cache Limits And Key Rotation](docs/jwks-cache-and-key-rotation.md)
 - [Release Artifact Verification](docs/release-verification.md)
+- [Release Artifacts And Restart](docs/operations/release-artifacts-and-restart.md)
 - [Credential Rotation and Incident Response](docs/credential-rotation-and-incident-response.md)
 - [Codeberg Publishing](docs/codeberg-publishing.md)
 - [Crates.io Publishing](docs/crates-io-publishing.md)

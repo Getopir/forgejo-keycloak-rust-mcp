@@ -13,6 +13,8 @@ Agents need structured Forgejo access without sharing a process-wide Forgejo tok
 - Use trusted reverse-proxy Forgejo API delegation as the preferred backend, with sudo/PAT fallback interfaces isolated and disabled by default.
 - Provide curated MCP tools first, then generated full API coverage after every endpoint is classified.
 - Add one reviewed semantic operation, `update_issue_state`, so agents can close and reopen issues through the generated `issueEditIssue` endpoint with independent exact-payload approval.
+- Add a contract-first webhook capability for repository and organization hooks (change A): six named operations, dedicated `forgejo:webhook:read`/`write` scopes, guaranteed secret and header redaction, URL egress allowlist, reference-only secrets, and independent exact-payload approval, followed by governed reads (B) and writes (C).
+- Record the webhook threat model and the B–D verification strategy in `design-webhooks.md` so implementation and the designated test host's acceptance share one reviewed target.
 - Provide deployment packaging for a blank Forgejo VM lab using local Keycloak.
 - Adopt the final MCP `2026-07-28` protocol as the primary stateless transport
   contract while retaining bounded `2025-03-26` initialization compatibility.
@@ -44,3 +46,6 @@ Agents need structured Forgejo access without sharing a process-wide Forgejo tok
   without creating server-side protocol session state.
 - `server/discover` and `tools/list` return bounded cache metadata and server
   identity; user-scope-filtered tool discovery is marked private.
+- Webhook operations are enabled only after this contract is reviewed, and no
+  webhook response, audit record, error, or log contains `config.secret` or
+  `authorization_header`.

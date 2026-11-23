@@ -43,7 +43,14 @@ FORGEJO_MCPD_AUDIENCE=forgejo-mcp
 FORGEJO_MCPD_RESOURCE=https://mcp.example.org/mcp
 FORGEJO_MCPD_TLS=true
 FORGEJO_MCPD_BIND=127.0.0.1:7080
+FORGEJO_MCPD_OPERATION_RECEIPT_DIR=/var/lib/forgejo-mcpd/operation-receipts
+FORGEJO_MCPD_OPERATION_OBSERVER_ID=forgejo-mcpd-gateway
+FORGEJO_MCPD_SHUTDOWN_DRAIN_TIMEOUT_SECONDS=75
 ```
+
+The operation-receipt directory must be persistent and shared by every gateway
+process. Without it a receipt-bearing merge fails closed with `503`; see
+[durable operation receipts](mcp-functions.md#durable-operation-receipts).
 
 Warning: when Forgejo or the MCP public route is HTTPS, the public URLs must use
 `https://`. Add `--tls` or `--ssl` to the daemon command, or set
@@ -90,6 +97,8 @@ User=forgejo-mcp
 Group=forgejo-mcp
 EnvironmentFile=/etc/forgejo-mcpd/forgejo-mcpd.env
 ExecStart=/usr/local/bin/forgejo-keycloak-rust-mcpd
+KillSignal=SIGTERM
+TimeoutStopSec=90
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=true
@@ -101,7 +110,11 @@ ProtectHome=true
 WantedBy=multi-user.target
 ```
 
-Keep `/etc/forgejo-mcpd/forgejo-mcpd.env` out of source control.
+Keep `/etc/forgejo-mcpd/forgejo-mcpd.env` out of source control. The daemon
+drains accepted HTTP work and tracked operation tasks on `SIGTERM`, and keeps
+`FORGEJO_MCPD_SHUTDOWN_DRAIN_TIMEOUT_SECONDS` below `TimeoutStopSec`. See
+[release binaries, graceful shutdown and host activation](operations/release-artifacts-and-restart.md)
+for source-bound artifacts and the separate host coordinator procedure.
 
 ## Upgrade To 4.0.0
 

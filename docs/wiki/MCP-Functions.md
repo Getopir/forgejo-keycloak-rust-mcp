@@ -78,6 +78,12 @@ The endpoint validates the token and evaluates policy for these registered opera
 - `list_releases`
 - `list_notifications`
 - `list_wiki_pages`
+- `list_webhooks`
+- `get_webhook`
+- `create_webhook`
+- `update_webhook`
+- `delete_webhook`
+- `test_webhook`
 - `get_wiki_page`
 - `create_wiki_page`
 - `update_wiki_page`
@@ -87,8 +93,12 @@ The endpoint validates the token and evaluates policy for these registered opera
 - `create_release`
 - `upload_release_asset`
 - `merge_pull_request`
+- `get_pull_request_operation_receipt`
+- `release_pull_request_operation`
 - `update_pull_request_branch`
 - `delete_repository`
+
+The maintained governance layer injects an `X-Punch-Operation-Lease` HTTP header with a stable `operation_id`, an optional broker payload digest, and the broker lease, fence, host and instance after real admission; it is not a JSON body field or tool argument. With `FORGEJO_MCPD_OPERATION_RECEIPT_DIR`, the gateway persists a durable record before dispatch, marks it `dispatched` immediately before the upstream call, and writes `succeeded` only when its own upstream call returned success for the exact operation and head. A post-restart readback is stored as resolution evidence and keeps the outcome `unknown`; it never attributes another actor's merge. `release_pull_request_operation` refuses any dispatched or unknown operation. The receipt store is one shared directory with exclusive file locking and atomic replacement; a corrupt record fails closed.
 
 `gateway_probe` returns identity and policy metadata. `list_repository_metadata` executes a read-only Forgejo API lookup when principal mapping and Forgejo URL settings are configured.
 
@@ -153,6 +163,9 @@ Phase 2 baseline tools:
 - `delete_action_runner`: deletes one exact `runner_id`/`expected_uuid` registration after different-principal exact-payload approval. An absent registration is idempotent success and a uuid mismatch is refused.
 - `list_releases`: bounded release summaries.
 - `list_notifications`: bounded notification summaries for the mapped Forgejo principal.
+- `list_webhooks` / `get_webhook`: repository (`owner/repository`) or organization (bare name) hook reads under the dedicated `forgejo:webhook:read` scope. Every item is rebuilt from the closed allowlist (`id`, `resource_uri`, `type`, `url`, `content_type`, `events`, `active`, `branch_filter`, timestamps); `config`, secrets, authorization headers, metadata, and unknown keys never leave the gateway.
+- `create_webhook` / `update_webhook` / `delete_webhook`: the reviewed write surface under `forgejo:webhook:write`. Create and update are `write_mutating`; delete is `destructive`; each needs a single-use exact-payload approval from a different mapped principal. Secrets are `env:`/`file:` references only, the destination must match `FORGEJO_MCPD_WEBHOOK_URL_ALLOWLIST` with default deny, and every mutation verifies a redacted readback. Update requires `url`, `events`, `branch_filter`, and `active`; it rejects `secret_ref` rotation and preserves an omitted authorization header.
+- `test_webhook`: one bounded, per-hook rate-limited Forgejo test delivery for an existing repository hook under `forgejo:webhook:write`. The stored URL is revalidated; no caller payload, URL, events, or organization target is accepted.
 - `list_wiki_pages`: bounded wiki page metadata for `owner/repository`.
 - `get_wiki_page`: bounded wiki page metadata for `owner/repository`; pass the page name in `query`.
 - `create_wiki_page`: mapped-identity wiki page creation with `title`, `content_base64`, and optional `message`.
@@ -299,3 +312,11 @@ already up to date, the pre-update head/base, and the post-update readback.
 this operation rather than pushing a reviewed head with their own credential;
 the gateway cannot block an out-of-band `git push` at the network layer. See
 the [full reference](../mcp-functions.md#governed-pull-request-branch-update).
+
+## Governed repository collaborator access
+
+`grant_repository_collaborator_access` accepts a typed `owner/repository` target and `body: {"username":"worker","permission":"read"}` (or `write`). It requires `forgejo:org:admin`, a mapped Forgejo repository administrator, and a single-use exact-target/body approval from another mapped principal. It cannot grant admin, remove access, manage teams or forward arbitrary endpoints. Usernames are bounded ASCII logins; extra body fields are refused.
+
+A dry run validates inputs and performs bounded mapped repository administrator, username and current permission reads without consuming an approval or sending PUT. It returns before_permission, would_change and already_satisfied for reconciliation. Execution verifies the repository administrator ACL and existing username, then reads effective permissions. A verified equal or stronger permission returns `already_satisfied:true` without PUT. Missing, unreadable or unknown permission data fails closed; HTTP 404 is not treated as no access. A weaker verified permission permits one PUT and bounded fresh permission readback. Results contain only username, requested/before/after permissions and change flags; normal audit records bind the principal, operation, target, decision and downstream status.
+
+The complete operation, including gateway-local serialization, has the configured Forgejo request deadline; individual JSON responses are capped at 16KiB. Requests using the same shared client are serialized, including differently cased repository/user aliases. Forgejo collaborator PUT has no compare-and-swap: a simultaneous external administrator can race the permission read and write. Coordinate external permission writers; this operation preserves observed stronger access but does not promise globally monotonic permissions. No mutation is automatically replayed after a timeout, refusal or failed readback. Inspect current access before obtaining a new exact approval.
