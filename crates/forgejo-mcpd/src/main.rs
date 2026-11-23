@@ -16,13 +16,13 @@ use forgejo::{
     ActionLogError, ActionLogLimits, ActionLogRequest, ActionRunJobsRequest, BranchTarget,
     CreateBranchOptions, CreateIssueOptions, CreateOrganizationTeamOptions,
     CreatePullRequestOptions, CreateReleaseOptions, DeleteActionRunnerOptions, ForgejoClient,
-    ForgejoError, MergePullRequestOptions, NumberedTarget, PageRequest, PullRequestReadback,
-    REQUIRED_FORGEJO_VERSION, REVIEWER_SELECTION_RULE, RepositoryFileTarget,
-    RepositoryFileWriteOptions, RepositoryMetadata, RepositoryTarget, RequestReviewersOptions,
-    RunnerScopeTarget, UpdateBranchProtectionOptions, UpdateIssueStateOptions,
-    UpdatePullRequestBranchOptions, UpdatePullRequestOptions, UpdateRepositoryOptions,
-    UploadReleaseAssetOptions, WebhookHookOptions, WebhookTarget, WikiPageOptions,
-    blocking_required_contexts_for_checks,
+    ForgejoError, GrantRepositoryCollaboratorAccessOptions, MergePullRequestOptions,
+    NumberedTarget, PageRequest, PullRequestReadback, REQUIRED_FORGEJO_VERSION,
+    REVIEWER_SELECTION_RULE, RepositoryFileTarget, RepositoryFileWriteOptions, RepositoryMetadata,
+    RepositoryTarget, RequestReviewersOptions, RunnerScopeTarget, UpdateBranchProtectionOptions,
+    UpdateIssueStateOptions, UpdatePullRequestBranchOptions, UpdatePullRequestOptions,
+    UpdateRepositoryOptions, UploadReleaseAssetOptions, WebhookHookOptions, WebhookTarget,
+    WikiPageOptions, blocking_required_contexts_for_checks,
 };
 use identity::JwtValidator;
 use lifecycle::{ServiceLifecycle, ShutdownOutcome, serve_gateway};
@@ -1683,6 +1683,14 @@ fn structured_body_schema(operation: &str) -> Option<serde_json::Value> {
             }),
             &["branch", "sha", "message", "files"],
         )),
+        "grant_repository_collaborator_access" => Some(body_object_schema(
+            serde_json::json!({
+                "username": {"type": "string", "minLength": 1, "maxLength": 40,
+                    "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9])?$"},
+                "permission": {"type": "string", "enum": ["read", "write"]}
+            }),
+            &["username", "permission"],
+        )),
         "create_organization_team" => Some(body_object_schema(
             serde_json::json!({
                 "name": {"type": "string", "minLength": 1, "maxLength": 100},
@@ -1752,6 +1760,7 @@ fn mcp_operation_input_schema(operation: &str) -> serde_json::Value {
         properties.insert(name.to_string(), value);
     };
     let target_operations = [
+        "grant_repository_collaborator_access",
         "dispatch_workflow",
         "rerun_action_run",
         "rerun_failed_action_job",
@@ -1989,6 +1998,7 @@ fn mcp_operation_input_schema(operation: &str) -> serde_json::Value {
     // tool arguments after real broker admission; the gateway accepts it in the
     // request struct but never presents it as a model-controlled field.
     let approval_operations = [
+        "grant_repository_collaborator_access",
         "update_repository",
         "update_branch_protection",
         "delete_repository",
@@ -2009,6 +2019,7 @@ fn mcp_operation_input_schema(operation: &str) -> serde_json::Value {
         );
     }
     let dry_run_operations = [
+        "grant_repository_collaborator_access",
         "dispatch_workflow",
         "rerun_action_run",
         "rerun_failed_action_job",
@@ -2681,6 +2692,7 @@ async fn execute_mcp_operation_for_principal(
             | "update_branch_protection"
             | "update_repository"
             | "delete_repository"
+            | "grant_repository_collaborator_access"
             | "create_organization_team"
             | "delete_action_runner" => {
                 return repository_mutation_response(request_id, state, principal, body, decision)
@@ -3175,6 +3187,7 @@ enum RepositoryMutation {
     DeleteBranch(BranchTarget),
     UpdateBranchProtection(BranchTarget, UpdateBranchProtectionOptions),
     UpdateRepository(RepositoryTarget, UpdateRepositoryOptions),
+    GrantCollaboratorAccess(RepositoryTarget, GrantRepositoryCollaboratorAccessOptions),
     DeleteRepository(RepositoryTarget),
     CreateOrganizationTeam(String, CreateOrganizationTeamOptions),
     DeleteActionRunner(RunnerScopeTarget, DeleteActionRunnerOptions),
@@ -3449,6 +3462,18 @@ async fn repository_mutation_response(
                 }
             }
         }
+        "grant_repository_collaborator_access" => {
+            let target = match parse_repository_target(&body, request_id) {
+                Ok(target) => target,
+                Err(response) => return response,
+            };
+            match GrantRepositoryCollaboratorAccessOptions::from_body(body.body.as_deref()) {
+                Ok(options) => RepositoryMutation::GrantCollaboratorAccess(target, options),
+                Err(err) => {
+                    return error_response(StatusCode::BAD_REQUEST, request_id, &err.to_string());
+                }
+            }
+        }
         "create_organization_team" => {
             let Some(target) = body.target.as_deref() else {
                 return error_response(
@@ -3502,7 +3527,7 @@ async fn repository_mutation_response(
         }
         _ => unreachable!("only registered repository mutations call this handler"),
     };
-    if body.dry_run {
+    if body.dry_run && body.operation != "grant_repository_collaborator_access" {
         let mapping = state
             .principal_mapper
             .as_ref()
@@ -3555,26 +3580,30 @@ async fn repository_mutation_response(
         Ok(access) => access,
         Err(response) => return response,
     };
-    let approval = match consume_approval_when_required(
-        request_id,
-        &state,
-        &principal,
-        &access.mapping,
-        &body,
-        &decision,
-    ) {
-        Ok(approval) => approval,
-        Err(response) => {
-            audit_decision(
-                request_id,
-                &principal,
-                Some(&access.mapping),
-                &body,
-                &decision,
-                AuditDecision::Deny,
-                None,
-            );
-            return response;
+    let approval = if body.dry_run && body.operation == "grant_repository_collaborator_access" {
+        None
+    } else {
+        match consume_approval_when_required(
+            request_id,
+            &state,
+            &principal,
+            &access.mapping,
+            &body,
+            &decision,
+        ) {
+            Ok(approval) => approval,
+            Err(response) => {
+                audit_decision(
+                    request_id,
+                    &principal,
+                    Some(&access.mapping),
+                    &body,
+                    &decision,
+                    AuditDecision::Deny,
+                    None,
+                );
+                return response;
+            }
         }
     };
     let mutation = match resolve_repository_mutation_staging(&state, &mutation, &body) {
@@ -3718,6 +3747,17 @@ async fn repository_mutation_response(
             .update_repository(&access.token, &target, &options)
             .await
             .map(|(repository, status)| (serde_json::json!({"repository": repository}), status)),
+        RepositoryMutation::GrantCollaboratorAccess(target, options) => {
+            access
+                .forgejo
+                .grant_repository_collaborator_access(
+                    &access.token,
+                    &target,
+                    &options,
+                    body.dry_run,
+                )
+                .await
+        }
         RepositoryMutation::CreateOrganizationTeam(organization, options) => access
             .forgejo
             .create_organization_team(&access.token, organization.as_str(), &options)
@@ -3769,8 +3809,12 @@ async fn repository_mutation_response(
             trusted_delegation_headers: state.trusted_headers.delegated_headers(&access.mapping),
             operation: body.operation,
             allowed: true,
-            reason: "required scope present and governed Forgejo repository mutation completed"
-                .to_string(),
+            reason: if body.dry_run {
+                "mapped Forgejo permission preview completed; no mutation executed"
+            } else {
+                "required scope present and governed Forgejo repository mutation completed"
+            }
+            .to_string(),
             required_scope: decision.required_scope.to_string(),
             approval_required: decision.approval_required,
             target: body.target,
@@ -10857,6 +10901,158 @@ mod tests {
             agent_rate_limiter: AgentRateLimiter::new(100, Duration::from_secs(60), 100),
             webhook_write: crate::webhook_write::WebhookWriteConfig::default_unconfigured(),
         }
+    }
+
+    #[tokio::test]
+    async fn collaborator_scope_and_approval_refusals_do_not_contact_forgejo() {
+        for scope in ["forgejo:repo:read", "forgejo:org:admin"] {
+            let boundary = RecordingForgejoBoundary::bind();
+            let request = serde_json::from_value::<McpProbeRequest>(serde_json::json!({
+                "operation":"grant_repository_collaborator_access", "target":"example/repo",
+                "body":"{\"username\":\"worker\",\"permission\":\"write\"}"
+            }))
+            .unwrap();
+            let principal = Principal {
+                issuer: TEST_ISSUER.into(),
+                subject: TEST_SUBJECT.into(),
+                oauth_client: Some("test".into()),
+                scopes: BTreeSet::from([scope.into()]),
+                preferred_username: None,
+            };
+            let response = execute_mcp_operation_for_principal(
+                Uuid::now_v7(),
+                review_test_state(&boundary),
+                principal,
+                request,
+            )
+            .await;
+            assert!(!response.status().is_success());
+            assert_eq!(boundary.recorded_request_count(), 0);
+        }
+    }
+
+    fn collaborator_http_responses() -> Vec<(&'static str, String)> {
+        vec![("200 OK",r#"{"name":"repo","full_name":"example/repo","owner":{"login":"example"},"private":true,"permissions":{"admin":true}}"#.into()),
+            ("200 OK",r#"{"login":"worker"}"#.into()),
+            ("200 OK",r#"{"permission":"none","user":{"login":"worker"}}"#.into())]
+    }
+
+    fn collaborator_principal(subject: &str) -> Principal {
+        Principal {
+            issuer: TEST_ISSUER.into(),
+            subject: subject.into(),
+            oauth_client: Some("test".into()),
+            scopes: BTreeSet::from(["forgejo:org:admin".into()]),
+            preferred_username: None,
+        }
+    }
+
+    fn collaborator_request(dry_run: bool) -> McpProbeRequest {
+        serde_json::from_value(
+            serde_json::json!({"operation":"grant_repository_collaborator_access",
+            "target":"example/repo","dry_run":dry_run,
+            "body":"{\"username\":\"worker\",\"permission\":\"write\"}"}),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn collaborator_preview_reads_permission_without_an_approval_store() {
+        let fixture = IssueStateForgejo::start(collaborator_http_responses());
+        let mut state = review_test_state(&RecordingForgejoBoundary::bind());
+        state.forgejo = Some(fixture.client());
+        assert!(state.approval_store.is_none());
+        let response = execute_mcp_operation_for_principal(
+            Uuid::now_v7(),
+            state,
+            collaborator_principal(TEST_SUBJECT),
+            collaborator_request(true),
+        )
+        .await;
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 65536).await.unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let requests = fixture.finish();
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["result"]["approval"], serde_json::Value::Null);
+        assert_eq!(value["result"]["result"]["would_change"], true);
+        assert!(requests.iter().all(|(line, _)| line.starts_with("GET ")));
+    }
+
+    #[tokio::test]
+    async fn collaborator_exact_independent_approval_dispatches_one_bound_grant() {
+        let mut responses = collaborator_http_responses();
+        responses.extend([
+            ("204 No Content", String::new()),
+            (
+                "200 OK",
+                r#"{"permission":"write","user":{"login":"worker"}}"#.into(),
+            ),
+        ]);
+        let fixture = IssueStateForgejo::start(responses);
+        let (state, path) = issue_state_state(&fixture);
+        let principal = collaborator_principal(TEST_SUBJECT);
+        let approver = collaborator_principal("approver-two");
+        let mapper = state.principal_mapper.as_ref().unwrap();
+        let mut request = collaborator_request(false);
+        let grant = state
+            .approval_store
+            .as_ref()
+            .unwrap()
+            .create(
+                &request.operation,
+                &request,
+                &approver,
+                mapper.resolve(&approver).unwrap(),
+            )
+            .unwrap();
+        request.approval_id = Some(grant.approval_id.to_string());
+        let response = execute_mcp_operation_for_principal(
+            Uuid::now_v7(),
+            state.clone(),
+            principal.clone(),
+            request.clone(),
+        )
+        .await;
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 65536).await.unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let requests = fixture.finish();
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(requests.len(), 5);
+        assert_eq!(
+            requests[3].0,
+            "PUT /api/v1/repos/example/repo/collaborators/worker HTTP/1.1"
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&requests[3].1).unwrap(),
+            serde_json::json!({"permission":"write"})
+        );
+        assert!(
+            state
+                .approval_store
+                .as_ref()
+                .unwrap()
+                .validate(&request, &principal, mapper.resolve(&principal).unwrap())
+                .is_err()
+        );
+        std::fs::remove_file(&path).unwrap();
+        let mut lock = path.as_os_str().to_os_string();
+        lock.push(".lock");
+        if std::path::Path::new(&lock).exists() {
+            std::fs::remove_file(lock).unwrap();
+        }
+    }
+
+    #[test]
+    fn collaborator_schema_exposes_bounded_grant_and_reconciliation_inputs() {
+        let schema = super::mcp_operation_input_schema("grant_repository_collaborator_access");
+        assert_eq!(
+            schema["properties"]["body"]["properties"]["permission"]["enum"],
+            serde_json::json!(["read", "write"])
+        );
+        assert!(schema["properties"].get("approval_id").is_some());
+        assert!(schema["properties"].get("dry_run").is_some());
     }
 
     async fn call_review_preview(

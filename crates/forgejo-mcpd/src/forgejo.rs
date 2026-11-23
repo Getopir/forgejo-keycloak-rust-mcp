@@ -27,6 +27,10 @@ pub use action_rerun::{
     ActionJobRerunRequest, ActionRerunError, ActionRerunOutcome, ActionRerunRequest,
 };
 
+#[path = "collaborator_access.rs"]
+mod collaborator_access;
+pub use collaborator_access::GrantRepositoryCollaboratorAccessOptions;
+
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 pub const REQUIRED_FORGEJO_VERSION: &str = "16.0.0";
@@ -42,6 +46,8 @@ pub struct ForgejoClient {
     commit_source_limit: usize,
     request_timeout: Duration,
     rerun_gates: std::sync::Arc<action_rerun::ActionRerunGates>,
+    collaborator_gate: std::sync::Arc<tokio::sync::Mutex<()>>,
+    collaborator_http: reqwest::Client,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2244,7 +2250,15 @@ impl ForgejoClient {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|err| ForgejoError::Request(err.to_string()))?;
+        let collaborator_http = reqwest::Client::builder()
+            .connect_timeout(connect_timeout)
+            .timeout(request_timeout)
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .build()
+            .map_err(|err| ForgejoError::Request(err.to_string()))?;
         Ok(Self {
+            collaborator_http,
             base_url: base_url.into().trim_end_matches('/').to_string(),
             http,
             artifact_http,
@@ -2254,6 +2268,7 @@ impl ForgejoClient {
             commit_source_limit: crate::content_staging::DEFAULT_COMMIT_SOURCE_BYTES,
             request_timeout,
             rerun_gates: std::sync::Arc::new(action_rerun::ActionRerunGates::default()),
+            collaborator_gate: std::sync::Arc::new(tokio::sync::Mutex::new(())),
         })
     }
 
@@ -7781,7 +7796,7 @@ mod tests {
         let err = CreateOrganizationTeamOptions::from_body(None).unwrap_err();
         assert!(err.contains("body is required"), "{err}");
     }
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
 
     fn spawn_version_server(
         status: &str,
@@ -8685,6 +8700,377 @@ mod tests {
             base64::engine::general_purpose::STANDARD.encode(vec![b'x'; 1_048_577])
         );
         assert!(RepositoryFileWriteOptions::from_body(Some(&oversized_inline), true).is_err());
+    }
+
+    fn spawn_collaborator_sequence(
+        responses: Vec<(&str, String)>,
+    ) -> (std::net::SocketAddr, std::thread::JoinHandle<Vec<String>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let responses = responses
+            .into_iter()
+            .map(|(status, body)| (status.to_string(), body))
+            .collect::<Vec<_>>();
+        let handle = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for (status, body) in responses {
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            assert!(
+                                std::time::Instant::now() < deadline,
+                                "missing collaborator request"
+                            );
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        Err(err) => panic!("collaborator accept failed:{err}"),
+                    }
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                reader.read_line(&mut first).unwrap();
+                let mut size = 0;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        size = v.trim().parse::<usize>().unwrap();
+                    }
+                }
+                assert!(size <= 1024);
+                let mut payload = vec![0; size];
+                reader.read_exact(&mut payload).unwrap();
+                requests.push(first);
+                if status == "DROP" {
+                    continue;
+                }
+                write!(stream,"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+            }
+            requests
+        });
+        (address, handle)
+    }
+
+    #[tokio::test]
+    async fn collaborator_client_clones_share_admission_before_any_http() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{}", listener.local_addr().unwrap()),
+            Duration::from_millis(10),
+            Duration::from_millis(30),
+        )
+        .unwrap();
+        let clone = client.clone();
+        assert!(std::sync::Arc::ptr_eq(
+            &client.collaborator_gate,
+            &clone.collaborator_gate
+        ));
+        let _guard = client.collaborator_gate.lock().await;
+        let options = GrantRepositoryCollaboratorAccessOptions::from_body(Some(
+            r#"{"username":"worker","permission":"read"}"#,
+        ))
+        .unwrap();
+        assert!(
+            clone
+                .grant_repository_collaborator_access(
+                    "mapped-token",
+                    &RepositoryTarget::parse("EXAMPLE/REPO").unwrap(),
+                    &options,
+                    true
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    fn collaborator_repository(admin: bool) -> String {
+        serde_json::json!({"full_name":"example/repo", "name":"repo", "owner":{"login":"example"},
+            "private":true,"permissions":{"admin":admin}})
+        .to_string()
+    }
+
+    fn collaborator_permission(permission: &str) -> String {
+        serde_json::json!({"permission":permission,"user":{"login":"worker"}}).to_string()
+    }
+
+    #[tokio::test]
+    async fn collaborator_dry_run_reads_current_permission_without_put() {
+        for permission in ["none", "admin"] {
+            let (address, server) = spawn_collaborator_sequence(vec![
+                ("200 OK", collaborator_repository(true)),
+                ("200 OK", r#"{"login":"worker"}"#.into()),
+                ("200 OK", collaborator_permission(permission)),
+            ]);
+            let client = ForgejoClient::with_timeouts(
+                format!("http://{address}"),
+                Duration::from_secs(1),
+                Duration::from_secs(2),
+            )
+            .unwrap();
+            let options = GrantRepositoryCollaboratorAccessOptions::from_body(Some(
+                r#"{"username":"worker","permission":"write"}"#,
+            ))
+            .unwrap();
+            let (value, _) = client
+                .grant_repository_collaborator_access(
+                    "mapped-token",
+                    &RepositoryTarget::parse("example/repo").unwrap(),
+                    &options,
+                    true,
+                )
+                .await
+                .unwrap();
+            assert_eq!(value["dry_run"], true);
+            assert_eq!(value["changed"], false);
+            assert_eq!(value["before_permission"], permission);
+            assert_eq!(value["would_change"], permission == "none");
+            assert!(
+                server
+                    .join()
+                    .unwrap()
+                    .iter()
+                    .all(|line| line.starts_with("GET "))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn collaborator_grant_reads_acl_and_confirms_one_put() {
+        let (address, server) = spawn_collaborator_sequence(vec![
+            ("200 OK", collaborator_repository(true)),
+            ("200 OK", r#"{"login":"worker"}"#.into()),
+            ("200 OK", collaborator_permission("none")),
+            ("204 No Content", String::new()),
+            ("200 OK", collaborator_permission("write")),
+        ]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let target = RepositoryTarget::parse("example/repo").unwrap();
+        let options = GrantRepositoryCollaboratorAccessOptions::from_body(Some(
+            r#"{"username":"worker","permission":"write"}"#,
+        ))
+        .unwrap();
+        let (result, status) = client
+            .grant_repository_collaborator_access("mapped-token", &target, &options, false)
+            .await
+            .unwrap();
+        assert_eq!(status, 204);
+        assert_eq!(result["changed"], true);
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 5);
+        assert!(requests[3].starts_with("PUT /api/v1/repos/example/repo/collaborators/worker "));
+    }
+
+    #[tokio::test]
+    async fn collaborator_grant_preserves_observed_stronger_permissions() {
+        for permission in ["read", "write", "admin", "owner"] {
+            let (address, server) = spawn_collaborator_sequence(vec![
+                ("200 OK", collaborator_repository(true)),
+                ("200 OK", r#"{"login":"worker"}"#.into()),
+                ("200 OK", collaborator_permission(permission)),
+            ]);
+            let client = ForgejoClient::with_timeouts(
+                format!("http://{address}"),
+                Duration::from_secs(1),
+                Duration::from_secs(2),
+            )
+            .unwrap();
+            let options = GrantRepositoryCollaboratorAccessOptions::from_body(Some(
+                r#"{"username":"worker","permission":"read"}"#,
+            ))
+            .unwrap();
+            let (result, _) = client
+                .grant_repository_collaborator_access(
+                    "mapped-token",
+                    &RepositoryTarget::parse("example/repo").unwrap(),
+                    &options,
+                    false,
+                )
+                .await
+                .unwrap();
+            assert_eq!(result["already_satisfied"], true);
+            assert_eq!(result["after_permission"], permission);
+            assert!(
+                server
+                    .join()
+                    .unwrap()
+                    .iter()
+                    .all(|request| request.starts_with("GET "))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn collaborator_grant_refuses_nonadmin_unknown_user_and_ambiguous_permissions() {
+        let cases = vec![
+            vec![("200 OK", collaborator_repository(false))],
+            vec![
+                ("200 OK", collaborator_repository(true)),
+                ("404 Not Found", "{}".into()),
+            ],
+            vec![
+                ("200 OK", collaborator_repository(true)),
+                ("200 OK", r#"{"login":"other"}"#.into()),
+            ],
+            vec![
+                ("200 OK", collaborator_repository(true)),
+                ("200 OK", r#"{"login":"worker"}"#.into()),
+                ("404 Not Found", "{}".into()),
+            ],
+            vec![
+                ("200 OK", collaborator_repository(true)),
+                ("200 OK", r#"{"login":"worker"}"#.into()),
+                ("403 Forbidden", "{}".into()),
+            ],
+            vec![
+                ("200 OK", collaborator_repository(true)),
+                ("200 OK", r#"{"login":"worker"}"#.into()),
+                ("200 OK", collaborator_permission("custom")),
+            ],
+            vec![
+                ("200 OK", collaborator_repository(true)),
+                ("200 OK", r#"{"login":"worker"}"#.into()),
+                (
+                    "200 OK",
+                    r#"{"permission":"none","user":{"login":"other"}}"#.into(),
+                ),
+            ],
+        ];
+        for responses in cases {
+            let (address, server) = spawn_collaborator_sequence(responses);
+            let client = ForgejoClient::with_timeouts(
+                format!("http://{address}"),
+                Duration::from_secs(1),
+                Duration::from_secs(2),
+            )
+            .unwrap();
+            let options = GrantRepositoryCollaboratorAccessOptions::from_body(Some(
+                r#"{"username":"worker","permission":"write"}"#,
+            ))
+            .unwrap();
+            assert!(
+                client
+                    .grant_repository_collaborator_access(
+                        "mapped-token",
+                        &RepositoryTarget::parse("example/repo").unwrap(),
+                        &options,
+                        false
+                    )
+                    .await
+                    .is_err()
+            );
+            assert!(
+                server
+                    .join()
+                    .unwrap()
+                    .iter()
+                    .all(|request| request.starts_with("GET "))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn collaborator_lost_put_response_is_unknown_and_is_not_replayed() {
+        let (address, server) = spawn_collaborator_sequence(vec![
+            ("200 OK", collaborator_repository(true)),
+            ("200 OK", r#"{"login":"worker"}"#.into()),
+            ("200 OK", collaborator_permission("none")),
+            ("DROP", String::new()),
+        ]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let options = GrantRepositoryCollaboratorAccessOptions::from_body(Some(
+            r#"{"username":"worker","permission":"write"}"#,
+        ))
+        .unwrap();
+        let error = client
+            .grant_repository_collaborator_access(
+                "mapped-token",
+                &RepositoryTarget::parse("example/repo").unwrap(),
+                &options,
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("outcome unknown"));
+        assert_eq!(
+            server
+                .join()
+                .unwrap()
+                .iter()
+                .filter(|request| request.starts_with("PUT "))
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn collaborator_grant_readback_failure_never_replays_put() {
+        for after in [
+            ("404 Not Found", "{}".into()),
+            ("200 OK", collaborator_permission("none")),
+        ] {
+            let (address, server) = spawn_collaborator_sequence(vec![
+                ("200 OK", collaborator_repository(true)),
+                ("200 OK", r#"{"login":"worker"}"#.into()),
+                ("200 OK", collaborator_permission("none")),
+                ("204 No Content", String::new()),
+                after,
+            ]);
+            let client = ForgejoClient::with_timeouts(
+                format!("http://{address}"),
+                Duration::from_secs(1),
+                Duration::from_secs(2),
+            )
+            .unwrap();
+            let options = GrantRepositoryCollaboratorAccessOptions::from_body(Some(
+                r#"{"username":"worker","permission":"write"}"#,
+            ))
+            .unwrap();
+            assert!(
+                client
+                    .grant_repository_collaborator_access(
+                        "mapped-token",
+                        &RepositoryTarget::parse("example/repo").unwrap(),
+                        &options,
+                        false
+                    )
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                server
+                    .join()
+                    .unwrap()
+                    .iter()
+                    .filter(|request| request.starts_with("PUT "))
+                    .count(),
+                1
+            );
+        }
     }
 
     #[tokio::test]
