@@ -13,6 +13,8 @@
     "modules/git/repo.go": "837267a848be06321f2d2a2c9809314f464703b2bb5acc9a71442328d413106d",
     "services/repository/files/tree.go": "900cee240e7c7e47f84162bcf5258cdec289be889712542b96b1292d4013a014",
     "modules/git/commit.go": "7fd15516d7081a81c11b621456033cfee6f1824f990ca8824db9d691e4cabfa7",
-    "routers/web/repo/attachment.go": "aaf78118499c902562e6e1ce8749e2af0a2d73092a0786d0a0f160f5a4cc3eda"
+    "routers/web/repo/attachment.go": "aaf78118499c902562e6e1ce8749e2af0a2d73092a0786d0a0f160f5a4cc3eda",
+    "models/actions/artifact.go": "e29c3a29d9b5fe11896a9c48ffd3b799cb463d6098b73ab93fc8d93f8dda2438",
+    "services/actions/cleanup.go": "dae5d28c5b826c1bdd6b3f7279c493e09e66004537a6a80601a6425829eb61fd"
   }
 }

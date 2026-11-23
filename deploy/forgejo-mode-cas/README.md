@@ -9,6 +9,8 @@ The ordinary upstream route is not a compatibility fallback. A stock or rolled-b
 
 The adapter also normalizes API list pagination at the API boundary and at the root cause in `models/db/list.go`: `FindAndCount` now applies the `page < 1 -> 1` guard its sibling `Find` already had, and `GetListOptions` keeps the normalized page for API callers. An absent `limit` uses the documented default page size. Without that normalization `GET /repos/{owner}/{repo}/actions/runs` and `.../actions/tasks` skipped the query limit and scanned the whole action table, loading attributes for every row until the request timed out. The image build runs regression tests for both endpoints with an absent, zero and negative page and with an absent limit, plus a direct `FindAndCount` page-zero test.
 
+Actions artifact retention is enforced in both cleanup phases. The deletion selection accepts every record whose `expired_unix` has passed as well as a record a user marked for deletion or an earlier run marked deleted. Cleanup removes the storage object and then the database row, keeping the row for the next run when storage deletion fails, and a batch that deletes nothing stops the run instead of spinning on the same rows. The image build runs `TestCleanupArtifactRetention`, which fails when an expired artifact record survives a cleanup run and also verifies that an artifact within retention is kept.
+
 Readback returns the actual tree object ID from the tree API and includes file-type changes in the commit's modified-file list. Acceptance independently reconstructs the complete root tree digest and compares the exact changed paths, modes and blob bytes; a commit ID presented as a tree ID or an omitted type change fails acceptance.
 
 ## Build and acceptance
