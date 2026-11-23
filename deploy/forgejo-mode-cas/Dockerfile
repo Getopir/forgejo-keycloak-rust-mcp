@@ -5,7 +5,7 @@ RUN apk --no-cache add build-base git git-lfs nodejs npm python3 bash
 RUN addgroup -g 1000 forgejo-build && adduser -D -u 1000 -G forgejo-build forgejo-build && mkdir /build && chown forgejo-build:forgejo-build /build /go
 ENV HOME=/home/forgejo-build USER=forgejo-build
 USER forgejo-build
-COPY source.lock.json prepare.py mode_publication_lease_test.go mode_publication_receive_race_test.go actions_attachment_test.go actions_attachment_http_test.go actions_pagination_test.go find_and_count_page_test.go /adapter/
+COPY source.lock.json prepare.py mode_publication_lease_test.go mode_publication_receive_race_test.go actions_attachment_test.go actions_attachment_http_test.go actions_pagination_test.go find_and_count_page_test.go cleanup_artifact_retention_test.go /adapter/
 COPY forgejo-v17.0.1.tar.gz /adapter/
 RUN python3 /adapter/prepare.py --archive /adapter/forgejo-v17.0.1.tar.gz --destination /build/source
 WORKDIR /build/source/forgejo
