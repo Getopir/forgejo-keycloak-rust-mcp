@@ -1057,6 +1057,7 @@ fn audit(
 ) {
     let event = AuditEvent {
         request_id,
+        timestamp_epoch_ms: now_epoch_ms(),
         issuer: principal.issuer.clone(),
         subject: principal.subject.clone(),
         oauth_client: principal.oauth_client.clone(),
@@ -1075,6 +1076,7 @@ fn audit(
         forgejo_status,
         duration_ms: 0,
         response_bytes: 0,
+        details: None,
     };
     (state.action_audit_recorder)(&event);
 }

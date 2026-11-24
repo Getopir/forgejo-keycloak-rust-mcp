@@ -960,7 +960,11 @@ mod tests {
         let executor = principal("executor-subject");
         let executor_mapping = mapping("executor-agent");
         let body = serde_json::json!({"required_approvals":1,"enable_status_check":true,
-            "status_check_contexts":["ci / gates (push)"],"apply_to_admins":true,"create_if_missing":true});
+            "status_check_contexts":["ci / gates (push)"],"apply_to_admins":true,
+            "enable_push":true,"enable_push_whitelist":true,"push_whitelist_usernames":[],
+            "enable_merge_whitelist":true,"merge_whitelist_usernames":["punch-ceo-agent"],
+            "dismiss_stale_approvals":true,"block_on_rejected_reviews":true,
+            "create_if_missing":true});
         let mut operation = request("update_branch_protection");
         operation.target = Some("example/repo@main".to_string());
         operation.body = Some(body.to_string());
@@ -981,6 +985,16 @@ mod tests {
                 serde_json::json!(["another check"]),
             ),
             ("apply_to_admins", serde_json::json!(false)),
+            ("enable_push", serde_json::json!(false)),
+            ("enable_push_whitelist", serde_json::json!(false)),
+            ("push_whitelist_usernames", serde_json::json!(["sa1"])),
+            ("enable_merge_whitelist", serde_json::json!(false)),
+            (
+                "merge_whitelist_usernames",
+                serde_json::json!(["somebody-else"]),
+            ),
+            ("dismiss_stale_approvals", serde_json::json!(false)),
+            ("block_on_rejected_reviews", serde_json::json!(false)),
             ("create_if_missing", serde_json::json!(false)),
         ] {
             let mut changed = body.clone();

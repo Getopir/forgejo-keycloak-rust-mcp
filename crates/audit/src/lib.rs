@@ -8,11 +8,27 @@ use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
+
+/// Wall-clock time for the audit record. Millisecond precision is enough to
+/// order changes and is stable across JSONL consumers.
+pub fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .try_into()
+        .unwrap_or(u64::MAX)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditEvent {
     pub request_id: Uuid,
+    /// When the event was recorded. Defaulted so existing JSONL records remain
+    /// readable after the field was added.
+    #[serde(default)]
+    pub timestamp_epoch_ms: u64,
     pub issuer: String,
     pub subject: String,
     pub oauth_client: Option<String>,
@@ -35,6 +51,10 @@ pub struct AuditEvent {
     pub forgejo_status: Option<u16>,
     pub duration_ms: u64,
     pub response_bytes: usize,
+    /// Bounded operation-specific before/after evidence. It names settings,
+    /// never credentials or request bodies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -129,6 +149,26 @@ mod tests {
     }
 
     #[test]
+    fn operation_details_are_optional_and_survive_serialization() {
+        let mut event = test_event();
+        let value = serde_json::to_value(&event).unwrap();
+        assert!(value.get("details").is_none());
+        event.details = Some(serde_json::json!({
+            "before": {"required_approvals": 1},
+            "after": {"required_approvals": 1, "push_whitelist_usernames": []},
+            "approval_id": "01910000-0000-7000-8000-000000000001"
+        }));
+        let value = serde_json::to_value(&event).unwrap();
+        assert!(event.timestamp_epoch_ms > 0);
+        assert_eq!(value["timestamp_epoch_ms"], event.timestamp_epoch_ms);
+        assert_eq!(value["details"]["before"]["required_approvals"], 1);
+        assert_eq!(
+            value["details"]["approval_id"],
+            "01910000-0000-7000-8000-000000000001"
+        );
+    }
+
+    #[test]
     fn downstream_failure_has_a_distinct_structured_decision() {
         let mut event = test_event();
         event.decision = AuditDecision::DownstreamFailure;
@@ -139,6 +179,7 @@ mod tests {
     fn test_event() -> AuditEvent {
         AuditEvent {
             request_id: Uuid::nil(),
+            timestamp_epoch_ms: now_epoch_ms(),
             issuer: "https://sso.example/realms/company".to_string(),
             subject: "sub".to_string(),
             oauth_client: Some("agent-client".to_string()),
@@ -155,6 +196,7 @@ mod tests {
             forgejo_status: None,
             duration_ms: 1,
             response_bytes: 100,
+            details: None,
         }
     }
 }
