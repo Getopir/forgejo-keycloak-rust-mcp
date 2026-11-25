@@ -50,9 +50,12 @@ const MODERN_MCP_PROTOCOL_VERSION: &str = "2026-07-28";
 const LEGACY_MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 const MCP_DISCOVERY_TTL_MS: u64 = 300_000;
 const MAX_TRACE_METADATA_BYTES: usize = 8_192;
+/// Issues one pull-request body may require a state read for.
+const MAX_CLOSE_KEYWORD_ISSUE_READS: usize = 32;
 
 mod action_rerun_route;
 mod approval;
+mod close_keyword;
 mod commit_manifest;
 mod content_staging;
 mod forgejo;
@@ -2994,6 +2997,64 @@ fn pr_mutation_definitively_rejected(err: &ForgejoError) -> bool {
         )
 }
 
+/// A refused close-keyword decision and the HTTP status it reports.
+struct BodyGateFailure {
+    status: StatusCode,
+    message: String,
+}
+
+/// Enforce the explicit close-keyword contract before a pull-request write.
+///
+/// Every open issue the body names must be closed by a native keyword or marked
+/// informational, and every issue the title names as completed must be closed by
+/// the body. A closed issue, a pull request and an absent issue need no marker.
+/// Returns the model-facing refusal naming both remedies, or the read failure when
+/// an issue state cannot be resolved.
+async fn enforce_pull_request_body(
+    access: &ForgejoAccess,
+    target: &RepositoryTarget,
+    title: &str,
+    body: &str,
+) -> Result<(), BodyGateFailure> {
+    let parsed = close_keyword::classify(title, body, Some(&target.full_name()));
+    let mut facts = BTreeMap::new();
+    let resolve = close_keyword::issues_to_resolve(&parsed);
+    if resolve.len() > MAX_CLOSE_KEYWORD_ISSUE_READS {
+        return Err(BodyGateFailure {
+            status: StatusCode::BAD_REQUEST,
+            message: format!(
+                "the body names {} issues that need a state read; keep the delivery and its references to at most {} issues. The pull request was not created.",
+                resolve.len(),
+                MAX_CLOSE_KEYWORD_ISSUE_READS
+            ),
+        });
+    }
+    for number in resolve {
+        match access
+            .forgejo
+            .get_issue_facts(&access.token, target, number)
+            .await
+        {
+            Ok(Some(found)) => {
+                facts.insert(number, found);
+            }
+            Ok(None) => {}
+            Err(err) => {
+                return Err(BodyGateFailure {
+                    status: StatusCode::BAD_GATEWAY,
+                    message: format!(
+                        "the close-keyword check could not read issue #{number}: {err}; the pull request was not created"
+                    ),
+                });
+            }
+        }
+    }
+    close_keyword::enforce(&parsed, &facts).map_err(|refusal| BodyGateFailure {
+        status: StatusCode::BAD_REQUEST,
+        message: format!("{refusal}. The pull request was not created."),
+    })
+}
+
 async fn create_pull_request_response(
     request_id: Uuid,
     state: AppState,
@@ -3018,6 +3079,21 @@ async fn create_pull_request_response(
         Ok(access) => access,
         Err(response) => return response,
     };
+    if let Some(body_text) = options.body.as_deref()
+        && let Err(failure) =
+            enforce_pull_request_body(&access, &target, &options.title, body_text).await
+    {
+        audit_decision(
+            request_id,
+            &principal,
+            Some(&access.mapping),
+            &body,
+            &decision,
+            AuditDecision::Deny,
+            None,
+        );
+        return error_response(failure.status, request_id, &failure.message);
+    }
     if let Some(reviewer) = options
         .reviewers
         .iter()
@@ -10242,6 +10318,59 @@ mod tests {
             std::fs::remove_file(self.audit_path).unwrap();
             (status, bytes, requests, events, audit_text)
         }
+    }
+
+    #[tokio::test]
+    async fn create_pull_request_refuses_before_forgejo_when_the_body_only_references_the_title_issue()
+     {
+        let fixture = ActionDispatcherFixture::with_scope(
+            vec![(
+                200,
+                "application/json",
+                serde_json::json!({
+                    "number": 1587,
+                    "title": "register",
+                    "state": "open"
+                })
+                .to_string(),
+            )],
+            4096,
+            "forgejo:pr:write",
+        );
+        let (status, bytes, requests, _events, _) = fixture
+            .call_arguments(
+                "create_pull_request",
+                serde_json::json!({
+                    "target": "rawholding/example",
+                    "body": {
+                        "head": "ticket-1710",
+                        "base": "main",
+                        "title": "fix(fleet): read the approval marker once more (#1587)",
+                        "body": "Part of #1587 — the register stays open."
+                    }
+                }),
+                false,
+            )
+            .await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(
+            text.contains("the title names #1587 as completed"),
+            "{text}"
+        );
+        assert!(text.contains("The pull request was not created."), "{text}");
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert!(
+            requests[0]
+                .0
+                .starts_with("GET /api/v1/repos/rawholding/example/issues/1587 "),
+            "{requests:?}"
+        );
+        assert!(
+            !requests.iter().any(|(line, _)| line.starts_with("POST ")),
+            "no pull request write may reach Forgejo: {requests:?}"
+        );
     }
 
     include!("workflow_dispatch_route_tests.rs");
