@@ -4554,7 +4554,16 @@ async fn merge_pull_request_response(
             }
         }
     }
-    if let Err(err) = store.begin_attempt(&body, &principal, &access.mapping) {
+    // Without the reservation flag `create_approval` mints a legacy record that
+    // declares no reservation, so the claim must not require the record to be
+    // the newest one for the pull request; that refusal is what made a duplicate
+    // confirmation wedge every merge presenting the earlier record.
+    let claimed = if state.require_merge_reservation {
+        store.begin_attempt(&body, &principal, &access.mapping)
+    } else {
+        store.begin_attempt_without_merge_reservation(&body, &principal, &access.mapping)
+    };
+    if let Err(err) = claimed {
         audit_decision(
             request_id,
             &principal,
@@ -14746,6 +14755,36 @@ mod tests {
             "{replay}"
         );
         assert_eq!(mock.merge_attempts.load(Ordering::SeqCst), 2);
+        let _ = std::fs::remove_file(&approval_path);
+    }
+
+    /// Without the reservation flag `create_approval` keeps the pre-reservation
+    /// flow: every request mints a legacy record that declares no reservation,
+    /// so a duplicate confirmation yields two independently usable records. The
+    /// consume path used to require the presented record to be the newest one
+    /// and refused the earlier record as "expired or was taken over", which made
+    /// a duplicate mint wedge every later merge that presented it.
+    #[tokio::test]
+    async fn flag_off_merge_accepts_an_older_duplicate_approval_record() {
+        let mock = MergeMock::spawn(MergeResponse::Success);
+        let approval_path =
+            std::env::temp_dir().join(format!("merge-flag-off-{}.jsonl", Uuid::now_v7()));
+        let state = merge_regression_state(&mock, &approval_path);
+        assert!(!state.require_merge_reservation);
+        let body = format!(r#"{{"head_commit_id":"{MOCK_HEAD_SHA}","method":"merge"}}"#);
+
+        let earlier = issue_merge_approval(state.clone(), &body).await;
+        // A distinct creation second makes the later record strictly newest, so
+        // the earlier record is the one the reservation check used to refuse.
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        let later = issue_merge_approval(state.clone(), &body).await;
+        assert_ne!(earlier, later);
+
+        let (status, merged) = execute_merge_with_approval(state.clone(), &earlier, &body).await;
+        assert_eq!(status, StatusCode::OK, "{merged}");
+        assert_eq!(merged["result"]["approval"]["approval_id"], earlier);
+        assert_eq!(mock.merge_attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(latest_approval_status(&approval_path), "consumed");
         let _ = std::fs::remove_file(&approval_path);
     }
 

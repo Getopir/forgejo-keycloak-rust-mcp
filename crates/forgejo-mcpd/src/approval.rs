@@ -522,16 +522,50 @@ impl ApprovalStore {
     /// Atomically claim a validated record for one dispatched operation. A
     /// concurrent executor cannot claim it, and an unresolved attempt can be
     /// claimed for exactly one retry with the same bound payload.
+    ///
+    /// A `merge_pull_request` record must still hold the pull request's single
+    /// reservation. Use [`Self::begin_attempt_without_merge_reservation`] when
+    /// the gateway runs without `FORGEJO_MCPD_REQUIRE_MERGE_RESERVATION`, where
+    /// `create_approval` mints legacy records that declare no reservation.
     pub fn begin_attempt(
         &self,
         request: &McpProbeRequest,
         principal: &Principal,
         mapping: &PrincipalMapping,
     ) -> Result<ApprovalValidation, ApprovalError> {
+        self.begin_attempt_inner(request, principal, mapping, true)
+    }
+
+    /// Claim a validated record without requiring it to be the pull request's
+    /// current merge reservation.
+    ///
+    /// Without `FORGEJO_MCPD_REQUIRE_MERGE_RESERVATION` the create path keeps
+    /// the pre-reservation approval flow: every `create_approval` mints a legacy
+    /// record with no reservation, so minting the same approval twice yields two
+    /// independently usable records. The consume path must accept either one;
+    /// enforcing the reservation here would let a duplicate confirmation
+    /// silently supersede the earlier record and refuse every later merge that
+    /// presents it, which is the create/consume asymmetry this method closes.
+    pub fn begin_attempt_without_merge_reservation(
+        &self,
+        request: &McpProbeRequest,
+        principal: &Principal,
+        mapping: &PrincipalMapping,
+    ) -> Result<ApprovalValidation, ApprovalError> {
+        self.begin_attempt_inner(request, principal, mapping, false)
+    }
+
+    fn begin_attempt_inner(
+        &self,
+        request: &McpProbeRequest,
+        principal: &Principal,
+        mapping: &PrincipalMapping,
+        require_merge_reservation: bool,
+    ) -> Result<ApprovalValidation, ApprovalError> {
         let _process_guard = self.consumer_guard()?;
         let _file_guard = self.lock_consumption()?;
         let mut record = self.validated_record(request, principal, mapping)?;
-        if record.operation == "merge_pull_request" {
+        if require_merge_reservation && record.operation == "merge_pull_request" {
             // A merge may only proceed while this exact record still holds the
             // pull request's single reservation. A takeover revokes the old
             // record, and this check names the loss instead of letting an
