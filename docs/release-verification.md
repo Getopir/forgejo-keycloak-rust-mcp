@@ -52,3 +52,23 @@ powershell -ExecutionPolicy Bypass -File tools\build-release-artifacts.ps1 `
 
 Only the public key belongs in the repository. Keep the private signing key in
 the approved credential store or protected release environment.
+
+## Hosted Binary Manifest
+
+Hosted releases from the internal Forgejo builder also attach
+`forgejo-keycloak-rust-mcpd`, `forgejo-mcpctl`, `manifest.json` and
+`SHA256SUMS`. The manifest binds the exact source commit and tree, the locked
+dependency digest, the release target and platform, and each binary's size,
+SHA-256 and mode. Verify it with:
+
+```sh
+python3 tools/release_artifact.py verify \
+  --manifest manifest.json \
+  --directory . \
+  --sums SHA256SUMS \
+  --expect commit=<source-commit> \
+  --expect tree=<source-tree>
+```
+
+See [release binaries, graceful shutdown and host activation](operations/release-artifacts-and-restart.md)
+for staging, activation and reconciliation receipts.

@@ -75,6 +75,12 @@ Enabled mapped agents use bounded in-memory token buckets keyed by normalized Ke
 - `list_action_runners`
 - `get_action_runner_registration_token`
 - `delete_action_runner`
+- `create_webhook`
+- `update_webhook`
+- `delete_webhook`
+- `test_webhook`
+- `get_pull_request_operation_receipt`
+- `release_pull_request_operation`
 
 List tools use server-capped `limit` and page-token `cursor` values. Summaries return stable `forgejo://...` resource URIs.
 
@@ -100,6 +106,10 @@ High-risk operations use file-backed, single-use approval records:
 
 With `FORGEJO_MCPD_REQUIRE_MERGE_RESERVATION`, a merge approval is additionally the pull request's single integration reservation: the ordered open/unmerged, exact-head, independent-approval and required-check answers are recorded on it, a second principal is refused while it is active, an active takeover needs a bounded justification, expiry is explicit, and an already-merged pull request settles without error while revoking the unused record.
 
+Webhook writes are the persistent data-egress surface: `create_webhook`, `update_webhook`, and `delete_webhook` use `forgejo:webhook:write`, `write_mutating`/`destructive` risk, and a different-principal exact-payload approval whose payload is the normalized hook body. `secret_ref` and `authorization_header_ref` are `env:`/`file:` references only; values resolve server-side and never enter a response, audit record, error, or log. The destination must match `FORGEJO_MCPD_WEBHOOK_URL_ALLOWLIST` with no default entries, and `test_webhook` revalidates the stored URL before one rate-limited delivery. Create and update verify a redacted readback; delete proves existence and requires a `404` readback.
+
+The maintained governance layer injects an `X-Punch-Operation-Lease` HTTP header with a stable `operation_id`, an optional broker payload digest, and the exact broker lease, fence, host and instance after real admission; it is not a model argument and the gateway records it as opaque context. With `FORGEJO_MCPD_OPERATION_RECEIPT_DIR` configured, the gateway persists a durable intent before dispatch, records `dispatched` immediately before the upstream call, and writes `succeeded` only when its own upstream call returned success for the exact operation and head. A post-restart readback is stored as `authoritative_readback` evidence and never turns `unknown` into success, because another actor may have merged the pull request. `release_pull_request_operation` refuses every dispatched or unknown operation. A receipt-bearing call without a configured store fails closed.
+
 Protected-branch merge and destructive repository administration retain approval. Ordinary file, branch, pull-request, release, release-asset, and wiki work relies on mapped identity, scopes, Forgejo ACLs, and audit records without requiring a second principal. `upload_release_asset` consumes an at-most-8-MiB hash-bound staged payload only after Forgejo accepts the multipart upload. Successful `create_pull_request` responses return a normalized PR directly at `result.pull_request` and a richer `result.readback`; sparse Forgejo create responses trigger authoritative base/head or open-PR readback. Merge reads back the PR by number, reports exact failing check contexts, and closes open no-diff PRs as stale with a comment.
 
 ## Generated API Coverage
@@ -116,7 +126,7 @@ configured Forgejo request timeout.
 through the mapped Forgejo identity with `forgejo:pr:write`. Dry-run requests
 validate and preview the target and options without calling Forgejo.
 
-Generated coverage is metadata-only unless an endpoint has a reviewed semantic MCP operation; the generated coverage report lists the reviewed endpoints. `update_branch_protection` sets the required review count and optional paired CI settings and administrator enforcement. An explicit `create_if_missing` can create only an exact `main` rule with at least one required approval, enabled nonempty CI contexts and administrator enforcement. Existing unrelated protection fields are preserved. The operation requires `forgejo:org:admin` plus an independent exact-payload approval and verifies every requested returned setting.
+Generated coverage is metadata-only unless an endpoint has a reviewed semantic MCP operation; the generated coverage report lists the reviewed endpoints. `update_branch_protection` sets the required review count, optional paired CI settings and administrator enforcement, paired push and merge whitelists, stale-approval dismissal and rejected-review blocking. Governing the push whitelist requires `enable_push: true` in the same payload, because Forgejo applies the whitelist flag only inside its direct-push branch. An explicit `create_if_missing` can create only an exact `main` rule with at least one required approval, enabled nonempty CI contexts and administrator enforcement. Existing unrelated protection fields are preserved. A `dry_run` returns the before/proposed diff without writing; a real update reads the rule before and after the write and fails when the observed state differs from the approved proposal. An update that would leave an enabled merge whitelist with no identity is refused. The operation requires `forgejo:org:admin` plus an independent exact-payload approval, and its audit record keeps the consumed approval id and bounded before/after details.
 
 ## CLI
 

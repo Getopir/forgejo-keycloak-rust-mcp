@@ -59,6 +59,8 @@ forgejo-keycloak-rust-mcpd \
 
 Keep Forgejo token values in runtime environment variables named by the principal map. Do not store token values in the map or in source control.
 
+Set `FORGEJO_MCPD_OPERATION_RECEIPT_DIR` to a persistent directory shared by every gateway process, and keep `FORGEJO_MCPD_SHUTDOWN_DRAIN_TIMEOUT_SECONDS` below the service manager's `TimeoutStopSec`. On `SIGTERM` the daemon refuses new MCP work, drains accepted handlers and tracked detached operations, and exits only after they reach durable outcomes. See [Release Artifacts And Restart](Release-Artifacts-And-Restart.md).
+
 ## Upgrade To 4.0.0 And Roll Back
 
 Confirm Forgejo is on the supported stable `16.0.x` line and verify its

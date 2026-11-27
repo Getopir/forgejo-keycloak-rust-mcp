@@ -2,13 +2,13 @@
 
 use anyhow::{Context, ensure};
 use approval::{ApprovalCheck, ApprovalError, ApprovalStore, ApprovalValidation};
-use audit::{AuditDecision, AuditEvent, JsonlAuditSink, PrincipalType};
+use audit::{AuditDecision, AuditEvent, JsonlAuditSink, PrincipalType, now_epoch_ms};
+use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
-use axum::{Router, serve};
 use base64::Engine;
 use clap::Parser;
 use content_staging::{ContentStagingError, ContentStagingStore};
@@ -16,14 +16,20 @@ use forgejo::{
     ActionLogError, ActionLogLimits, ActionLogRequest, ActionRunJobsRequest, BranchTarget,
     CreateBranchOptions, CreateIssueOptions, CreateOrganizationTeamOptions,
     CreatePullRequestOptions, CreateReleaseOptions, DeleteActionRunnerOptions, ForgejoClient,
-    ForgejoError, MergePullRequestOptions, MilestoneTarget, NumberedTarget, PageRequest,
-    REQUIRED_FORGEJO_VERSION, REVIEWER_SELECTION_RULE, RepositoryFileTarget,
-    RepositoryFileWriteOptions, RepositoryMetadata, RepositoryTarget, RequestReviewersOptions,
-    RunnerScopeTarget, UpdateBranchProtectionOptions, UpdateIssueStateOptions,
-    UpdatePullRequestBranchOptions, UpdatePullRequestOptions, UpdateRepositoryOptions,
-    UploadReleaseAssetOptions, WikiPageOptions, blocking_required_contexts_for_checks,
+    ForgejoError, GrantRepositoryCollaboratorAccessOptions, MergePullRequestOptions,
+    MilestoneTarget, NumberedTarget, PageRequest, PullRequestReadback, REQUIRED_FORGEJO_VERSION,
+    REVIEWER_SELECTION_RULE, RepositoryFileTarget, RepositoryFileWriteOptions, RepositoryMetadata,
+    RepositoryTarget, RequestReviewersOptions, RunnerScopeTarget, UpdateBranchProtectionOptions,
+    UpdateIssueStateOptions, UpdatePullRequestBranchOptions, UpdatePullRequestOptions,
+    UpdateRepositoryOptions, UploadReleaseAssetOptions, WebhookHookOptions, WebhookTarget,
+    WikiPageOptions, blocking_required_contexts_for_checks,
 };
 use identity::JwtValidator;
+use lifecycle::{ServiceLifecycle, ShutdownOutcome, serve_gateway};
+use operation_receipt::{
+    OperationLease, OperationReceipt, OperationReceiptStore, ReceiptError, ReceiptEvidence,
+    ReceiptPrincipal, ReceiptReadback, ReceiptStatus,
+};
 use policy::OperationRegistry;
 use pr_queue::{AdmissionAttempt, AdmissionReceipt, PrQueueStore, QueueError, QueueLease};
 use principal::{DelegatedHeader, PrincipalMapper, PrincipalMapping, TrustedHeaderConfig};
@@ -51,6 +57,10 @@ mod commit_manifest;
 mod content_staging;
 mod forgejo;
 mod hex;
+mod lifecycle;
+mod operation_receipt;
+#[cfg(test)]
+mod operation_receipt_tests;
 mod pr_queue;
 #[cfg(test)]
 mod pr_queue_tests;
@@ -59,6 +69,9 @@ mod rate_limit;
 #[cfg(test)]
 mod reqwest_tls_tests;
 mod runner_tokens;
+#[cfg(test)]
+mod shutdown_tests;
+mod webhook_write;
 mod workflow_dispatch_route;
 
 use rate_limit::{AgentRateLimiter, RateLimitDecision};
@@ -186,6 +199,30 @@ struct Args {
     pr_queue_dir: Option<PathBuf>,
     #[arg(long, env = "FORGEJO_MCPD_PR_QUEUE_LIMITS", value_delimiter = ',')]
     pr_queue_limit: Vec<String>,
+    /// Durable directory for gateway-owned operation receipts. When unset the
+    /// receipt provider is disabled and every receipt-bearing call fails
+    /// closed rather than executing without durable evidence.
+    #[arg(long, env = "FORGEJO_MCPD_OPERATION_RECEIPT_DIR")]
+    operation_receipt_dir: Option<PathBuf>,
+    /// Identity this gateway records as the authoritative observer of a
+    /// terminal operation receipt. It is deployment-owned and never a caller
+    /// argument.
+    #[arg(
+        long,
+        env = "FORGEJO_MCPD_OPERATION_OBSERVER_ID",
+        default_value = "forgejo-mcpd-gateway"
+    )]
+    operation_observer_id: String,
+    /// Maximum seconds after SIGTERM to drain accepted handlers and detached
+    /// operations to durable outcomes. Keep this below the service manager's
+    /// stop timeout. On expiry the process exits non-zero and any dispatched
+    /// receipt stays ambiguous for restart reconciliation.
+    #[arg(
+        long,
+        env = "FORGEJO_MCPD_SHUTDOWN_DRAIN_TIMEOUT_SECONDS",
+        default_value_t = 75
+    )]
+    shutdown_drain_timeout_seconds: u64,
     #[arg(
         long,
         env = "FORGEJO_MCPD_AGENT_RATE_LIMIT_REQUESTS",
@@ -204,6 +241,31 @@ struct Args {
         default_value_t = 10_000
     )]
     agent_rate_limit_max_agents: usize,
+    /// Deployment-owned webhook destination allowlist. Entries are `host`,
+    /// `host:port`, or `[ipv6]:port`; there is no default entry, so an
+    /// unconfigured gateway accepts no webhook destination at all.
+    #[arg(
+        long,
+        env = "FORGEJO_MCPD_WEBHOOK_URL_ALLOWLIST",
+        value_delimiter = ','
+    )]
+    webhook_url_allowlist: Vec<String>,
+    /// Directory for `file:` webhook secret and authorization-header
+    /// references. `env:` references do not need it.
+    #[arg(long, env = "FORGEJO_MCPD_WEBHOOK_SECRET_DIR")]
+    webhook_secret_dir: Option<PathBuf>,
+    #[arg(
+        long,
+        env = "FORGEJO_MCPD_WEBHOOK_TEST_LIMIT_REQUESTS",
+        default_value_t = 3
+    )]
+    webhook_test_limit_requests: u32,
+    #[arg(
+        long,
+        env = "FORGEJO_MCPD_WEBHOOK_TEST_LIMIT_WINDOW_SECONDS",
+        default_value_t = 60
+    )]
+    webhook_test_limit_window_seconds: u64,
 }
 
 #[derive(Clone)]
@@ -227,13 +289,22 @@ struct AppState {
     content_staging_store: Option<ContentStagingStore>,
     runner_token_store: Option<RunnerTokenStore>,
     pr_queue: PrQueueStore,
+    operation_receipts: OperationReceiptStore,
+    lifecycle: ServiceLifecycle,
+    shutdown_drain_timeout_seconds: u64,
     agent_rate_limiter: AgentRateLimiter,
+    webhook_write: webhook_write::WebhookWriteConfig,
 }
 
 #[derive(Debug, Serialize)]
 struct Health {
     service: &'static str,
     status: &'static str,
+    version: &'static str,
+    build_commit: Option<&'static str>,
+    build_tree: Option<&'static str>,
+    operation_receipts: &'static str,
+    shutdown_drain_timeout_seconds: u64,
     required_forgejo_version: &'static str,
     verified_forgejo_version: Option<String>,
 }
@@ -286,6 +357,14 @@ struct McpProbeRequest {
     body: Option<String>,
     #[serde(default)]
     approval_id: Option<String>,
+    /// Exact broker lease and stable operation identity for the durable
+    /// gateway receipt. It is never accepted from a model-visible JSON field:
+    /// the maintained governance layer injects it through the
+    /// `X-Punch-Operation-Lease` HTTP header after real admission, and the
+    /// gateway refuses the operation unless it can persist the receipt before
+    /// dispatch.
+    #[serde(skip)]
+    operation_lease: Option<OperationLease>,
     /// Explicit justification required to take over an active merge reservation
     /// for the same pull request. It is recorded on the approval record and is
     /// never part of the approved operation body.
@@ -295,6 +374,31 @@ struct McpProbeRequest {
     dry_run: bool,
     #[serde(flatten)]
     unknown_fields: BTreeMap<String, serde_json::Value>,
+}
+
+const OPERATION_LEASE_HEADER: &str = "x-punch-operation-lease";
+const MAX_OPERATION_LEASE_HEADER_BYTES: usize = 4_096;
+
+fn operation_lease_from_headers(headers: &HeaderMap) -> Result<Option<OperationLease>, String> {
+    let Some(value) = headers.get(OPERATION_LEASE_HEADER) else {
+        return Ok(None);
+    };
+    let raw = value
+        .to_str()
+        .map_err(|_| "X-Punch-Operation-Lease must be valid ASCII".to_string())?;
+    if raw.len() > MAX_OPERATION_LEASE_HEADER_BYTES {
+        return Err("X-Punch-Operation-Lease is too large".to_string());
+    }
+    let lease: OperationLease = serde_json::from_str(raw)
+        .map_err(|err| format!("invalid X-Punch-Operation-Lease: {err}"))?;
+    lease
+        .validate()
+        .map_err(|err| format!("invalid X-Punch-Operation-Lease: {err}"))?;
+    Ok(Some(lease))
+}
+
+fn operation_lease_model_argument_error() -> &'static str {
+    "operation_lease is not a model argument; maintained governance injects X-Punch-Operation-Lease after real admission"
 }
 
 fn canonical_json_string(value: serde_json::Value) -> Result<String, serde_json::Error> {
@@ -424,6 +528,10 @@ async fn main() -> anyhow::Result<()> {
         args.forgejo_request_timeout_seconds,
     )?;
     validate_artifact_config(args.max_artifact_bytes)?;
+    ensure!(
+        (1..=3_600).contains(&args.shutdown_drain_timeout_seconds),
+        "--shutdown-drain-timeout-seconds must be between 1 and 3600"
+    );
     let action_log_limits = ActionLogLimits {
         input_bytes: args.max_action_log_input_bytes,
         output_bytes: args.max_action_log_output_bytes,
@@ -520,13 +628,53 @@ async fn main() -> anyhow::Result<()> {
         content_staging_store,
         runner_token_store,
         pr_queue,
+        operation_receipts: OperationReceiptStore::new(
+            args.operation_receipt_dir.clone(),
+            &args.operation_observer_id,
+        )
+        .context("failed to configure the operation receipt store")?,
+        lifecycle: ServiceLifecycle::new(),
+        shutdown_drain_timeout_seconds: args.shutdown_drain_timeout_seconds,
         agent_rate_limiter: AgentRateLimiter::new(
             args.agent_rate_limit_requests,
             Duration::from_secs(args.agent_rate_limit_window_seconds),
             args.agent_rate_limit_max_agents,
         ),
+        webhook_write: webhook_write::WebhookWriteConfig::new(
+            &args.webhook_url_allowlist,
+            args.webhook_secret_dir.clone(),
+            args.webhook_test_limit_requests,
+            args.webhook_test_limit_window_seconds,
+        )
+        .map_err(anyhow::Error::msg)
+        .context("failed to configure webhook write policy")?,
     };
-    let app = Router::new()
+    let lifecycle = state.lifecycle.clone();
+    let app = gateway_router(state, args.max_request_bytes);
+    let drain_timeout = Duration::from_secs(args.shutdown_drain_timeout_seconds);
+
+    let listener = TcpListener::bind(args.bind).await?;
+    info!(
+        addr = %args.bind,
+        drain_timeout_seconds = drain_timeout.as_secs(),
+        "forgejo-mcpd listening"
+    );
+    match serve_gateway(listener, app, lifecycle, drain_timeout, shutdown_signal()).await? {
+        ShutdownOutcome::Drained => {
+            info!("graceful shutdown complete");
+            Ok(())
+        }
+        ShutdownOutcome::ForcedTimeout => {
+            warn!(
+                "shutdown drain deadline expired; exiting without claiming terminal completion for unfinished operations"
+            );
+            std::process::exit(1);
+        }
+    }
+}
+
+fn gateway_router(state: AppState, max_request_bytes: usize) -> Router {
+    Router::new()
         .route("/health", get(health))
         .route(
             "/.well-known/oauth-protected-resource",
@@ -542,13 +690,42 @@ async fn main() -> anyhow::Result<()> {
             get(download_action_artifact),
         )
         .route("/mcp", post(mcp_handler))
-        .layer(DefaultBodyLimit::max(args.max_request_bytes))
-        .with_state(state);
+        .layer(DefaultBodyLimit::max(max_request_bytes))
+        .with_state(state)
+}
 
-    let listener = TcpListener::bind(args.bind).await?;
-    info!(addr = %args.bind, "forgejo-mcpd listening");
-    serve(listener, app).await?;
-    Ok(())
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut terminate = match signal(SignalKind::terminate()) {
+            Ok(signal) => signal,
+            Err(error) => {
+                warn!(error = %error, "could not install SIGTERM handler");
+                std::future::pending::<()>().await;
+                return;
+            }
+        };
+        let mut interrupt = match signal(SignalKind::interrupt()) {
+            Ok(signal) => signal,
+            Err(error) => {
+                warn!(error = %error, "could not install SIGINT handler");
+                std::future::pending::<()>().await;
+                return;
+            }
+        };
+        tokio::select! {
+            _ = terminate.recv() => info!("received SIGTERM"),
+            _ = interrupt.recv() => info!("received SIGINT"),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if let Err(error) = tokio::signal::ctrl_c().await {
+            warn!(error = %error, "could not wait for Ctrl-C");
+            std::future::pending::<()>().await;
+        }
+    }
 }
 
 fn validate_tls_urls(
@@ -620,7 +797,20 @@ fn has_https_scheme(value: &str) -> bool {
 async fn health(State(state): State<AppState>) -> Json<Health> {
     Json(Health {
         service: "forgejo-mcpd",
-        status: "ok",
+        status: if state.lifecycle.is_draining() {
+            "draining"
+        } else {
+            "ok"
+        },
+        version: env!("CARGO_PKG_VERSION"),
+        build_commit: option_env!("FORGEJO_MCPD_BUILD_COMMIT"),
+        build_tree: option_env!("FORGEJO_MCPD_BUILD_TREE"),
+        operation_receipts: if state.operation_receipts.enabled() {
+            "configured"
+        } else {
+            "disabled"
+        },
+        shutdown_drain_timeout_seconds: state.shutdown_drain_timeout_seconds,
         required_forgejo_version: REQUIRED_FORGEJO_VERSION,
         verified_forgejo_version: state.forgejo_server_version,
     })
@@ -676,6 +866,13 @@ async fn mcp_handler(
     if body.get("jsonrpc").is_some() || body.get("method").is_some() {
         return json_rpc_handler(state, headers, body).await;
     }
+    if body.get("operation_lease").is_some() {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            Uuid::now_v7(),
+            operation_lease_model_argument_error(),
+        );
+    }
     let body = match serde_json::from_value::<McpProbeRequest>(body) {
         Ok(body) => body,
         Err(err) => {
@@ -686,7 +883,33 @@ async fn mcp_handler(
             );
         }
     };
-    execute_mcp_operation(state, headers, body).await
+    let lifecycle = state.lifecycle.clone();
+    let Some(handle) = lifecycle.spawn(execute_mcp_operation(state, headers, body)) else {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            Uuid::now_v7(),
+            "gateway is shutting down; no new work is accepted",
+        );
+    };
+    await_tracked_operation(handle).await
+}
+
+/// Await one tracked operation. Dropping this future (for example because the
+/// caller disconnected) does not abort the operation task; shutdown still
+/// waits for it through the lifecycle tracker.
+async fn await_tracked_operation(handle: tokio::task::JoinHandle<Response>) -> Response {
+    match handle.await {
+        Ok(response) => response,
+        Err(error) => {
+            let request_id = Uuid::now_v7();
+            warn!(request_id = %request_id, error = %error, "accepted operation task failed");
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                request_id,
+                "the accepted operation task failed before returning a response",
+            )
+        }
+    }
 }
 
 async fn json_rpc_handler(
@@ -796,11 +1019,29 @@ async fn json_rpc_handler_for_principal(
                     );
                 }
             };
+            if params.arguments.contains_key("operation_lease") {
+                return json_rpc_error(
+                    id,
+                    StatusCode::OK,
+                    -32602,
+                    operation_lease_model_argument_error(),
+                );
+            }
             let operation = match mcp_operation_from_tool_call(params) {
                 Ok(operation) => operation,
                 Err(err) => return json_rpc_error(id, StatusCode::OK, -32602, err),
             };
-            let response = execute_mcp_operation(state, headers, operation).await;
+            let lifecycle = state.lifecycle.clone();
+            let Some(handle) = lifecycle.spawn(execute_mcp_operation(state, headers, operation))
+            else {
+                return json_rpc_error(
+                    id,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    -32000,
+                    "gateway is shutting down; no new work is accepted",
+                );
+            };
+            let response = await_tracked_operation(handle).await;
             wrap_operation_response(id, response, modern).await
         }
         _ => json_rpc_error(
@@ -1240,6 +1481,70 @@ fn structured_body_schema(operation: &str) -> Option<serde_json::Value> {
             }),
             &["runner_id", "expected_uuid"],
         )),
+        "get_webhook" => Some(body_object_schema(
+            serde_json::json!({
+                "hook_id": {"type": "integer", "minimum": 1,
+                    "description": "Positive hook id from list_webhooks for the same target."}
+            }),
+            &["hook_id"],
+        )),
+        "create_webhook" => Some(body_object_schema(
+            serde_json::json!({
+                "type": {"type": "string", "const": "forgejo"},
+                "url": {"type": "string", "maxLength": 2048,
+                    "description": "Absolute http or https destination; it must match the deployment webhook URL allowlist."},
+                "content_type": {"type": "string", "enum": ["json", "form"], "default": "json"},
+                "events": {"type": "array", "minItems": 1, "maxItems": 50, "uniqueItems": true,
+                    "items": {"type": "string", "enum": [
+                        "create","delete","fork","push","issues","issue_assign","issue_label",
+                        "issue_milestone","issue_comment","pull_request","pull_request_assign",
+                        "pull_request_label","pull_request_milestone","pull_request_comment",
+                        "pull_request_review","pull_request_sync","pull_request_review_request",
+                        "wiki","repository","release","package","action_run_failure",
+                        "action_run_success","workflow_run_blocked","workflow_run_cancelled",
+                        "workflow_run_failure","workflow_run_running","workflow_run_skipped",
+                        "workflow_run_success","workflow_run_waiting","workflow_job_blocked",
+                        "workflow_job_cancelled","workflow_job_failure","workflow_job_running",
+                        "workflow_job_skipped","workflow_job_success","workflow_job_waiting"]}},
+                "branch_filter": {"type": "string", "maxLength": 255},
+                "active": {"type": "boolean"},
+                "secret_ref": {"type": "string",
+                    "description": "env:NAME or file:NAME only; a raw secret value is rejected."},
+                "authorization_header_ref": {"type": "string",
+                    "description": "env:NAME or file:NAME only; a raw header value is rejected."}
+            }),
+            &["url", "events", "active"],
+        )),
+        "update_webhook" => Some(body_object_schema(
+            serde_json::json!({
+                "hook_id": {"type": "integer", "minimum": 1},
+                "url": {"type": "string", "maxLength": 2048,
+                    "description": "Absolute http or https destination revalidated against the current allowlist."},
+                "content_type": {"type": "string", "enum": ["json", "form"], "default": "json"},
+                "events": {"type": "array", "minItems": 1, "maxItems": 50, "uniqueItems": true,
+                    "items": {"type": "string"}},
+                "branch_filter": {"type": "string", "maxLength": 255,
+                    "description": "Required; an empty string clears the stored filter."},
+                "active": {"type": "boolean"},
+                "authorization_header_ref": {"type": "string",
+                    "description": "Omitted means preserve the current header; env:NAME or file:NAME only."},
+                "clear_authorization_header": {"type": "boolean", "default": false}
+            }),
+            &["hook_id", "url", "events", "branch_filter", "active"],
+        )),
+        "delete_webhook" => Some(body_object_schema(
+            serde_json::json!({
+                "hook_id": {"type": "integer", "minimum": 1}
+            }),
+            &["hook_id"],
+        )),
+        "test_webhook" => Some(body_object_schema(
+            serde_json::json!({
+                "hook_id": {"type": "integer", "minimum": 1,
+                    "description": "Existing repository hook id. No caller payload, URL, or events are accepted."}
+            }),
+            &["hook_id"],
+        )),
         "dispatch_workflow" => Some(body_object_schema(
             serde_json::json!({
                 "workflow": {"type":"string","description":"Workflow filename without a directory, ending in .yml or .yaml.","maxLength":255,"pattern":"^[A-Za-z0-9_-][A-Za-z0-9_.-]*[.]ya?ml$"},
@@ -1378,6 +1683,14 @@ fn structured_body_schema(operation: &str) -> Option<serde_json::Value> {
             }),
             &["branch", "sha", "message", "files"],
         )),
+        "grant_repository_collaborator_access" => Some(body_object_schema(
+            serde_json::json!({
+                "username": {"type": "string", "minLength": 1, "maxLength": 40,
+                    "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9])?$"},
+                "permission": {"type": "string", "enum": ["read", "write"]}
+            }),
+            &["username", "permission"],
+        )),
         "create_organization_team" => Some(body_object_schema(
             serde_json::json!({
                 "name": {"type": "string", "minLength": 1, "maxLength": 100},
@@ -1399,6 +1712,17 @@ fn structured_body_schema(operation: &str) -> Option<serde_json::Value> {
                     "description": "Exact check names, each at most 255 UTF-8 bytes without surrounding whitespace or control characters; supply enable_status_check=true together.",
                     "items": {"type": "string", "minLength": 1, "maxLength": 255}},
                 "apply_to_admins": {"type": "boolean", "const": true},
+                "enable_push": {"type": "boolean", "const": true, "description": "Pin direct pushes on while the push whitelist is governed; disabling direct pushes is not exposed. Supply with either push whitelist field."},
+                "enable_push_whitelist": {"type": "boolean", "description": "Enable the direct-push whitelist; supply push_whitelist_usernames together. An enabled empty list removes direct pushes from every identity outside the whitelist, subject to Forgejo ACL evaluation."},
+                "push_whitelist_usernames": {"type": "array", "maxItems": 50, "uniqueItems": true,
+                    "description": "Forgejo logins allowed to push directly, each at most 100 UTF-8 bytes without surrounding whitespace or control characters; supply enable_push_whitelist together. May be empty only when the whitelist is enabled.",
+                    "items": {"type": "string", "minLength": 1, "maxLength": 100}},
+                "enable_merge_whitelist": {"type": "boolean", "description": "Restrict merging to merge_whitelist_usernames; supply merge_whitelist_usernames together. The update is refused when this would leave no merge-authorized identity."},
+                "merge_whitelist_usernames": {"type": "array", "maxItems": 50, "uniqueItems": true,
+                    "description": "Forgejo logins allowed to merge, each at most 100 UTF-8 bytes without surrounding whitespace or control characters; nonempty when enable_merge_whitelist=true and empty when it is false.",
+                    "items": {"type": "string", "minLength": 1, "maxLength": 100}},
+                "dismiss_stale_approvals": {"type": "boolean", "description": "A newer push invalidates an earlier approval."},
+                "block_on_rejected_reviews": {"type": "boolean", "description": "A standing REQUEST_CHANGES review blocks merging."},
                 "create_if_missing": {"type": "boolean", "description": "Create an absent exact main rule only with at least one approval, enabled nonempty status contexts and apply_to_admins=true."}
             }),
             &["required_approvals"],
@@ -1447,6 +1771,7 @@ fn mcp_operation_input_schema(operation: &str) -> serde_json::Value {
         properties.insert(name.to_string(), value);
     };
     let target_operations = [
+        "grant_repository_collaborator_access",
         "dispatch_workflow",
         "rerun_action_run",
         "rerun_failed_action_job",
@@ -1496,6 +1821,14 @@ fn mcp_operation_input_schema(operation: &str) -> serde_json::Value {
         "create_release",
         "upload_release_asset",
         "merge_pull_request",
+        "get_pull_request_operation_receipt",
+        "release_pull_request_operation",
+        "list_webhooks",
+        "get_webhook",
+        "create_webhook",
+        "update_webhook",
+        "delete_webhook",
+        "test_webhook",
     ];
     if target_operations.contains(&operation) {
         let description = match operation {
@@ -1516,6 +1849,10 @@ fn mcp_operation_input_schema(operation: &str) -> serde_json::Value {
             | "get_action_runner_registration_token"
             | "delete_action_runner" => {
                 "owner/repository or forgejo://repository/owner/repository for repository scope, a bare organization name or forgejo://organization/<name> for organization scope, or forgejo://admin for instance-wide scope. A bare name is never admin."
+            }
+            "list_webhooks" | "get_webhook" | "create_webhook" | "update_webhook"
+            | "delete_webhook" | "test_webhook" => {
+                "owner/repository or forgejo://repository/owner/repository for repository hooks; a bare organization name or forgejo://organization/<name> for organization hooks. A bare name is never a repository. test_webhook accepts only a repository target."
             }
             "list_repository_milestones" => {
                 "owner/repository or forgejo://repository/owner/repository. This read is repository-scoped and takes no milestone id."
@@ -1620,6 +1957,7 @@ fn mcp_operation_input_schema(operation: &str) -> serde_json::Value {
         "list_action_run_artifacts",
         "list_notifications",
         "list_wiki_pages",
+        "list_webhooks",
     ];
     if paged.contains(&operation) {
         add(
@@ -1687,7 +2025,12 @@ fn mcp_operation_input_schema(operation: &str) -> serde_json::Value {
         );
         required.push("commit_id");
     }
+    // `operation_lease` is deliberately not advertised in the model-visible
+    // schema. The maintained Punch governance layer injects it below model
+    // tool arguments after real broker admission; the gateway accepts it in the
+    // request struct but never presents it as a model-controlled field.
     let approval_operations = [
+        "grant_repository_collaborator_access",
         "update_repository",
         "update_branch_protection",
         "delete_repository",
@@ -1696,6 +2039,9 @@ fn mcp_operation_input_schema(operation: &str) -> serde_json::Value {
         "update_issue_state",
         "create_organization_team",
         "delete_action_runner",
+        "create_webhook",
+        "update_webhook",
+        "delete_webhook",
     ];
     if approval_operations.contains(&operation) {
         add(
@@ -1705,6 +2051,7 @@ fn mcp_operation_input_schema(operation: &str) -> serde_json::Value {
         );
     }
     let dry_run_operations = [
+        "grant_repository_collaborator_access",
         "dispatch_workflow",
         "rerun_action_run",
         "rerun_failed_action_job",
@@ -1728,6 +2075,9 @@ fn mcp_operation_input_schema(operation: &str) -> serde_json::Value {
         "update_issue_state",
         "create_organization_team",
         "delete_action_runner",
+        "create_webhook",
+        "update_webhook",
+        "delete_webhook",
     ];
     if dry_run_operations.contains(&operation) {
         add(
@@ -1946,6 +2296,11 @@ async fn execute_mcp_operation(
                 .into_response();
         }
     };
+    let mut body = body;
+    match operation_lease_from_headers(&headers) {
+        Ok(lease) => body.operation_lease = lease,
+        Err(message) => return error_response(StatusCode::BAD_REQUEST, request_id, &message),
+    }
     execute_mcp_operation_for_principal(request_id, state, principal, body).await
 }
 
@@ -1989,6 +2344,7 @@ async fn download_action_artifact(
         commit_id: None,
         body: None,
         approval_id: None,
+        operation_lease: None,
         takeover_reason: None,
         dry_run: false,
         unknown_fields: BTreeMap::new(),
@@ -2119,6 +2475,7 @@ async fn download_action_artifact(
     let audit = ArtifactTerminalAudit::new(
         AuditEvent {
             request_id,
+            timestamp_epoch_ms: now_epoch_ms(),
             issuer: principal.issuer,
             subject: principal.subject,
             oauth_client: principal.oauth_client,
@@ -2127,12 +2484,15 @@ async fn download_action_artifact(
             forgejo_login: Some(access.mapping.forgejo_login),
             tool: body.operation,
             target: body.target,
+            resource_uri: None,
+            url: None,
             risk: decision.risk,
             decision: AuditDecision::DownstreamFailure,
             approval_id: None,
             forgejo_status: Some(forgejo_status),
             duration_ms: 0,
             response_bytes: 0,
+            details: None,
         },
         Arc::new(record_audit),
     );
@@ -2258,6 +2618,20 @@ async fn execute_mcp_operation_for_principal(
     principal: identity::Principal,
     body: McpProbeRequest,
 ) -> Response {
+    if body.operation_lease.is_some()
+        && !matches!(
+            body.operation.as_str(),
+            "merge_pull_request"
+                | "get_pull_request_operation_receipt"
+                | "release_pull_request_operation"
+        )
+    {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            request_id,
+            "operation_lease is only accepted by merge_pull_request, get_pull_request_operation_receipt, and release_pull_request_operation",
+        );
+    }
     let decision = match policy_decision_for_request(&state.registry, &body, &principal.scopes) {
         Ok(decision) => decision,
         Err(err) => {
@@ -2352,6 +2726,7 @@ async fn execute_mcp_operation_for_principal(
             | "update_branch_protection"
             | "update_repository"
             | "delete_repository"
+            | "grant_repository_collaborator_access"
             | "create_organization_team"
             | "delete_action_runner" => {
                 return repository_mutation_response(request_id, state, principal, body, decision)
@@ -2359,6 +2734,14 @@ async fn execute_mcp_operation_for_principal(
             }
             "merge_pull_request" => {
                 return merge_pull_request_response(request_id, state, principal, body, decision)
+                    .await;
+            }
+            "get_pull_request_operation_receipt" => {
+                return operation_receipt_response(request_id, state, principal, body, decision)
+                    .await;
+            }
+            "release_pull_request_operation" => {
+                return release_operation_response(request_id, state, principal, body, decision)
                     .await;
             }
             "update_pull_request_branch" => {
@@ -2370,6 +2753,12 @@ async fn execute_mcp_operation_for_principal(
             "update_issue_state" => {
                 return update_issue_state_response(request_id, state, principal, body, decision)
                     .await;
+            }
+            "create_webhook" | "update_webhook" | "delete_webhook" | "test_webhook" => {
+                return webhook_write::webhook_write_response(
+                    request_id, state, principal, body, decision,
+                )
+                .await;
             }
             _ => {}
         }
@@ -2492,6 +2881,9 @@ async fn execute_mcp_operation_for_principal(
             "get_wiki_page" => {
                 return get_wiki_page_response(request_id, state, principal, body, decision).await;
             }
+            "list_webhooks" | "get_webhook" => {
+                return webhook_read_response(request_id, state, principal, body, decision).await;
+            }
             _ => {}
         }
     }
@@ -2499,6 +2891,7 @@ async fn execute_mcp_operation_for_principal(
     // Raw bearer tokens and downstream service credentials must never be logged.
     let event = AuditEvent {
         request_id,
+        timestamp_epoch_ms: now_epoch_ms(),
         issuer: principal.issuer.clone(),
         subject: principal.subject.clone(),
         oauth_client: principal.oauth_client.clone(),
@@ -2512,6 +2905,8 @@ async fn execute_mcp_operation_for_principal(
             .map(|mapping| mapping.forgejo_login.clone()),
         tool: body.operation.clone(),
         target: body.target.clone(),
+        resource_uri: None,
+        url: None,
         risk: decision.risk,
         decision: if decision.allowed {
             AuditDecision::Allow
@@ -2522,6 +2917,7 @@ async fn execute_mcp_operation_for_principal(
         forgejo_status: None,
         duration_ms: 0,
         response_bytes: 0,
+        details: None,
     };
     record_audit(&event);
     (
@@ -2832,6 +3228,7 @@ enum RepositoryMutation {
     DeleteBranch(BranchTarget),
     UpdateBranchProtection(BranchTarget, UpdateBranchProtectionOptions),
     UpdateRepository(RepositoryTarget, UpdateRepositoryOptions),
+    GrantCollaboratorAccess(RepositoryTarget, GrantRepositoryCollaboratorAccessOptions),
     DeleteRepository(RepositoryTarget),
     CreateOrganizationTeam(String, CreateOrganizationTeamOptions),
     DeleteActionRunner(RunnerScopeTarget, DeleteActionRunnerOptions),
@@ -3106,6 +3503,18 @@ async fn repository_mutation_response(
                 }
             }
         }
+        "grant_repository_collaborator_access" => {
+            let target = match parse_repository_target(&body, request_id) {
+                Ok(target) => target,
+                Err(response) => return response,
+            };
+            match GrantRepositoryCollaboratorAccessOptions::from_body(body.body.as_deref()) {
+                Ok(options) => RepositoryMutation::GrantCollaboratorAccess(target, options),
+                Err(err) => {
+                    return error_response(StatusCode::BAD_REQUEST, request_id, &err.to_string());
+                }
+            }
+        }
         "create_organization_team" => {
             let Some(target) = body.target.as_deref() else {
                 return error_response(
@@ -3159,7 +3568,13 @@ async fn repository_mutation_response(
         }
         _ => unreachable!("only registered repository mutations call this handler"),
     };
-    if body.dry_run {
+    if body.dry_run && body.operation != "grant_repository_collaborator_access" {
+        if let RepositoryMutation::UpdateBranchProtection(target, options) = &mutation {
+            return branch_protection_preview_response(
+                request_id, &state, &principal, &body, &decision, target, options,
+            )
+            .await;
+        }
         let mapping = state
             .principal_mapper
             .as_ref()
@@ -3212,26 +3627,30 @@ async fn repository_mutation_response(
         Ok(access) => access,
         Err(response) => return response,
     };
-    let approval = match consume_approval_when_required(
-        request_id,
-        &state,
-        &principal,
-        &access.mapping,
-        &body,
-        &decision,
-    ) {
-        Ok(approval) => approval,
-        Err(response) => {
-            audit_decision(
-                request_id,
-                &principal,
-                Some(&access.mapping),
-                &body,
-                &decision,
-                AuditDecision::Deny,
-                None,
-            );
-            return response;
+    let approval = if body.dry_run && body.operation == "grant_repository_collaborator_access" {
+        None
+    } else {
+        match consume_approval_when_required(
+            request_id,
+            &state,
+            &principal,
+            &access.mapping,
+            &body,
+            &decision,
+        ) {
+            Ok(approval) => approval,
+            Err(response) => {
+                audit_decision(
+                    request_id,
+                    &principal,
+                    Some(&access.mapping),
+                    &body,
+                    &decision,
+                    AuditDecision::Deny,
+                    None,
+                );
+                return response;
+            }
         }
     };
     let mutation = match resolve_repository_mutation_staging(&state, &mutation, &body) {
@@ -3367,14 +3786,31 @@ async fn repository_mutation_response(
             .forgejo
             .update_branch_protection(&access.token, &target, &options)
             .await
-            .map(|(protection, status)| {
-                (serde_json::json!({"branch_protection": protection}), status)
+            .map(|(update, status)| {
+                (
+                    serde_json::json!({
+                        "branch_protection": update.protection,
+                        "branch_protection_change": update.change,
+                    }),
+                    status,
+                )
             }),
         RepositoryMutation::UpdateRepository(target, options) => access
             .forgejo
             .update_repository(&access.token, &target, &options)
             .await
             .map(|(repository, status)| (serde_json::json!({"repository": repository}), status)),
+        RepositoryMutation::GrantCollaboratorAccess(target, options) => {
+            access
+                .forgejo
+                .grant_repository_collaborator_access(
+                    &access.token,
+                    &target,
+                    &options,
+                    body.dry_run,
+                )
+                .await
+        }
         RepositoryMutation::CreateOrganizationTeam(organization, options) => access
             .forgejo
             .create_organization_team(&access.token, organization.as_str(), &options)
@@ -3406,13 +3842,15 @@ async fn repository_mutation_response(
             return forgejo_error_response(request_id, "Forgejo repository mutation failed", err);
         }
     };
-    audit_success(
+    let audit_details = branch_protection_audit_details(&body, &result);
+    audit_success_with_details(
         request_id,
         &principal,
         &access.mapping,
         &body,
         &decision,
         forgejo_status,
+        audit_details,
     );
     (
         StatusCode::OK,
@@ -3426,13 +3864,107 @@ async fn repository_mutation_response(
             trusted_delegation_headers: state.trusted_headers.delegated_headers(&access.mapping),
             operation: body.operation,
             allowed: true,
-            reason: "required scope present and governed Forgejo repository mutation completed"
-                .to_string(),
+            reason: if body.dry_run {
+                "mapped Forgejo permission preview completed; no mutation executed"
+            } else {
+                "required scope present and governed Forgejo repository mutation completed"
+            }
+            .to_string(),
             required_scope: decision.required_scope.to_string(),
             approval_required: decision.approval_required,
             target: body.target,
             repository: None,
             result: Some(serde_json::json!({"approval": approval, "result": result})),
+            limit: None,
+            next_cursor: None,
+        }),
+    )
+        .into_response()
+}
+
+/// Dry-run preview for a branch-protection update. It reads the current rule
+/// and returns the diff, but never writes to Forgejo and never consumes an
+/// approval.
+#[allow(clippy::too_many_arguments)]
+async fn branch_protection_preview_response(
+    request_id: Uuid,
+    state: &AppState,
+    principal: &identity::Principal,
+    body: &McpProbeRequest,
+    decision: &policy::PolicyDecision,
+    target: &BranchTarget,
+    options: &UpdateBranchProtectionOptions,
+) -> axum::response::Response {
+    let access = match forgejo_access(state, principal, request_id) {
+        Ok(access) => access,
+        Err(response) => return response,
+    };
+    let change = match access
+        .forgejo
+        .preview_branch_protection(&access.token, target, options)
+        .await
+    {
+        Ok(change) => change,
+        Err(err) => {
+            audit_decision_with_details(
+                request_id,
+                principal,
+                Some(&access.mapping),
+                body,
+                decision,
+                AuditDecision::DownstreamFailure,
+                forgejo_status_from_error(&err),
+                None,
+            );
+            return forgejo_error_response(
+                request_id,
+                "Forgejo branch-protection preview failed",
+                err,
+            );
+        }
+    };
+    let preview = serde_json::json!({
+        "dry_run": true,
+        "would_execute": false,
+        "operation": body.operation,
+        "resource_uri": format!(
+            "forgejo://branch-protection/{}/{}/{}",
+            target.repository.owner, target.repository.repo, target.branch
+        ),
+        "before": change.before,
+        "proposed": change.after,
+        "changes": change.changes,
+        "approval_required": decision.approval_required,
+        "approval_store_configured": state.approval_store.is_some(),
+    });
+    audit_decision_with_details(
+        request_id,
+        principal,
+        Some(&access.mapping),
+        body,
+        decision,
+        AuditDecision::Allow,
+        None,
+        Some(preview.clone()),
+    );
+    (
+        StatusCode::OK,
+        Json(McpResponse {
+            request_id,
+            subject: principal.subject.clone(),
+            oauth_client: principal.oauth_client.clone(),
+            preferred_username: principal.preferred_username.clone(),
+            forgejo_login: Some(access.mapping.forgejo_login.clone()),
+            forgejo_user_id: access.mapping.forgejo_user_id,
+            trusted_delegation_headers: state.trusted_headers.delegated_headers(&access.mapping),
+            operation: body.operation.clone(),
+            allowed: true,
+            reason: "dry-run preview only; no Forgejo mutation executed".to_string(),
+            required_scope: decision.required_scope.to_string(),
+            approval_required: decision.approval_required,
+            target: body.target.clone(),
+            repository: None,
+            result: Some(preview),
             limit: None,
             next_cursor: None,
         }),
@@ -3915,6 +4447,57 @@ async fn merge_pull_request_response(
             request_id, state, principal, body, decision, target, options,
         );
     }
+    let receipt_lease = body.operation_lease.clone();
+    let receipt_identity = match receipt_lease.as_ref() {
+        Some(lease) => {
+            let operation_digest = match merge_request_digest(body.body.as_deref()) {
+                Ok(digest) => digest,
+                Err(message) => {
+                    return error_response(StatusCode::BAD_REQUEST, request_id, &message);
+                }
+            };
+            if !state.operation_receipts.enabled() {
+                return receipt_error_response(request_id, ReceiptError::NotConfigured);
+            }
+            let receipt_principal = receipt_principal(&principal);
+            match state.operation_receipts.get_bound(
+                lease,
+                &receipt_principal,
+                "merge_pull_request",
+                &receipt_target(&target),
+            ) {
+                Ok(receipt) if receipt.status != ReceiptStatus::Recorded => {
+                    if receipt.operation_digest != operation_digest {
+                        let mapping = state
+                            .principal_mapper
+                            .as_ref()
+                            .and_then(|mapper| mapper.resolve(&principal).ok());
+                        audit_decision(
+                            request_id,
+                            &principal,
+                            mapping,
+                            &body,
+                            &decision,
+                            AuditDecision::Deny,
+                            None,
+                        );
+                        return error_response(
+                            StatusCode::CONFLICT,
+                            request_id,
+                            "the existing operation receipt is bound to a different gateway operation payload; start a new operation_id for a changed merge body",
+                        );
+                    }
+                    return existing_merge_receipt_response(
+                        request_id, &state, principal, body, &decision, receipt,
+                    );
+                }
+                Ok(_) | Err(ReceiptError::NotFound) => {}
+                Err(err) => return receipt_error_response(request_id, err),
+            }
+            Some((operation_digest, receipt_principal))
+        }
+        None => None,
+    };
     let access = match forgejo_access(&state, &principal, request_id) {
         Ok(access) => access,
         Err(response) => return response,
@@ -3997,7 +4580,16 @@ async fn merge_pull_request_response(
             }
         }
     }
-    if let Err(err) = store.begin_attempt(&body, &principal, &access.mapping) {
+    // Without the reservation flag `create_approval` mints a legacy record that
+    // declares no reservation, so the claim must not require the record to be
+    // the newest one for the pull request; that refusal is what made a duplicate
+    // confirmation wedge every merge presenting the earlier record.
+    let claimed = if state.require_merge_reservation {
+        store.begin_attempt(&body, &principal, &access.mapping)
+    } else {
+        store.begin_attempt_without_merge_reservation(&body, &principal, &access.mapping)
+    };
+    if let Err(err) = claimed {
         audit_decision(
             request_id,
             &principal,
@@ -4167,6 +4759,19 @@ async fn merge_pull_request_response(
         let released = store.release_attempt(&body, &principal, &access.mapping);
         return merge_already_merged_response(request_id, &target, released);
     }
+    if receipt_lease.is_some()
+        && pre_merge_readback.stale.is_stale
+        && pre_merge_readback.state.as_deref() == Some("open")
+    {
+        let released = store.release_attempt(&body, &principal, &access.mapping);
+        return merge_failed_after_claim(
+            request_id,
+            "receipt-bearing merge refused",
+            "a receipt-bearing merge does not implicitly close a stale pull request; resolve the pull request explicitly and start a new operation identity".to_string(),
+            StatusCode::CONFLICT,
+            released,
+        );
+    }
     if pre_merge_readback.stale.is_stale && pre_merge_readback.state.as_deref() == Some("open") {
         let (closed_readback, forgejo_status) = match access
             .forgejo
@@ -4240,6 +4845,67 @@ async fn merge_pull_request_response(
             "approval consumed and stale pull request closed because it has no diff ahead of base",
         );
     }
+    let dispatch_receipt = match (receipt_lease.as_ref(), receipt_identity.as_ref()) {
+        (Some(lease), Some((digest, receipt_principal))) => {
+            let receipt_store = state.operation_receipts.clone();
+            let receipt = match receipt_store.record_intent(
+                lease,
+                receipt_principal,
+                "merge_pull_request",
+                &receipt_target(&target),
+                digest,
+            ) {
+                Ok(receipt) => receipt,
+                Err(err) => {
+                    let status = receipt_error_status(&err);
+                    let released = store.release_attempt(&body, &principal, &access.mapping);
+                    return merge_failed_after_claim(
+                        request_id,
+                        "durable operation receipt could not be recorded",
+                        err.to_string(),
+                        status,
+                        released,
+                    );
+                }
+            };
+            if receipt.status != ReceiptStatus::Recorded {
+                if let Err(response) = settle_existing_receipt_attempt(
+                    request_id,
+                    store,
+                    &principal,
+                    &body,
+                    &decision,
+                    &access.mapping,
+                    &receipt,
+                ) {
+                    return response;
+                }
+                return existing_merge_receipt_response(
+                    request_id, &state, principal, body, &decision, receipt,
+                );
+            }
+            match receipt_store.claim_dispatch(&lease.operation_id, receipt_principal) {
+                Ok(receipt) => Some((
+                    receipt_store,
+                    receipt_principal.clone(),
+                    receipt.operation_id,
+                )),
+                Err(err) => {
+                    let status = receipt_error_status(&err);
+                    let released = store.release_attempt(&body, &principal, &access.mapping);
+                    return merge_failed_after_claim(
+                        request_id,
+                        "durable operation dispatch claim failed",
+                        err.to_string(),
+                        status,
+                        released,
+                    );
+                }
+            }
+        }
+        _ => None,
+    };
+    let mut operation_receipt_record: Option<OperationReceipt> = None;
     let (merge_result, forgejo_status) = match access
         .forgejo
         .merge_pull_request_with_readback(&access.token, &target, &options, &pre_merge_readback)
@@ -4264,6 +4930,39 @@ async fn merge_pull_request_response(
                     .ok()
                     .filter(|(readback, _)| readback.merged == Some(true));
                 if let Some((readback, _)) = reconciled {
+                    if let Some((receipt_store, receipt_principal, operation_id)) =
+                        dispatch_receipt.as_ref()
+                    {
+                        // A readback after an error may reflect another actor's
+                        // merge. Record it as resolution evidence, never as this
+                        // operation's success.
+                        if let Err(receipt_err) = receipt_store.record_unknown(
+                            operation_id,
+                            receipt_principal,
+                            Some(receipt_readback(&target, &readback)),
+                            "the upstream call returned an error and a later readback shows the pull request merged; the gateway cannot attribute that merge to this exact operation",
+                        ) {
+                            audit_decision(
+                                request_id,
+                                &principal,
+                                Some(&access.mapping),
+                                &body,
+                                &decision,
+                                AuditDecision::Deny,
+                                None,
+                            );
+                            return error_response(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                request_id,
+                                &format!(
+                                    "the merge outcome is unknown and the durable resolution evidence could not be recorded: {receipt_err}; read the operation receipt before retrying"
+                                ),
+                            );
+                        }
+                        let failed =
+                            store.record_failed_attempt(&body, &principal, &access.mapping);
+                        return merge_outcome_unknown_response(request_id, &err, failed);
+                    }
                     let approval = match store.complete_attempt(&body, &principal, &access.mapping)
                     {
                         Ok(approval) => approval,
@@ -4287,7 +4986,7 @@ async fn merge_pull_request_response(
                         &decision,
                         forgejo_status_of_merge_error(&err),
                     );
-                    let result = serde_json::json!({
+                    let mut result = serde_json::json!({
                         "approval": approval,
                         "pre_merge_readback": pre_merge_readback,
                         "merge": {
@@ -4296,6 +4995,9 @@ async fn merge_pull_request_response(
                             "readback": readback,
                         },
                     });
+                    if let Some(receipt) = operation_receipt_record.as_ref() {
+                        result["operation_receipt"] = serde_json::json!(receipt);
+                    }
                     log_gateway_readback(
                         request_id,
                         &body.operation,
@@ -4315,10 +5017,36 @@ async fn merge_pull_request_response(
                         "approval consumed and pull request merge confirmed by readback after an uncertain Forgejo response",
                     );
                 }
+                if let Some((receipt_store, receipt_principal, operation_id)) =
+                    dispatch_receipt.as_ref()
+                    && let Err(receipt_err) = receipt_store.record_unknown(
+                        operation_id,
+                        receipt_principal,
+                        None,
+                        &format!("Forgejo merge outcome is unknown: {err}"),
+                    )
+                {
+                    warn!(
+                        request_id = %request_id,
+                        error = %receipt_err,
+                        "failed to record an unknown merge operation receipt"
+                    );
+                }
                 let failed = store.record_failed_attempt(&body, &principal, &access.mapping);
                 return merge_outcome_unknown_response(request_id, &err, failed);
             }
             let reason = resolve_merge_refusal_reason(&access, &target, &err).await;
+            if let Some((receipt_store, receipt_principal, operation_id)) =
+                dispatch_receipt.as_ref()
+                && let Err(receipt_err) =
+                    receipt_store.record_refused(operation_id, receipt_principal, &reason)
+            {
+                warn!(
+                    request_id = %request_id,
+                    error = %receipt_err,
+                    "failed to record a refused merge operation receipt"
+                );
+            }
             let released = store.release_attempt(&body, &principal, &access.mapping);
             return merge_failed_after_claim(
                 request_id,
@@ -4329,6 +5057,35 @@ async fn merge_pull_request_response(
             );
         }
     };
+    if let Some((receipt_store, receipt_principal, operation_id)) = dispatch_receipt.as_ref() {
+        match receipt_store.record_success(
+            operation_id,
+            receipt_principal,
+            receipt_readback(&target, &merge_result.readback),
+            ReceiptEvidence::GatewayUpstreamCall {
+                upstream_status: forgejo_status,
+            },
+        ) {
+            Ok(receipt) => operation_receipt_record = Some(receipt),
+            Err(receipt_err) => {
+                audit_success(
+                    request_id,
+                    &principal,
+                    &access.mapping,
+                    &body,
+                    &decision,
+                    forgejo_status,
+                );
+                return error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    request_id,
+                    &format!(
+                        "the pull request merge completed but the durable operation receipt could not be finalized: {receipt_err}; read the operation receipt before retrying the merge"
+                    ),
+                );
+            }
+        }
+    }
     let approval = match store.complete_attempt(&body, &principal, &access.mapping) {
         Ok(approval) => approval,
         Err(err) => {
@@ -4370,12 +5127,15 @@ async fn merge_pull_request_response(
     } else {
         Vec::new()
     };
-    let result = serde_json::json!({
+    let mut result = serde_json::json!({
         "approval": approval,
         "pre_merge_readback": pre_merge_readback,
         "merge": merge_result,
         "cleaned_approval_ids": cleaned,
     });
+    if let Some(receipt) = operation_receipt_record.as_ref() {
+        result["operation_receipt"] = serde_json::json!(receipt);
+    }
     log_gateway_readback(
         request_id,
         &body.operation,
@@ -4394,6 +5154,453 @@ async fn merge_pull_request_response(
         result,
         "approval consumed and pull request merged by Forgejo",
     )
+}
+
+fn receipt_principal(principal: &identity::Principal) -> ReceiptPrincipal {
+    ReceiptPrincipal::from_principal(principal)
+}
+
+fn receipt_target(target: &NumberedTarget) -> String {
+    format!(
+        "forgejo://pull/{}/{}/{}",
+        target.repository.owner, target.repository.repo, target.number
+    )
+}
+
+/// Canonical merge payload digest. The body is the exact merge options object
+/// the gateway forwards; JSON key order and whitespace do not change it.
+fn merge_request_digest(body: Option<&str>) -> Result<String, String> {
+    let payload = match body {
+        None | Some("") => serde_json::json!({}),
+        Some(text) => serde_json::from_str::<serde_json::Value>(text)
+            .map_err(|err| format!("merge body is not valid JSON: {err}"))?,
+    };
+    if !payload.is_object() {
+        return Err("merge body must be a JSON object".into());
+    }
+    Ok(operation_receipt::payload_digest(&payload))
+}
+
+fn receipt_readback(target: &NumberedTarget, readback: &PullRequestReadback) -> ReceiptReadback {
+    let resource = receipt_target(target);
+    let merged = readback.merged == Some(true);
+    let readback_ref = if merged {
+        match readback.merge_commit_sha.as_deref() {
+            Some(sha) => format!("{resource}?merged=true&merge_commit={sha}"),
+            None => format!("{resource}?merged=true"),
+        }
+    } else {
+        format!(
+            "{resource}?merged=false&state={}&head={}",
+            readback.state.as_deref().unwrap_or("unknown"),
+            readback.head_sha.as_deref().unwrap_or("unknown")
+        )
+    };
+    ReceiptReadback {
+        resource,
+        merged,
+        state: readback.state.clone(),
+        head_sha: readback.head_sha.clone(),
+        merge_commit_sha: readback.merge_commit_sha.clone(),
+        readback_ref,
+    }
+}
+
+fn receipt_error_status(err: &ReceiptError) -> StatusCode {
+    match err {
+        ReceiptError::NotConfigured | ReceiptError::Storage(_) => StatusCode::SERVICE_UNAVAILABLE,
+        ReceiptError::Busy => StatusCode::CONFLICT,
+        ReceiptError::Invalid(_) => StatusCode::BAD_REQUEST,
+        ReceiptError::NotFound | ReceiptError::ForeignPrincipal => StatusCode::NOT_FOUND,
+        ReceiptError::Binding(_) | ReceiptError::ReleaseRefused { .. } => StatusCode::CONFLICT,
+    }
+}
+
+fn receipt_error_response(request_id: Uuid, err: ReceiptError) -> axum::response::Response {
+    let status = receipt_error_status(&err);
+    let message = match &err {
+        // A different principal must not learn whether the operation id exists.
+        ReceiptError::ForeignPrincipal => ReceiptError::NotFound.to_string(),
+        other => other.to_string(),
+    };
+    error_response(status, request_id, &message)
+}
+
+fn receipt_only_request_error(body: &McpProbeRequest) -> Option<&'static str> {
+    (body.requested_operation.is_some()
+        || body.query.is_some()
+        || body.limit.is_some()
+        || body.cursor.is_some()
+        || body.state.is_some()
+        || body.commit_id.is_some()
+        || body.body.is_some()
+        || body.approval_id.is_some()
+        || body.takeover_reason.is_some()
+        || body.dry_run
+        || !body.unknown_fields.is_empty())
+    .then_some("this operation accepts only operation, target, and operation_lease fields")
+}
+
+fn receipt_result(receipt: &OperationReceipt, reconciled: bool) -> serde_json::Value {
+    serde_json::json!({
+        "operation_receipt": receipt,
+        "terminal": receipt.status.is_terminal(),
+        "reconciled": reconciled,
+    })
+}
+
+/// Read one gateway-owned receipt for the exact authenticated owner. A
+/// non-terminal dispatched operation is reconciled through authoritative
+/// Forgejo readback; a readback that still shows no merge stays `unknown` and
+/// never authorises a lease release.
+async fn operation_receipt_response(
+    request_id: Uuid,
+    state: AppState,
+    principal: identity::Principal,
+    body: McpProbeRequest,
+    decision: policy::PolicyDecision,
+) -> axum::response::Response {
+    let mapping = state
+        .principal_mapper
+        .as_ref()
+        .and_then(|mapper| mapper.resolve(&principal).ok().cloned());
+    if let Some(message) = receipt_only_request_error(&body) {
+        audit_decision(
+            request_id,
+            &principal,
+            mapping.as_ref(),
+            &body,
+            &decision,
+            AuditDecision::Deny,
+            None,
+        );
+        return error_response(StatusCode::BAD_REQUEST, request_id, message);
+    }
+    let target = match parse_numbered_target(&body, request_id) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let Some(lease) = body.operation_lease.as_ref() else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            request_id,
+            "operation_lease is required to read a durable operation receipt",
+        );
+    };
+    if !state.operation_receipts.enabled() {
+        return receipt_error_response(request_id, ReceiptError::NotConfigured);
+    }
+    let receipt_principal = receipt_principal(&principal);
+    let resource = receipt_target(&target);
+    let record = match state.operation_receipts.get_bound(
+        lease,
+        &receipt_principal,
+        "merge_pull_request",
+        &resource,
+    ) {
+        Ok(record) => record,
+        Err(err) => {
+            audit_decision(
+                request_id,
+                &principal,
+                mapping.as_ref(),
+                &body,
+                &decision,
+                AuditDecision::Deny,
+                None,
+            );
+            return receipt_error_response(request_id, err);
+        }
+    };
+    let (record, reconciled) = match record.status {
+        ReceiptStatus::Dispatched | ReceiptStatus::Unknown => {
+            let access = match forgejo_access(&state, &principal, request_id) {
+                Ok(access) => access,
+                Err(response) => return response,
+            };
+            match access
+                .forgejo
+                .pull_request_readback(&access.token, &target)
+                .await
+            {
+                Ok((readback, _)) => {
+                    match state.operation_receipts.record_unknown(
+                        &record.operation_id,
+                        &receipt_principal,
+                        Some(receipt_readback(&target, &readback)),
+                        "authoritative readback recorded for resolution; a readback alone does not attribute the effect to this exact operation",
+                    ) {
+                        Ok(record) => (record, true),
+                        Err(err) => {
+                            audit_decision(
+                                request_id,
+                                &principal,
+                                mapping.as_ref(),
+                                &body,
+                                &decision,
+                                AuditDecision::Deny,
+                                None,
+                            );
+                            return receipt_error_response(request_id, err);
+                        }
+                    }
+                }
+                Err(_) => (record, false),
+            }
+        }
+        _ => (record, false),
+    };
+    audit_decision(
+        request_id,
+        &principal,
+        mapping.as_ref(),
+        &body,
+        &decision,
+        AuditDecision::Allow,
+        None,
+    );
+    (
+        StatusCode::OK,
+        Json(McpResponse {
+            request_id,
+            subject: principal.subject,
+            oauth_client: principal.oauth_client,
+            preferred_username: principal.preferred_username,
+            forgejo_login: mapping
+                .as_ref()
+                .map(|mapping| mapping.forgejo_login.clone()),
+            forgejo_user_id: mapping.as_ref().and_then(|mapping| mapping.forgejo_user_id),
+            trusted_delegation_headers: mapping
+                .as_ref()
+                .map(|mapping| state.trusted_headers.delegated_headers(mapping))
+                .unwrap_or_default(),
+            operation: body.operation.clone(),
+            allowed: true,
+            reason: if record.status.is_terminal() {
+                "durable operation receipt is terminal".to_string()
+            } else {
+                "durable operation receipt is not terminal; release is refused".to_string()
+            },
+            required_scope: decision.required_scope.to_string(),
+            approval_required: decision.approval_required,
+            target: body.target,
+            repository: None,
+            result: Some(receipt_result(&record, reconciled)),
+            limit: None,
+            next_cursor: None,
+        }),
+    )
+        .into_response()
+}
+
+/// Release one recorded intent that was never dispatched. Any dispatched,
+/// unknown or terminal operation is refused so a caller cannot drop a live
+/// remote mutation.
+async fn release_operation_response(
+    request_id: Uuid,
+    state: AppState,
+    principal: identity::Principal,
+    body: McpProbeRequest,
+    decision: policy::PolicyDecision,
+) -> axum::response::Response {
+    let mapping = state
+        .principal_mapper
+        .as_ref()
+        .and_then(|mapper| mapper.resolve(&principal).ok().cloned());
+    if let Some(message) = receipt_only_request_error(&body) {
+        audit_decision(
+            request_id,
+            &principal,
+            mapping.as_ref(),
+            &body,
+            &decision,
+            AuditDecision::Deny,
+            None,
+        );
+        return error_response(StatusCode::BAD_REQUEST, request_id, message);
+    }
+    let target = match parse_numbered_target(&body, request_id) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let Some(lease) = body.operation_lease.as_ref() else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            request_id,
+            "operation_lease is required to release a durable operation",
+        );
+    };
+    if !state.operation_receipts.enabled() {
+        return receipt_error_response(request_id, ReceiptError::NotConfigured);
+    }
+    let receipt_principal = receipt_principal(&principal);
+    let resource = receipt_target(&target);
+    if let Err(err) = state.operation_receipts.get_bound(
+        lease,
+        &receipt_principal,
+        "merge_pull_request",
+        &resource,
+    ) {
+        return receipt_error_response(request_id, err);
+    }
+    let released = match state
+        .operation_receipts
+        .release(&lease.operation_id, &receipt_principal)
+    {
+        Ok(record) => record,
+        Err(err) => return receipt_error_response(request_id, err),
+    };
+    audit_decision(
+        request_id,
+        &principal,
+        mapping.as_ref(),
+        &body,
+        &decision,
+        AuditDecision::Allow,
+        None,
+    );
+    (
+        StatusCode::OK,
+        Json(McpResponse {
+            request_id,
+            subject: principal.subject,
+            oauth_client: principal.oauth_client,
+            preferred_username: principal.preferred_username,
+            forgejo_login: mapping
+                .as_ref()
+                .map(|mapping| mapping.forgejo_login.clone()),
+            forgejo_user_id: mapping.as_ref().and_then(|mapping| mapping.forgejo_user_id),
+            trusted_delegation_headers: mapping
+                .as_ref()
+                .map(|mapping| state.trusted_headers.delegated_headers(mapping))
+                .unwrap_or_default(),
+            operation: body.operation.clone(),
+            allowed: true,
+            reason: "recorded operation was released before upstream dispatch".to_string(),
+            required_scope: decision.required_scope.to_string(),
+            approval_required: decision.approval_required,
+            target: body.target,
+            repository: None,
+            result: Some(receipt_result(&released, false)),
+            limit: None,
+            next_cursor: None,
+        }),
+    )
+        .into_response()
+}
+
+/// An existing receipt for the exact operation identity: a completed
+/// operation is returned idempotently, and a dispatched or terminal operation
+/// is never dispatched a second time.
+fn existing_merge_receipt_response(
+    request_id: Uuid,
+    state: &AppState,
+    principal: identity::Principal,
+    body: McpProbeRequest,
+    decision: &policy::PolicyDecision,
+    receipt: OperationReceipt,
+) -> axum::response::Response {
+    let mapping = state
+        .principal_mapper
+        .as_ref()
+        .and_then(|mapper| mapper.resolve(&principal).ok().cloned());
+    if receipt.status == ReceiptStatus::Succeeded {
+        audit_decision(
+            request_id,
+            &principal,
+            mapping.as_ref(),
+            &body,
+            decision,
+            AuditDecision::Allow,
+            None,
+        );
+        return (
+            StatusCode::OK,
+            Json(McpResponse {
+                request_id,
+                subject: principal.subject,
+                oauth_client: principal.oauth_client,
+                preferred_username: principal.preferred_username,
+                forgejo_login: mapping.as_ref().map(|mapping| mapping.forgejo_login.clone()),
+                forgejo_user_id: mapping.as_ref().and_then(|mapping| mapping.forgejo_user_id),
+                trusted_delegation_headers: mapping
+                    .as_ref()
+                    .map(|mapping| state.trusted_headers.delegated_headers(mapping))
+                    .unwrap_or_default(),
+                operation: body.operation.clone(),
+                allowed: true,
+                reason: "operation already succeeded; the stored durable receipt was returned with no second dispatch"
+                    .to_string(),
+                required_scope: decision.required_scope.to_string(),
+                approval_required: decision.approval_required,
+                target: body.target,
+                repository: None,
+                result: Some(receipt_result(&receipt, false)),
+                limit: None,
+                next_cursor: None,
+            }),
+        )
+            .into_response();
+    }
+    audit_decision(
+        request_id,
+        &principal,
+        mapping.as_ref(),
+        &body,
+        decision,
+        AuditDecision::Deny,
+        None,
+    );
+    let message = match receipt.status {
+        ReceiptStatus::Dispatched | ReceiptStatus::Unknown => format!(
+            "operation {} was already dispatched with status {}; no second dispatch is allowed. Read get_pull_request_operation_receipt to reconcile it",
+            receipt.operation_id,
+            receipt.status.as_str()
+        ),
+        _ => format!(
+            "operation {} is already {}; start a new operation_id for a new mutation",
+            receipt.operation_id,
+            receipt.status.as_str()
+        ),
+    };
+    error_response(StatusCode::CONFLICT, request_id, &message)
+}
+
+/// Settle the locally claimed approval after a concurrent writer made the
+/// durable receipt authoritative. A release failure is surfaced, and the
+/// receipt is never rewritten or the broker holding cleared here.
+#[allow(clippy::too_many_arguments, clippy::result_large_err)]
+fn settle_existing_receipt_attempt(
+    request_id: Uuid,
+    store: &ApprovalStore,
+    principal: &identity::Principal,
+    body: &McpProbeRequest,
+    decision: &policy::PolicyDecision,
+    mapping: &PrincipalMapping,
+    receipt: &OperationReceipt,
+) -> Result<(), axum::response::Response> {
+    match store.release_attempt(body, principal, mapping) {
+        Ok(_) => Ok(()),
+        Err(err) => {
+            audit_decision(
+                request_id,
+                principal,
+                Some(mapping),
+                body,
+                decision,
+                AuditDecision::Deny,
+                None,
+            );
+            Err(error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                request_id,
+                &format!(
+                    "the durable receipt is {} while the locally claimed approval could not be settled: {err}; reconcile the receipt and the approval before retrying",
+                    receipt.status.as_str()
+                ),
+            ))
+        }
+    }
 }
 
 /// A merge refusal is definitive only when Forgejo answered with a client
@@ -5593,6 +6800,7 @@ async fn repository_metadata_response(
     };
     let event = AuditEvent {
         request_id,
+        timestamp_epoch_ms: now_epoch_ms(),
         issuer: principal.issuer.clone(),
         subject: principal.subject.clone(),
         oauth_client: principal.oauth_client.clone(),
@@ -5601,12 +6809,15 @@ async fn repository_metadata_response(
         forgejo_login: Some(access.mapping.forgejo_login.clone()),
         tool: body.operation.clone(),
         target: body.target.clone(),
+        resource_uri: None,
+        url: None,
         risk: decision.risk,
         decision: AuditDecision::Allow,
         approval_id: None,
         forgejo_status: Some(forgejo_status),
         duration_ms: 0,
         response_bytes: 0,
+        details: None,
     };
     record_audit(&event);
     (
@@ -5931,6 +7142,7 @@ async fn branch_status_response(
     }
     let event = AuditEvent {
         request_id,
+        timestamp_epoch_ms: now_epoch_ms(),
         issuer: principal.issuer.clone(),
         subject: principal.subject.clone(),
         oauth_client: principal.oauth_client.clone(),
@@ -5939,12 +7151,15 @@ async fn branch_status_response(
         forgejo_login: Some(access.mapping.forgejo_login.clone()),
         tool: body.operation.clone(),
         target: body.target.clone(),
+        resource_uri: None,
+        url: None,
         risk: decision.risk,
         decision: AuditDecision::Allow,
         approval_id: None,
         forgejo_status: Some(forgejo_status),
         duration_ms: 0,
         response_bytes,
+        details: None,
     };
     record_audit(&event);
     (
@@ -6378,6 +7593,9 @@ fn forgejo_status_from_error(error: &ForgejoError) -> Option<u16> {
         ForgejoError::Api { status, .. } | ForgejoError::PullRequestRejected { status, .. } => {
             Some(status.as_u16())
         }
+        ForgejoError::WebhookUpstream { status }
+        | ForgejoError::WebhookMutationUpstream { status } => Some(status.as_u16()),
+        ForgejoError::WebhookNotFound { .. } => Some(StatusCode::NOT_FOUND.as_u16()),
         ForgejoError::PullRequestDraftPrefixUnknown | ForgejoError::PullRequestDraftTitleEmpty => {
             Some(StatusCode::UNPROCESSABLE_ENTITY.as_u16())
         }
@@ -6798,6 +8016,187 @@ async fn phase2_list_response(
         .into_response()
 }
 
+fn webhook_read_request_error(body: &McpProbeRequest) -> Option<&'static str> {
+    if body.operation == "list_webhooks" {
+        (body.requested_operation.is_some()
+            || body.query.is_some()
+            || body.state.is_some()
+            || body.commit_id.is_some()
+            || body.body.is_some()
+            || body.approval_id.is_some()
+            || body.takeover_reason.is_some()
+            || body.dry_run
+            || !body.unknown_fields.is_empty())
+        .then_some("list_webhooks accepts only operation, target, limit, and cursor")
+    } else {
+        (body.requested_operation.is_some()
+            || body.query.is_some()
+            || body.limit.is_some()
+            || body.cursor.is_some()
+            || body.state.is_some()
+            || body.commit_id.is_some()
+            || body.approval_id.is_some()
+            || body.takeover_reason.is_some()
+            || body.dry_run
+            || !body.unknown_fields.is_empty())
+        .then_some("get_webhook accepts only operation, target, and a hook_id body")
+    }
+}
+
+/// Read one bounded page or one hook. Both branches rebuild the response from
+/// the closed allowlist and use a bounded error that never forwards the
+/// secret-bearing upstream hook document.
+async fn webhook_read_response(
+    request_id: Uuid,
+    state: AppState,
+    principal: identity::Principal,
+    body: McpProbeRequest,
+    decision: policy::PolicyDecision,
+) -> Response {
+    let mapping = state
+        .principal_mapper
+        .as_ref()
+        .and_then(|mapper| mapper.resolve(&principal).ok());
+    let record_decision =
+        |mapping: Option<&PrincipalMapping>, body: &McpProbeRequest, verdict, upstream| {
+            (state.action_audit_recorder)(&decision_audit_event(
+                request_id, &principal, mapping, body, &decision, verdict, upstream, None,
+            ));
+        };
+    if let Some(message) = webhook_read_request_error(&body) {
+        record_decision(mapping, &body, AuditDecision::Deny, None);
+        return error_response(StatusCode::BAD_REQUEST, request_id, message);
+    }
+    let target = match body
+        .target
+        .as_deref()
+        .ok_or(ForgejoError::InvalidWebhookTarget)
+        .and_then(WebhookTarget::parse)
+    {
+        Ok(target) => target,
+        Err(err) => {
+            record_decision(mapping, &body, AuditDecision::Deny, None);
+            return error_response(StatusCode::BAD_REQUEST, request_id, &err.to_string());
+        }
+    };
+    let page =
+        match PageRequest::from_cursor(body.cursor.as_deref(), body.limit, state.max_page_limit) {
+            Ok(page) => page,
+            Err(err) => {
+                record_decision(mapping, &body, AuditDecision::Deny, None);
+                return error_response(StatusCode::BAD_REQUEST, request_id, &err.to_string());
+            }
+        };
+    let hook_options = if body.operation == "get_webhook" {
+        match WebhookHookOptions::from_body(body.body.as_deref()) {
+            Ok(options) => Some(options),
+            Err(err) => {
+                record_decision(mapping, &body, AuditDecision::Deny, None);
+                return error_response(StatusCode::BAD_REQUEST, request_id, &err.to_string());
+            }
+        }
+    } else {
+        None
+    };
+    let access = match forgejo_access(&state, &principal, request_id) {
+        Ok(access) => access,
+        Err(response) => return response,
+    };
+    let (result, status) = match body.operation.as_str() {
+        "list_webhooks" => {
+            match access
+                .forgejo
+                .list_webhooks(&access.token, &target, page)
+                .await
+            {
+                Ok((page, status)) => (serde_json::to_value(&page).unwrap_or_default(), status),
+                Err(err) => {
+                    record_decision(
+                        Some(&access.mapping),
+                        &body,
+                        AuditDecision::DownstreamFailure,
+                        None,
+                    );
+                    return webhook_error_response(request_id, "Forgejo webhook list failed", err);
+                }
+            }
+        }
+        "get_webhook" => {
+            let hook_id = hook_options
+                .as_ref()
+                .map(|options| options.hook_id)
+                .unwrap_or(0);
+            match access
+                .forgejo
+                .get_webhook(&access.token, &target, hook_id)
+                .await
+            {
+                Ok((hook, status)) => (serde_json::to_value(&hook).unwrap_or_default(), status),
+                Err(err) => {
+                    record_decision(
+                        Some(&access.mapping),
+                        &body,
+                        AuditDecision::DownstreamFailure,
+                        None,
+                    );
+                    return webhook_error_response(request_id, "Forgejo webhook read failed", err);
+                }
+            }
+        }
+        _ => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                request_id,
+                "operation is not a webhook read",
+            );
+        }
+    };
+    record_decision(
+        Some(&access.mapping),
+        &body,
+        AuditDecision::Allow,
+        Some(status),
+    );
+    let next_cursor = result
+        .get("next_cursor")
+        .and_then(|value| value.as_str())
+        .map(ToString::to_string);
+    let (limit, reason) = if body.operation == "list_webhooks" {
+        (
+            Some(page.limit),
+            "required scope present and redacted Forgejo webhook list returned",
+        )
+    } else {
+        (
+            None,
+            "required scope present and redacted Forgejo webhook returned",
+        )
+    };
+    (
+        StatusCode::OK,
+        Json(McpResponse {
+            request_id,
+            subject: principal.subject,
+            oauth_client: principal.oauth_client,
+            preferred_username: principal.preferred_username,
+            forgejo_login: Some(access.mapping.forgejo_login.clone()),
+            forgejo_user_id: access.mapping.forgejo_user_id,
+            trusted_delegation_headers: state.trusted_headers.delegated_headers(&access.mapping),
+            operation: body.operation,
+            allowed: true,
+            reason: reason.to_string(),
+            required_scope: decision.required_scope.to_string(),
+            approval_required: decision.approval_required,
+            target: body.target,
+            repository: None,
+            result: Some(result),
+            limit,
+            next_cursor,
+        }),
+    )
+        .into_response()
+}
+
 async fn action_diagnostic_response(
     request_id: Uuid,
     state: AppState,
@@ -6811,7 +8210,7 @@ async fn action_diagnostic_response(
     let record_decision =
         |mapping: Option<&PrincipalMapping>, audit_body: &McpProbeRequest, verdict, upstream| {
             (state.action_audit_recorder)(&decision_audit_event(
-                request_id, &principal, mapping, audit_body, &decision, verdict, upstream,
+                request_id, &principal, mapping, audit_body, &decision, verdict, upstream, None,
             ));
         };
     let parsed = (|| {
@@ -7642,6 +9041,7 @@ fn approval_required_response(
         .map(|validation| serde_json::to_value(validation).unwrap_or_default());
     let event = AuditEvent {
         request_id,
+        timestamp_epoch_ms: now_epoch_ms(),
         issuer: principal.issuer.clone(),
         subject: principal.subject.clone(),
         oauth_client: principal.oauth_client.clone(),
@@ -7652,12 +9052,15 @@ fn approval_required_response(
         forgejo_login: mapping.map(|mapping| mapping.forgejo_login.clone()),
         tool: body.operation.clone(),
         target: body.target.clone(),
+        resource_uri: None,
+        url: None,
         risk: decision.risk,
         decision: AuditDecision::Deny,
         approval_id: body.approval_id.clone(),
         forgejo_status: None,
         duration_ms: 0,
         response_bytes: 0,
+        details: None,
     };
     record_audit(&event);
     (
@@ -7752,6 +9155,7 @@ async fn create_approval_response(
     };
     let event = AuditEvent {
         request_id,
+        timestamp_epoch_ms: now_epoch_ms(),
         issuer: principal.issuer.clone(),
         subject: principal.subject.clone(),
         oauth_client: principal.oauth_client.clone(),
@@ -7760,12 +9164,15 @@ async fn create_approval_response(
         forgejo_login: Some(mapping.forgejo_login.clone()),
         tool: body.operation.clone(),
         target: body.target.clone(),
+        resource_uri: None,
+        url: None,
         risk: decision.risk,
         decision: AuditDecision::Allow,
         approval_id: Some(grant.approval_id.to_string()),
         forgejo_status: None,
         duration_ms: 0,
         response_bytes: 0,
+        details: None,
     };
     record_audit(&event);
     (
@@ -8311,6 +9718,7 @@ async fn governed_merge_approval_response(
     }
     let event = AuditEvent {
         request_id,
+        timestamp_epoch_ms: now_epoch_ms(),
         issuer: principal.issuer.clone(),
         subject: principal.subject.clone(),
         oauth_client: principal.oauth_client.clone(),
@@ -8319,12 +9727,15 @@ async fn governed_merge_approval_response(
         forgejo_login: Some(mapping.forgejo_login.clone()),
         tool: body.operation.clone(),
         target: body.target.clone(),
+        resource_uri: None,
+        url: None,
         risk: decision.risk,
         decision: AuditDecision::Allow,
         approval_id: Some(grant.approval_id.to_string()),
         forgejo_status: None,
         duration_ms: 0,
         response_bytes: 0,
+        details: None,
     };
     record_audit(&event);
     (
@@ -8466,6 +9877,36 @@ fn log_gateway_readback(
     );
 }
 
+/// Webhook failures keep the upstream status class but never forward the
+/// downstream body. The hook document can carry `config.secret`,
+/// `config.authorization_header`, and `metadata`, so no raw body reaches an
+/// MCP error, the audit record, or the log.
+fn webhook_error_response(
+    request_id: Uuid,
+    prefix: &str,
+    err: ForgejoError,
+) -> axum::response::Response {
+    match err {
+        ForgejoError::WebhookUpstream { status } => {
+            let status = StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+            error_response(
+                status,
+                request_id,
+                &format!("{prefix}: Forgejo rejected the webhook read"),
+            )
+        }
+        ForgejoError::Api { status, .. } => {
+            let status = StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+            error_response(status, request_id, &format!("{prefix}: upstream failure"))
+        }
+        err => error_response(
+            StatusCode::BAD_GATEWAY,
+            request_id,
+            &format!("{prefix}: {err}"),
+        ),
+    }
+}
+
 fn forgejo_error_response(
     request_id: Uuid,
     prefix: &str,
@@ -8477,7 +9918,8 @@ fn forgejo_error_response(
             error_response(status, request_id, &format!("{prefix}: {body}"))
         }
         err @ (ForgejoError::PullRequestDraftPrefixUnknown
-        | ForgejoError::PullRequestDraftTitleEmpty) => error_response(
+        | ForgejoError::PullRequestDraftTitleEmpty
+        | ForgejoError::BranchProtectionLockoutRisk) => error_response(
             StatusCode::UNPROCESSABLE_ENTITY,
             request_id,
             &format!("{prefix}: {err}"),
@@ -8505,6 +9947,22 @@ fn reviewer_selection_denied_message(mapped_login: &str, repository: &str) -> St
     )
 }
 
+fn branch_protection_audit_details(
+    body: &McpProbeRequest,
+    result: &serde_json::Value,
+) -> Option<serde_json::Value> {
+    if body.operation != "update_branch_protection" {
+        return None;
+    }
+    let change = result.get("branch_protection_change")?;
+    Some(serde_json::json!({
+        "before": change.get("before").cloned().unwrap_or(serde_json::Value::Null),
+        "after": change.get("after").cloned().unwrap_or(serde_json::Value::Null),
+        "changes": change.get("changes").cloned().unwrap_or(serde_json::Value::Null),
+        "approval_id": body.approval_id,
+    }))
+}
+
 fn audit_success(
     request_id: Uuid,
     principal: &identity::Principal,
@@ -8513,8 +9971,49 @@ fn audit_success(
     decision: &policy::PolicyDecision,
     forgejo_status: u16,
 ) {
-    let event = AuditEvent {
+    audit_success_with_details(
         request_id,
+        principal,
+        mapping,
+        body,
+        decision,
+        forgejo_status,
+        None,
+    );
+}
+
+fn audit_success_with_details(
+    request_id: Uuid,
+    principal: &identity::Principal,
+    mapping: &PrincipalMapping,
+    body: &McpProbeRequest,
+    decision: &policy::PolicyDecision,
+    forgejo_status: u16,
+    details: Option<serde_json::Value>,
+) {
+    record_audit(&success_audit_event(
+        request_id,
+        principal,
+        mapping,
+        body,
+        decision,
+        forgejo_status,
+        details,
+    ));
+}
+
+fn success_audit_event(
+    request_id: Uuid,
+    principal: &identity::Principal,
+    mapping: &PrincipalMapping,
+    body: &McpProbeRequest,
+    decision: &policy::PolicyDecision,
+    forgejo_status: u16,
+    details: Option<serde_json::Value>,
+) -> AuditEvent {
+    AuditEvent {
+        request_id,
+        timestamp_epoch_ms: now_epoch_ms(),
         issuer: principal.issuer.clone(),
         subject: principal.subject.clone(),
         oauth_client: principal.oauth_client.clone(),
@@ -8523,14 +10022,16 @@ fn audit_success(
         forgejo_login: Some(mapping.forgejo_login.clone()),
         tool: body.operation.clone(),
         target: body.target.clone(),
+        resource_uri: None,
+        url: None,
         risk: decision.risk,
         decision: AuditDecision::Allow,
         approval_id: body.approval_id.clone(),
         forgejo_status: Some(forgejo_status),
         duration_ms: 0,
         response_bytes: 0,
-    };
-    record_audit(&event);
+        details,
+    }
 }
 
 fn audit_decision(
@@ -8542,6 +10043,29 @@ fn audit_decision(
     audit_decision: AuditDecision,
     forgejo_status: Option<u16>,
 ) {
+    audit_decision_with_details(
+        request_id,
+        principal,
+        mapping,
+        body,
+        decision,
+        audit_decision,
+        forgejo_status,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn audit_decision_with_details(
+    request_id: Uuid,
+    principal: &identity::Principal,
+    mapping: Option<&PrincipalMapping>,
+    body: &McpProbeRequest,
+    decision: &policy::PolicyDecision,
+    audit_decision: AuditDecision,
+    forgejo_status: Option<u16>,
+    details: Option<serde_json::Value>,
+) {
     record_audit(&decision_audit_event(
         request_id,
         principal,
@@ -8550,9 +10074,11 @@ fn audit_decision(
         decision,
         audit_decision,
         forgejo_status,
+        details,
     ));
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decision_audit_event(
     request_id: Uuid,
     principal: &identity::Principal,
@@ -8561,9 +10087,11 @@ fn decision_audit_event(
     decision: &policy::PolicyDecision,
     audit_decision: AuditDecision,
     forgejo_status: Option<u16>,
+    details: Option<serde_json::Value>,
 ) -> AuditEvent {
     AuditEvent {
         request_id,
+        timestamp_epoch_ms: now_epoch_ms(),
         issuer: principal.issuer.clone(),
         subject: principal.subject.clone(),
         oauth_client: principal.oauth_client.clone(),
@@ -8574,12 +10102,15 @@ fn decision_audit_event(
         forgejo_login: mapping.map(|mapping| mapping.forgejo_login.clone()),
         tool: body.operation.clone(),
         target: body.target.clone(),
+        resource_uri: None,
+        url: None,
         risk: decision.risk,
         decision: audit_decision,
         approval_id: body.approval_id.clone(),
         forgejo_status,
         duration_ms: 0,
         response_bytes: 0,
+        details,
     }
 }
 
@@ -8609,10 +10140,10 @@ mod tests {
         RepositoryMutation, ToolsCallParams, accept_includes_media_type, artifact_download_target,
         bounded_artifact_body, branch_status_request_error, create_approval_response,
         download_action_artifact, execute_mcp_operation_for_principal, is_modern_request,
-        json_rpc_handler_for_principal, mcp_operation_from_tool_call, mcp_tool_descriptors,
-        policy_decision_for_request, resolve_repository_mutation_staging, validate_artifact_config,
-        validate_forgejo_timeout_config, validate_modern_http_request, validate_origin,
-        validate_rate_limit_config, validate_tls_urls,
+        json_rpc_handler, json_rpc_handler_for_principal, mcp_operation_from_tool_call,
+        mcp_tool_descriptors, policy_decision_for_request, resolve_repository_mutation_staging,
+        validate_artifact_config, validate_forgejo_timeout_config, validate_modern_http_request,
+        validate_origin, validate_rate_limit_config, validate_tls_urls,
     };
     use crate::content_staging::ContentStagingStore;
     use crate::forgejo::{ActionLogLimits, ForgejoClient};
@@ -8627,8 +10158,9 @@ mod tests {
     use std::collections::BTreeSet;
     use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
     use std::net::TcpListener;
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Condvar, Mutex};
     use std::time::Duration;
     use uuid::Uuid;
 
@@ -8856,6 +10388,7 @@ mod tests {
     include!("workflow_dispatch_route_tests.rs");
     include!("action_rerun_route_tests.rs");
     include!("action_identifier_tests.rs");
+    include!("webhook_write_tests.rs");
 
     #[test]
     fn create_issue_comment_schema_names_the_pull_request_target_form() {
@@ -9665,6 +11198,7 @@ mod tests {
             commit_id: None,
             body: Some(exact_body.clone()),
             approval_id: None,
+            operation_lease: None,
             takeover_reason: None,
             dry_run: false,
             unknown_fields: Default::default(),
@@ -9699,6 +11233,7 @@ mod tests {
             commit_id: None,
             body: Some(exact_body.clone()),
             approval_id: Some(approval_id.clone()),
+            operation_lease: None,
             takeover_reason: None,
             dry_run: false,
             unknown_fields: Default::default(),
@@ -9986,8 +11521,213 @@ mod tests {
             content_staging_store: None,
             runner_token_store: None,
             pr_queue: crate::pr_queue::PrQueueStore::default(),
+            operation_receipts: crate::operation_receipt::OperationReceiptStore::default(),
+            lifecycle: crate::lifecycle::ServiceLifecycle::new(),
+            shutdown_drain_timeout_seconds: 75,
             agent_rate_limiter: AgentRateLimiter::new(100, Duration::from_secs(60), 100),
+            webhook_write: crate::webhook_write::WebhookWriteConfig::default_unconfigured(),
         }
+    }
+
+    #[tokio::test]
+    async fn collaborator_scope_and_approval_refusals_do_not_contact_forgejo() {
+        for scope in ["forgejo:repo:read", "forgejo:org:admin"] {
+            let boundary = RecordingForgejoBoundary::bind();
+            let request = serde_json::from_value::<McpProbeRequest>(serde_json::json!({
+                "operation":"grant_repository_collaborator_access", "target":"example/repo",
+                "body":"{\"username\":\"worker\",\"permission\":\"write\"}"
+            }))
+            .unwrap();
+            let principal = Principal {
+                issuer: TEST_ISSUER.into(),
+                subject: TEST_SUBJECT.into(),
+                oauth_client: Some("test".into()),
+                scopes: BTreeSet::from([scope.into()]),
+                preferred_username: None,
+            };
+            let response = execute_mcp_operation_for_principal(
+                Uuid::now_v7(),
+                review_test_state(&boundary),
+                principal,
+                request,
+            )
+            .await;
+            assert!(!response.status().is_success());
+            assert_eq!(boundary.recorded_request_count(), 0);
+        }
+    }
+
+    fn collaborator_http_responses() -> Vec<(&'static str, String)> {
+        vec![("200 OK",r#"{"name":"repo","full_name":"example/repo","owner":{"login":"example"},"private":true,"permissions":{"admin":true}}"#.into()),
+            ("200 OK",r#"{"login":"worker"}"#.into()),
+            ("200 OK",r#"{"permission":"none","user":{"login":"worker"}}"#.into())]
+    }
+
+    fn collaborator_principal(subject: &str) -> Principal {
+        Principal {
+            issuer: TEST_ISSUER.into(),
+            subject: subject.into(),
+            oauth_client: Some("test".into()),
+            scopes: BTreeSet::from(["forgejo:org:admin".into()]),
+            preferred_username: None,
+        }
+    }
+
+    fn collaborator_request(dry_run: bool) -> McpProbeRequest {
+        serde_json::from_value(
+            serde_json::json!({"operation":"grant_repository_collaborator_access",
+            "target":"example/repo","dry_run":dry_run,
+            "body":"{\"username\":\"worker\",\"permission\":\"write\"}"}),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn collaborator_preview_reads_permission_without_an_approval_store() {
+        let fixture = IssueStateForgejo::start(collaborator_http_responses());
+        let mut state = review_test_state(&RecordingForgejoBoundary::bind());
+        state.forgejo = Some(fixture.client());
+        assert!(state.approval_store.is_none());
+        let response = execute_mcp_operation_for_principal(
+            Uuid::now_v7(),
+            state,
+            collaborator_principal(TEST_SUBJECT),
+            collaborator_request(true),
+        )
+        .await;
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 65536).await.unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let requests = fixture.finish();
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["result"]["approval"], serde_json::Value::Null);
+        assert_eq!(value["result"]["result"]["would_change"], true);
+        assert!(requests.iter().all(|(line, _)| line.starts_with("GET ")));
+    }
+
+    #[tokio::test]
+    async fn collaborator_exact_independent_approval_dispatches_one_bound_grant() {
+        let mut responses = collaborator_http_responses();
+        responses.extend([
+            ("204 No Content", String::new()),
+            (
+                "200 OK",
+                r#"{"permission":"write","user":{"login":"worker"}}"#.into(),
+            ),
+        ]);
+        let fixture = IssueStateForgejo::start(responses);
+        let (state, path) = issue_state_state(&fixture);
+        let principal = collaborator_principal(TEST_SUBJECT);
+        let approver = collaborator_principal("approver-two");
+        let mapper = state.principal_mapper.as_ref().unwrap();
+        let mut request = collaborator_request(false);
+        let grant = state
+            .approval_store
+            .as_ref()
+            .unwrap()
+            .create(
+                &request.operation,
+                &request,
+                &approver,
+                mapper.resolve(&approver).unwrap(),
+            )
+            .unwrap();
+        request.approval_id = Some(grant.approval_id.to_string());
+        let response = execute_mcp_operation_for_principal(
+            Uuid::now_v7(),
+            state.clone(),
+            principal.clone(),
+            request.clone(),
+        )
+        .await;
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 65536).await.unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let requests = fixture.finish();
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(requests.len(), 5);
+        assert_eq!(
+            requests[3].0,
+            "PUT /api/v1/repos/example/repo/collaborators/worker HTTP/1.1"
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&requests[3].1).unwrap(),
+            serde_json::json!({"permission":"write"})
+        );
+        assert!(
+            state
+                .approval_store
+                .as_ref()
+                .unwrap()
+                .validate(&request, &principal, mapper.resolve(&principal).unwrap())
+                .is_err()
+        );
+        std::fs::remove_file(&path).unwrap();
+        let mut lock = path.as_os_str().to_os_string();
+        lock.push(".lock");
+        if std::path::Path::new(&lock).exists() {
+            std::fs::remove_file(lock).unwrap();
+        }
+    }
+
+    #[test]
+    fn collaborator_schema_exposes_bounded_grant_and_reconciliation_inputs() {
+        let schema = super::mcp_operation_input_schema("grant_repository_collaborator_access");
+        assert_eq!(
+            schema["properties"]["body"]["properties"]["permission"]["enum"],
+            serde_json::json!(["read", "write"])
+        );
+        assert!(schema["properties"].get("approval_id").is_some());
+        assert!(schema["properties"].get("dry_run").is_some());
+    }
+
+    fn install_signed_identity(state: &mut AppState, subject: &str, scope: &str) -> HeaderMap {
+        use base64::Engine;
+        use ring::signature::KeyPair;
+        let random = ring::rand::SystemRandom::new();
+        let document = ring::signature::EcdsaKeyPair::generate_pkcs8(
+            &ring::signature::ECDSA_P256_SHA256_ASN1_SIGNING,
+            &random,
+        )
+        .unwrap();
+        let key = ring::signature::EcdsaKeyPair::from_pkcs8(
+            &ring::signature::ECDSA_P256_SHA256_ASN1_SIGNING,
+            document.as_ref(),
+            &random,
+        )
+        .unwrap();
+        let public = key.public_key().as_ref();
+        state.validator = Arc::new(identity::JwtValidator::from_jwks(
+            TEST_ISSUER,
+            "forgejo-mcp",
+            serde_json::from_value(serde_json::json!({"keys":[{
+                "kty":"EC","kid":"branch-protection-rpc","alg":"ES256","use":"sig","crv":"P-256",
+                "x":base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&public[1..33]),
+                "y":base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&public[33..65])
+            }]}))
+            .unwrap(),
+        ));
+        let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256);
+        header.kid = Some("branch-protection-rpc".to_string());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let token = jsonwebtoken::encode(
+            &header,
+            &serde_json::json!({
+                "iss": TEST_ISSUER, "sub": subject, "aud": "forgejo-mcp",
+                "exp": now + 300, "iat": now, "scope": scope, "preferred_username": subject
+            }),
+            &jsonwebtoken::EncodingKey::from_ec_der(document.as_ref()),
+        )
+        .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        headers
     }
 
     async fn call_review_preview(
@@ -10102,16 +11842,186 @@ mod tests {
         (status, payload, boundary)
     }
 
+    fn branch_protection_mock_state() -> serde_json::Value {
+        serde_json::json!({
+            "branch_name": "main",
+            "rule_name": "main",
+            "required_approvals": 1,
+            "enable_status_check": true,
+            "status_check_contexts": ["ci / gates (push)"],
+            "apply_to_admins": true,
+            "enable_push": true,
+            "enable_push_whitelist": true,
+            "push_whitelist_usernames": ["sa1", "sa2", "sa3", "sa4", "sa5", "sa6", "sa7"],
+            "enable_merge_whitelist": false,
+            "merge_whitelist_usernames": [],
+            "dismiss_stale_approvals": false,
+            "block_on_rejected_reviews": false
+        })
+    }
+
+    fn measured_branch_protection_body() -> serde_json::Value {
+        serde_json::json!({
+            "required_approvals": 1,
+            "enable_push": true,
+            "enable_push_whitelist": true,
+            "push_whitelist_usernames": [],
+            "enable_merge_whitelist": true,
+            "merge_whitelist_usernames": ["punch-ceo-agent", "kentthoresen"],
+            "dismiss_stale_approvals": true,
+            "block_on_rejected_reviews": true
+        })
+    }
+
+    struct BranchProtectionMock {
+        address: std::net::SocketAddr,
+        stop: Arc<AtomicBool>,
+        current: Arc<Mutex<Option<serde_json::Value>>>,
+        requests: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl BranchProtectionMock {
+        fn spawn(current: serde_json::Value) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let address = listener.local_addr().unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let current = Arc::new(Mutex::new(Some(current)));
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let thread_stop = Arc::clone(&stop);
+            let thread_current = Arc::clone(&current);
+            let thread_requests = Arc::clone(&requests);
+            std::thread::spawn(move || {
+                while !thread_stop.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = handle_branch_protection_mock(
+                                &mut stream,
+                                &thread_current,
+                                &thread_requests,
+                            );
+                        }
+                        Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                address,
+                stop,
+                current,
+                requests,
+            }
+        }
+
+        fn client(&self) -> ForgejoClient {
+            ForgejoClient::with_timeouts(
+                format!("http://{}", self.address),
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+            )
+            .unwrap()
+        }
+
+        fn requests(&self) -> Vec<String> {
+            self.requests.lock().unwrap().clone()
+        }
+
+        fn current(&self) -> serde_json::Value {
+            self.current.lock().unwrap().clone().unwrap()
+        }
+    }
+
+    impl Drop for BranchProtectionMock {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            let _ = std::net::TcpStream::connect(self.address);
+        }
+    }
+
+    fn handle_branch_protection_mock(
+        stream: &mut std::net::TcpStream,
+        current: &Mutex<Option<serde_json::Value>>,
+        requests: &Mutex<Vec<String>>,
+    ) -> std::io::Result<()> {
+        stream.set_nonblocking(false)?;
+        stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+        let mut reader = BufReader::new(stream.try_clone()?);
+        let mut request_line = String::new();
+        reader.read_line(&mut request_line)?;
+        let mut content_length = 0usize;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line)?;
+            if line == "\r\n" || line.is_empty() {
+                break;
+            }
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                content_length = value.trim().parse().unwrap_or(0);
+            }
+        }
+        let mut bytes = vec![0u8; content_length];
+        if content_length > 0 {
+            reader.read_exact(&mut bytes)?;
+        }
+        let request_line = request_line.trim().to_string();
+        requests.lock().unwrap().push(request_line.clone());
+        let mut parts = request_line.split_whitespace();
+        let method = parts.next().unwrap_or_default();
+        let path = parts
+            .next()
+            .unwrap_or_default()
+            .split('?')
+            .next()
+            .unwrap_or_default();
+        let rule = "/api/v1/repos/Rawholding/Punch/branch_protections/main";
+        let collection = "/api/v1/repos/Rawholding/Punch/branch_protections";
+        let (status, body) = if method == "GET" && path == rule {
+            match current.lock().unwrap().clone() {
+                Some(value) => ("200 OK", value),
+                None => ("404 Not Found", serde_json::json!({"message": "not found"})),
+            }
+        } else if method == "PATCH" && path == rule {
+            let update: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+            let mut guard = current.lock().unwrap();
+            let mut merged = guard.clone().unwrap_or_else(|| serde_json::json!({}));
+            if let (Some(merged), Some(update)) = (merged.as_object_mut(), update.as_object()) {
+                for (key, value) in update {
+                    merged.insert(key.clone(), value.clone());
+                }
+            }
+            *guard = Some(merged.clone());
+            ("200 OK", merged)
+        } else if method == "POST" && path == collection {
+            let created: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+            *current.lock().unwrap() = Some(created.clone());
+            ("201 Created", created)
+        } else {
+            (
+                "404 Not Found",
+                serde_json::json!({"message": "unexpected request"}),
+            )
+        };
+        let body = body.to_string();
+        write!(
+            stream,
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )?;
+        stream.flush()
+    }
+
     async fn call_branch_protection_preview()
-    -> (StatusCode, serde_json::Value, RecordingForgejoBoundary) {
-        let boundary = RecordingForgejoBoundary::bind();
+    -> (StatusCode, serde_json::Value, BranchProtectionMock) {
+        let mock = BranchProtectionMock::spawn(branch_protection_mock_state());
         let request = mcp_operation_from_tool_call(
             serde_json::from_value::<ToolsCallParams>(serde_json::json!({
                 "name": "update_branch_protection",
                 "arguments": {
                     "target": "Rawholding/Punch@main",
-                    "body": {"required_approvals":1,"enable_status_check":true,
-                        "status_check_contexts":["ci / gates (push)"],"apply_to_admins":true,"create_if_missing":true},
+                    "body": measured_branch_protection_body(),
                     "dry_run": true
                 }
             }))
@@ -10125,17 +12035,14 @@ mod tests {
             scopes: BTreeSet::from(["forgejo:org:admin".to_string()]),
             preferred_username: Some("review-agent".to_string()),
         };
-        let response = execute_mcp_operation_for_principal(
-            Uuid::now_v7(),
-            review_test_state(&boundary),
-            principal,
-            request,
-        )
-        .await;
+        let mut state = review_test_state(&RecordingForgejoBoundary::bind());
+        state.forgejo = Some(mock.client());
+        let response =
+            execute_mcp_operation_for_principal(Uuid::now_v7(), state, principal, request).await;
         let status = response.status();
         let bytes = to_bytes(response.into_body(), 1_048_576).await.unwrap();
         let payload = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap();
-        (status, payload, boundary)
+        (status, payload, mock)
     }
 
     #[test]
@@ -10621,6 +12528,7 @@ mod tests {
             commit_id: None,
             body: Some(r#"{"head_commit_id":"0123456789abcdef"}"#.to_string()),
             approval_id: None,
+            operation_lease: None,
             takeover_reason: None,
             dry_run: false,
             unknown_fields: Default::default(),
@@ -10697,6 +12605,7 @@ mod tests {
                 commit_id: None,
                 body: Some(exact_body.to_string()),
                 approval_id: None,
+                operation_lease: None,
                 takeover_reason: None,
                 dry_run: false,
                 unknown_fields: Default::default(),
@@ -10724,6 +12633,7 @@ mod tests {
             commit_id: None,
             body: Some(exact_body.to_string()),
             approval_id: Some(approval_id),
+            operation_lease: None,
             takeover_reason: None,
             dry_run: false,
             unknown_fields: Default::default(),
@@ -10883,6 +12793,7 @@ mod tests {
             commit_id: None,
             body: Some(body.to_string()),
             approval_id: approval_id.map(str::to_string),
+            operation_lease: None,
             takeover_reason: None,
             dry_run: false,
             unknown_fields: Default::default(),
@@ -11272,6 +13183,7 @@ mod tests {
             commit_id: None,
             body: Some(approved_body.to_string()),
             approval_id: None,
+            operation_lease: None,
             takeover_reason: None,
             dry_run: false,
             unknown_fields: Default::default(),
@@ -11332,16 +13244,550 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn branch_protection_dry_run_never_reaches_forgejo() {
+    async fn branch_protection_dry_run_returns_the_diff_without_writing() {
         let (status, response, forgejo) = call_branch_protection_preview().await;
 
         assert_eq!(status, StatusCode::OK);
         assert_eq!(response["allowed"], true);
         assert_eq!(response["required_scope"], "forgejo:org:admin");
         assert_eq!(response["approval_required"], true);
+        assert_eq!(response["result"]["dry_run"], true);
         assert_eq!(response["result"]["would_execute"], false);
         assert_eq!(response["result"]["operation"], "update_branch_protection");
-        assert_eq!(forgejo.recorded_request_count(), 0);
+        assert_eq!(
+            response["result"]["before"]["push_whitelist_usernames"],
+            serde_json::json!(["sa1", "sa2", "sa3", "sa4", "sa5", "sa6", "sa7"])
+        );
+        assert_eq!(
+            response["result"]["proposed"]["push_whitelist_usernames"],
+            serde_json::json!([])
+        );
+        assert_eq!(
+            response["result"]["proposed"]["merge_whitelist_usernames"],
+            serde_json::json!(["punch-ceo-agent", "kentthoresen"])
+        );
+        assert_eq!(
+            response["result"]["proposed"]["dismiss_stale_approvals"],
+            true
+        );
+        assert_eq!(
+            response["result"]["proposed"]["block_on_rejected_reviews"],
+            true
+        );
+        assert!(
+            response["result"]["changes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|change| {
+                    change["field"] == "push_whitelist_usernames"
+                        && change["before"].as_array().unwrap().len() == 7
+                })
+        );
+        assert_eq!(
+            forgejo.requests(),
+            vec!["GET /api/v1/repos/Rawholding/Punch/branch_protections/main HTTP/1.1"]
+        );
+        // The observed state was not changed by the preview.
+        assert_eq!(
+            forgejo.current()["push_whitelist_usernames"]
+                .as_array()
+                .unwrap()
+                .len(),
+            7
+        );
+    }
+
+    #[tokio::test]
+    async fn branch_protection_dry_run_reaches_the_json_rpc_mcp_channel() {
+        let mock = BranchProtectionMock::spawn(branch_protection_mock_state());
+        let mut state = review_test_state(&RecordingForgejoBoundary::bind());
+        state.forgejo = Some(mock.client());
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "update_branch_protection",
+                "arguments": {
+                    "target": "Rawholding/Punch@main",
+                    "body": measured_branch_protection_body(),
+                    "dry_run": true
+                }
+            }
+        });
+        let headers = install_signed_identity(&mut state, TEST_SUBJECT, "forgejo:org:admin");
+        let response = json_rpc_handler(state, headers, body).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 1_048_576).await.unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(payload["id"], 7);
+        assert_eq!(payload["result"]["isError"], false);
+        let structured = &payload["result"]["structuredContent"];
+        assert_eq!(structured["result"]["dry_run"], true);
+        assert_eq!(
+            structured["result"]["proposed"]["push_whitelist_usernames"],
+            serde_json::json!([])
+        );
+        assert_eq!(
+            structured["result"]["proposed"]["merge_whitelist_usernames"],
+            serde_json::json!(["punch-ceo-agent", "kentthoresen"])
+        );
+        assert_eq!(mock.requests().len(), 1);
+        assert!(mock.requests()[0].starts_with("GET "));
+    }
+
+    #[tokio::test]
+    async fn branch_protection_update_with_approval_reaches_the_json_rpc_mcp_channel() {
+        let mock = BranchProtectionMock::spawn(branch_protection_mock_state());
+        let approval_path =
+            std::env::temp_dir().join(format!("branch-protection-rpc-{}.jsonl", Uuid::now_v7()));
+        let mut state = review_test_state(&RecordingForgejoBoundary::bind());
+        state.forgejo = Some(mock.client());
+        state.approval_store = Some(ApprovalStore::new(approval_path.clone(), 900));
+        let arguments = serde_json::json!({
+            "target": "Rawholding/Punch@main",
+            "body": measured_branch_protection_body()
+        });
+        let approval_request = mcp_operation_from_tool_call(
+            serde_json::from_value::<ToolsCallParams>(serde_json::json!({
+                "name": "update_branch_protection",
+                "arguments": arguments
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let approver = Principal {
+            issuer: TEST_ISSUER.to_string(),
+            subject: TEST_SUBJECT.to_string(),
+            oauth_client: Some("branch-protection-rpc-approver".to_string()),
+            scopes: BTreeSet::from(["forgejo:org:admin".to_string()]),
+            preferred_username: Some("review-agent".to_string()),
+        };
+        let approver_mapping = state
+            .principal_mapper
+            .as_ref()
+            .unwrap()
+            .resolve(&approver)
+            .unwrap()
+            .clone();
+        let grant = state
+            .approval_store
+            .as_ref()
+            .unwrap()
+            .create(
+                "update_branch_protection",
+                &approval_request,
+                &approver,
+                &approver_mapping,
+            )
+            .unwrap();
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": {
+                "name": "update_branch_protection",
+                "arguments": {
+                    "target": "Rawholding/Punch@main",
+                    "body": measured_branch_protection_body(),
+                    "approval_id": grant.approval_id.to_string()
+                }
+            }
+        });
+        let headers = install_signed_identity(&mut state, "merge-executor", "forgejo:org:admin");
+        let response = json_rpc_handler(state, headers, body).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 1_048_576).await.unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(payload["id"], 8);
+        assert_eq!(payload["result"]["isError"], false);
+        let structured = &payload["result"]["structuredContent"];
+        assert_eq!(
+            structured["result"]["result"]["branch_protection"]["push_whitelist_usernames"],
+            serde_json::json!([])
+        );
+        assert_eq!(
+            structured["result"]["result"]["branch_protection_change"]["after"]["block_on_rejected_reviews"],
+            true
+        );
+        assert_eq!(
+            structured["result"]["approval"]["approval_id"],
+            grant.approval_id.to_string()
+        );
+        assert_eq!(mock.requests().len(), 3);
+        assert!(mock.requests()[1].starts_with("PATCH "));
+        let _ = std::fs::remove_file(&approval_path);
+        let mut lock_path = approval_path.as_os_str().to_os_string();
+        lock_path.push(".lock");
+        let _ = std::fs::remove_file(lock_path);
+    }
+
+    #[tokio::test]
+    async fn branch_protection_unapproved_update_is_refused_through_json_rpc() {
+        let mock = BranchProtectionMock::spawn(branch_protection_mock_state());
+        let approval_path = std::env::temp_dir().join(format!(
+            "branch-protection-rpc-refused-{}.jsonl",
+            Uuid::now_v7()
+        ));
+        let mut state = review_test_state(&RecordingForgejoBoundary::bind());
+        state.forgejo = Some(mock.client());
+        state.approval_store = Some(ApprovalStore::new(approval_path.clone(), 900));
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": {
+                "name": "update_branch_protection",
+                "arguments": {
+                    "target": "Rawholding/Punch@main",
+                    "body": measured_branch_protection_body()
+                }
+            }
+        });
+        let headers = install_signed_identity(&mut state, "merge-executor", "forgejo:org:admin");
+        let response = json_rpc_handler(state, headers, body).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 1_048_576).await.unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(payload["result"]["isError"], true);
+        assert!(
+            payload["result"]["structuredContent"]["error"]
+                .as_str()
+                .unwrap()
+                .contains("approval_id")
+        );
+        assert!(mock.requests().is_empty());
+        assert_eq!(
+            mock.current()["push_whitelist_usernames"]
+                .as_array()
+                .unwrap()
+                .len(),
+            7
+        );
+        let _ = std::fs::remove_file(&approval_path);
+        let mut lock_path = approval_path.as_os_str().to_os_string();
+        lock_path.push(".lock");
+        let _ = std::fs::remove_file(lock_path);
+    }
+
+    #[tokio::test]
+    async fn branch_protection_lockout_is_refused_through_json_rpc() {
+        let mock = BranchProtectionMock::spawn(branch_protection_mock_state());
+        let mut state = review_test_state(&RecordingForgejoBoundary::bind());
+        state.forgejo = Some(mock.client());
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "update_branch_protection",
+                "arguments": {
+                    "target": "Rawholding/Punch@main",
+                    "body": {
+                        "required_approvals": 1,
+                        "enable_merge_whitelist": true,
+                        "merge_whitelist_usernames": []
+                    }
+                }
+            }
+        });
+        let headers = install_signed_identity(&mut state, TEST_SUBJECT, "forgejo:org:admin");
+        let response = json_rpc_handler(state, headers, body).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 1_048_576).await.unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(payload["result"]["isError"], true);
+        assert!(mock.requests().is_empty());
+        assert_eq!(mock.current()["enable_merge_whitelist"], false);
+    }
+
+    #[tokio::test]
+    async fn branch_protection_update_requires_an_independent_approval_and_reads_back() {
+        let mock = BranchProtectionMock::spawn(branch_protection_mock_state());
+        let approval_path = std::env::temp_dir().join(format!(
+            "branch-protection-approval-{}.jsonl",
+            Uuid::now_v7()
+        ));
+        let mut state = review_test_state(&RecordingForgejoBoundary::bind());
+        state.forgejo = Some(mock.client());
+        state.approval_store = Some(ApprovalStore::new(approval_path.clone(), 900));
+        let request = mcp_operation_from_tool_call(
+            serde_json::from_value::<ToolsCallParams>(serde_json::json!({
+                "name": "update_branch_protection",
+                "arguments": {
+                    "target": "Rawholding/Punch@main",
+                    "body": measured_branch_protection_body()
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let approver = Principal {
+            issuer: TEST_ISSUER.to_string(),
+            subject: TEST_SUBJECT.to_string(),
+            oauth_client: Some("branch-protection-approver".to_string()),
+            scopes: BTreeSet::from(["forgejo:org:admin".to_string()]),
+            preferred_username: Some("review-agent".to_string()),
+        };
+        let approver_mapping = state
+            .principal_mapper
+            .as_ref()
+            .unwrap()
+            .resolve(&approver)
+            .unwrap()
+            .clone();
+        let grant = state
+            .approval_store
+            .as_ref()
+            .unwrap()
+            .create(
+                "update_branch_protection",
+                &request,
+                &approver,
+                &approver_mapping,
+            )
+            .unwrap();
+        let mut request = request;
+        request.approval_id = Some(grant.approval_id.to_string());
+        let executor = Principal {
+            issuer: TEST_ISSUER.to_string(),
+            subject: "merge-executor".to_string(),
+            oauth_client: Some("branch-protection-executor".to_string()),
+            scopes: BTreeSet::from(["forgejo:org:admin".to_string()]),
+            preferred_username: Some("merge-executor".to_string()),
+        };
+        let response =
+            execute_mcp_operation_for_principal(Uuid::now_v7(), state, executor, request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 1_048_576).await.unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            payload["result"]["result"]["branch_protection"]["push_whitelist_usernames"],
+            serde_json::json!([])
+        );
+        assert_eq!(
+            payload["result"]["result"]["branch_protection"]["merge_whitelist_usernames"],
+            serde_json::json!(["punch-ceo-agent", "kentthoresen"])
+        );
+        assert_eq!(
+            payload["result"]["result"]["branch_protection_change"]
+                ["before"]["push_whitelist_usernames"]
+                .as_array()
+                .unwrap()
+                .len(),
+            7
+        );
+        assert_eq!(
+            payload["result"]["result"]["branch_protection_change"]["after"]["dismiss_stale_approvals"],
+            true
+        );
+        assert_eq!(
+            payload["result"]["approval"]["approval_id"],
+            grant.approval_id.to_string()
+        );
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 3);
+        assert!(requests[0].starts_with("GET "));
+        assert!(requests[1].starts_with("PATCH "));
+        assert!(requests[2].starts_with("GET "));
+        assert_eq!(
+            mock.current()["push_whitelist_usernames"],
+            serde_json::json!([])
+        );
+        assert_eq!(mock.current()["block_on_rejected_reviews"], true);
+        let _ = std::fs::remove_file(&approval_path);
+        let mut lock_path = approval_path.as_os_str().to_os_string();
+        lock_path.push(".lock");
+        let _ = std::fs::remove_file(lock_path);
+    }
+
+    #[tokio::test]
+    async fn branch_protection_update_without_approval_is_refused_and_unchanged() {
+        let mock = BranchProtectionMock::spawn(branch_protection_mock_state());
+        let approval_path = std::env::temp_dir().join(format!(
+            "branch-protection-refused-{}.jsonl",
+            Uuid::now_v7()
+        ));
+        let mut state = review_test_state(&RecordingForgejoBoundary::bind());
+        state.forgejo = Some(mock.client());
+        state.approval_store = Some(ApprovalStore::new(approval_path.clone(), 900));
+        let request = mcp_operation_from_tool_call(
+            serde_json::from_value::<ToolsCallParams>(serde_json::json!({
+                "name": "update_branch_protection",
+                "arguments": {
+                    "target": "Rawholding/Punch@main",
+                    "body": measured_branch_protection_body()
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let executor = Principal {
+            issuer: TEST_ISSUER.to_string(),
+            subject: "merge-executor".to_string(),
+            oauth_client: Some("branch-protection-executor".to_string()),
+            scopes: BTreeSet::from(["forgejo:org:admin".to_string()]),
+            preferred_username: Some("merge-executor".to_string()),
+        };
+        let response =
+            execute_mcp_operation_for_principal(Uuid::now_v7(), state, executor, request).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(mock.requests().is_empty());
+        assert_eq!(
+            mock.current()["push_whitelist_usernames"]
+                .as_array()
+                .unwrap()
+                .len(),
+            7
+        );
+        let _ = std::fs::remove_file(&approval_path);
+        let mut lock_path = approval_path.as_os_str().to_os_string();
+        lock_path.push(".lock");
+        let _ = std::fs::remove_file(lock_path);
+    }
+
+    #[tokio::test]
+    async fn branch_protection_update_refuses_a_merge_identity_lockout_without_a_write() {
+        let mock = BranchProtectionMock::spawn(branch_protection_mock_state());
+        let mut state = review_test_state(&RecordingForgejoBoundary::bind());
+        state.forgejo = Some(mock.client());
+        let request = mcp_operation_from_tool_call(
+            serde_json::from_value::<ToolsCallParams>(serde_json::json!({
+                "name": "update_branch_protection",
+                "arguments": {
+                    "target": "Rawholding/Punch@main",
+                    "body": {
+                        "required_approvals": 1,
+                        "enable_merge_whitelist": true,
+                        "merge_whitelist_usernames": []
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let principal = Principal {
+            issuer: TEST_ISSUER.to_string(),
+            subject: TEST_SUBJECT.to_string(),
+            oauth_client: Some("branch-protection-lockout".to_string()),
+            scopes: BTreeSet::from(["forgejo:org:admin".to_string()]),
+            preferred_username: Some("review-agent".to_string()),
+        };
+        let response =
+            execute_mcp_operation_for_principal(Uuid::now_v7(), state, principal, request).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(mock.requests().is_empty());
+        assert_eq!(mock.current()["enable_merge_whitelist"], false);
+    }
+
+    #[test]
+    fn branch_protection_success_audit_event_names_identity_time_and_fields() {
+        let principal = Principal {
+            issuer: TEST_ISSUER.to_string(),
+            subject: TEST_SUBJECT.to_string(),
+            oauth_client: Some("branch-protection-audit".to_string()),
+            scopes: BTreeSet::from(["forgejo:org:admin".to_string()]),
+            preferred_username: Some("review-agent".to_string()),
+        };
+        let state = review_test_state(&RecordingForgejoBoundary::bind());
+        let mapping = state
+            .principal_mapper
+            .as_ref()
+            .unwrap()
+            .resolve(&principal)
+            .unwrap()
+            .clone();
+        let body = McpProbeRequest {
+            operation: "update_branch_protection".to_string(),
+            requested_operation: None,
+            target: Some("Rawholding/Punch@main".to_string()),
+            query: None,
+            limit: None,
+            cursor: None,
+            state: None,
+            commit_id: None,
+            body: None,
+            approval_id: Some("01910000-0000-7000-8000-000000000001".to_string()),
+            operation_lease: None,
+            takeover_reason: None,
+            dry_run: false,
+            unknown_fields: Default::default(),
+        };
+        let decision = policy::PolicyDecision {
+            allowed: true,
+            reason: "test".to_string(),
+            required_scope: "forgejo:org:admin",
+            risk: policy::RiskClass::WriteMutating,
+            approval_required: true,
+        };
+        let details = serde_json::json!({
+            "before": {"enable_push": true, "push_whitelist_usernames": ["sa1"]},
+            "after": {"enable_push": true, "push_whitelist_usernames": []},
+            "changes": [{"field": "push_whitelist_usernames", "before": ["sa1"], "after": []}],
+            "approval_id": "01910000-0000-7000-8000-000000000001"
+        });
+        let event = super::success_audit_event(
+            Uuid::now_v7(),
+            &principal,
+            &mapping,
+            &body,
+            &decision,
+            200,
+            Some(details),
+        );
+        assert!(event.timestamp_epoch_ms > 0);
+        assert_eq!(event.forgejo_login.as_deref(), Some("review-agent"));
+        assert_eq!(event.tool, "update_branch_protection");
+        assert_eq!(
+            event.approval_id.as_deref(),
+            Some("01910000-0000-7000-8000-000000000001")
+        );
+        assert_eq!(
+            event.details.unwrap()["changes"][0]["field"],
+            "push_whitelist_usernames"
+        );
+    }
+
+    #[test]
+    fn branch_protection_change_details_name_before_after_and_approval() {
+        let body = McpProbeRequest {
+            operation: "update_branch_protection".to_string(),
+            requested_operation: None,
+            target: Some("Rawholding/Punch@main".to_string()),
+            query: None,
+            limit: None,
+            cursor: None,
+            state: None,
+            commit_id: None,
+            body: None,
+            approval_id: Some("01910000-0000-7000-8000-000000000001".to_string()),
+            operation_lease: None,
+            takeover_reason: None,
+            dry_run: false,
+            unknown_fields: Default::default(),
+        };
+        let result = serde_json::json!({
+            "branch_protection_change": {
+                "before": {"required_approvals": 1, "push_whitelist_usernames": ["sa1"]},
+                "after": {"required_approvals": 1, "push_whitelist_usernames": []},
+                "changes": [{"field": "push_whitelist_usernames", "before": ["sa1"], "after": []}]
+            }
+        });
+        let details = super::branch_protection_audit_details(&body, &result).unwrap();
+        assert_eq!(
+            details["before"]["push_whitelist_usernames"],
+            serde_json::json!(["sa1"])
+        );
+        assert_eq!(
+            details["after"]["push_whitelist_usernames"],
+            serde_json::json!([])
+        );
+        assert_eq!(details["changes"][0]["field"], "push_whitelist_usernames");
+        assert_eq!(
+            details["approval_id"],
+            "01910000-0000-7000-8000-000000000001"
+        );
     }
 
     #[test]
@@ -11418,6 +13864,18 @@ mod tests {
         assert_eq!(fields["status_check_contexts"]["maxItems"], 50);
         assert_eq!(fields["status_check_contexts"]["uniqueItems"], true);
         assert_eq!(fields["apply_to_admins"]["const"], true);
+        assert_eq!(fields["enable_push_whitelist"]["type"], "boolean");
+        assert_eq!(fields["push_whitelist_usernames"]["maxItems"], 50);
+        assert_eq!(fields["push_whitelist_usernames"]["uniqueItems"], true);
+        assert_eq!(
+            fields["push_whitelist_usernames"]["items"]["maxLength"],
+            100
+        );
+        assert_eq!(fields["enable_merge_whitelist"]["type"], "boolean");
+        assert_eq!(fields["merge_whitelist_usernames"]["maxItems"], 50);
+        assert_eq!(fields["merge_whitelist_usernames"]["uniqueItems"], true);
+        assert_eq!(fields["dismiss_stale_approvals"]["type"], "boolean");
+        assert_eq!(fields["block_on_rejected_reviews"]["type"], "boolean");
         assert_eq!(fields["create_if_missing"]["type"], "boolean");
 
         let artifacts = schema("list_action_run_artifacts");
@@ -11453,6 +13911,363 @@ mod tests {
                 {"required": ["content_sha256"]}
             ])
         );
+    }
+
+    #[test]
+    fn webhook_reads_require_the_dedicated_scope_and_publish_typed_schemas() {
+        let webhook_scopes = BTreeSet::from([policy::WEBHOOK_READ_SCOPE.to_string()]);
+        let tools = mcp_tool_descriptors(&OperationRegistry::current(), &webhook_scopes);
+        let names = tools
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect::<BTreeSet<_>>();
+        assert!(names.contains("list_webhooks"));
+        assert!(names.contains("get_webhook"));
+        assert!(!names.contains("create_webhook"));
+        assert!(!names.contains("update_webhook"));
+        assert!(!names.contains("delete_webhook"));
+        assert!(!names.contains("test_webhook"));
+
+        for name in ["list_webhooks", "get_webhook"] {
+            let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
+            assert_eq!(
+                tool["_meta"]["forgejo/requiredScope"],
+                policy::WEBHOOK_READ_SCOPE
+            );
+            assert_eq!(tool["_meta"]["forgejo/risk"], "secret");
+            assert_eq!(tool["_meta"]["forgejo/approvalRequired"], false);
+        }
+
+        let list = tools
+            .iter()
+            .find(|tool| tool["name"] == "list_webhooks")
+            .unwrap()["inputSchema"]
+            .clone();
+        assert_eq!(list["required"], serde_json::json!(["target"]));
+        assert_eq!(list["properties"]["limit"]["minimum"], 1);
+        assert_eq!(list["properties"]["cursor"]["type"], "string");
+        assert!(list["properties"].get("body").is_none());
+
+        let get = tools
+            .iter()
+            .find(|tool| tool["name"] == "get_webhook")
+            .unwrap()["inputSchema"]
+            .clone();
+        assert_eq!(get["required"], serde_json::json!(["target", "body"]));
+        assert_eq!(
+            get["properties"]["body"]["required"],
+            serde_json::json!(["hook_id"])
+        );
+        assert_eq!(get["properties"]["body"]["additionalProperties"], false);
+        assert_eq!(
+            get["properties"]["body"]["properties"]["hook_id"]["minimum"],
+            1
+        );
+
+        let repo_scopes = BTreeSet::from([
+            "forgejo:repo:read".to_string(),
+            "forgejo:repo:write".to_string(),
+            "forgejo:org:admin".to_string(),
+        ]);
+        let repo_tools = mcp_tool_descriptors(&OperationRegistry::current(), &repo_scopes);
+        assert!(
+            !repo_tools
+                .iter()
+                .any(|tool| tool["name"] == "list_webhooks" || tool["name"] == "get_webhook")
+        );
+    }
+
+    #[test]
+    fn webhook_read_requests_reject_fields_outside_the_reviewed_surface() {
+        let request =
+            |value: serde_json::Value| serde_json::from_value::<McpProbeRequest>(value).unwrap();
+        assert_eq!(
+            super::webhook_read_request_error(&request(serde_json::json!({
+                "operation": "list_webhooks",
+                "target": "Rawholding/example",
+                "limit": 10,
+                "cursor": "2"
+            }))),
+            None
+        );
+        for (operation, extra) in [
+            ("list_webhooks", serde_json::json!({"body": {"hook_id": 1}})),
+            ("list_webhooks", serde_json::json!({"approval_id": "x"})),
+            ("list_webhooks", serde_json::json!({"dry_run": true})),
+            ("list_webhooks", serde_json::json!({"state": "open"})),
+            ("list_webhooks", serde_json::json!({"query": "x"})),
+            ("list_webhooks", serde_json::json!({"commit_id": "abc"})),
+            ("list_webhooks", serde_json::json!({"takeover_reason": "x"})),
+            ("list_webhooks", serde_json::json!({"surprise": true})),
+            ("get_webhook", serde_json::json!({"limit": 1})),
+            ("get_webhook", serde_json::json!({"cursor": "2"})),
+            ("get_webhook", serde_json::json!({"approval_id": "x"})),
+            ("get_webhook", serde_json::json!({"dry_run": true})),
+            ("get_webhook", serde_json::json!({"surprise": true})),
+        ] {
+            let mut value = serde_json::json!({
+                "operation": operation,
+                "target": "Rawholding/example"
+            });
+            for (key, field) in extra.as_object().unwrap() {
+                value[key] = field.clone();
+            }
+            assert!(
+                super::webhook_read_request_error(&request(value)).is_some(),
+                "{operation} must reject {extra}"
+            );
+        }
+    }
+
+    fn secret_bearing_webhook_fixture() -> String {
+        serde_json::json!([{
+            "id": 17,
+            "type": "forgejo",
+            "events": ["push"],
+            "active": true,
+            "branch_filter": "main",
+            "created_at": "2026-11-22T00:00:00Z",
+            "updated_at": "2026-11-22T00:00:01Z",
+            "config": {
+                "url": "https://hooks.example.net/forgejo",
+                "content_type": "json",
+                "secret": "hook-secret-value",
+                "authorization_header": "Bearer config-secret-header",
+                "unknown_key": "unknown-config-value"
+            },
+            "authorization_header": "Bearer top-level-secret-header",
+            "metadata": {"token": "metadata-secret-value"},
+            "surprise": "unknown-top-level-value"
+        }])
+        .to_string()
+    }
+
+    fn webhook_forbidden_values() -> [&'static str; 8] {
+        [
+            "hook-secret-value",
+            "config-secret-header",
+            "top-level-secret-header",
+            "metadata-secret-value",
+            "unknown-config-value",
+            "unknown-top-level-value",
+            "\"config\"",
+            "authorization_header",
+        ]
+    }
+
+    #[derive(Clone)]
+    struct LogCapture(Arc<Mutex<Vec<u8>>>);
+
+    struct LogWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogWriter {
+        fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buffer);
+            Ok(buffer.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogCapture {
+        type Writer = LogWriter;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            LogWriter(Arc::clone(&self.0))
+        }
+    }
+
+    /// One process-wide capture buffer. A scoped thread-local subscriber is not
+    /// reliable here: libtest runs the other tests in parallel and earlier
+    /// callsites can permanently cache `Interest::never`, so the captured log
+    /// would depend on test order. The global default is set once and only adds
+    /// a bounded in-memory writer to the test process.
+    fn webhook_log_capture() -> Arc<Mutex<Vec<u8>>> {
+        static CAPTURE: std::sync::OnceLock<Arc<Mutex<Vec<u8>>>> = std::sync::OnceLock::new();
+        CAPTURE
+            .get_or_init(|| {
+                let buffer = Arc::new(Mutex::new(Vec::new()));
+                let subscriber = tracing_subscriber::fmt()
+                    .with_writer(LogCapture(Arc::clone(&buffer)))
+                    .with_ansi(false)
+                    .finish();
+                let _ = tracing::subscriber::set_global_default(subscriber);
+                buffer
+            })
+            .clone()
+    }
+
+    #[tokio::test]
+    async fn webhook_list_response_and_audit_log_never_expose_hook_secrets() {
+        let captured = webhook_log_capture();
+        captured.lock().unwrap().clear();
+        let (status, bytes, requests, events, audit_text) = ActionDispatcherFixture::with_scope(
+            vec![(200, "application/json", secret_bearing_webhook_fixture())],
+            8192,
+            policy::WEBHOOK_READ_SCOPE,
+        )
+        .call_arguments(
+            "list_webhooks",
+            serde_json::json!({"target": "Rawholding/example", "limit": 25}),
+            false,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let response: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let item = &response["result"]["items"][0];
+        assert_eq!(item["id"], 17);
+        assert_eq!(
+            item["resource_uri"],
+            "forgejo://repository-webhook/Rawholding/example/17"
+        );
+        assert_eq!(item["url"], "https://hooks.example.net/forgejo");
+        assert_eq!(item["content_type"], "json");
+        assert_eq!(item["events"], serde_json::json!(["push"]));
+        assert_eq!(item["active"], true);
+        assert_eq!(item["branch_filter"], "main");
+        assert!(item.get("config").is_none());
+        assert!(item.get("authorization_header").is_none());
+        assert!(item.get("metadata").is_none());
+        assert_eq!(
+            response["next_cursor"],
+            serde_json::Value::Null,
+            "a short page must not advertise another cursor"
+        );
+
+        let response_text = String::from_utf8_lossy(&bytes);
+        let audit_log = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+        // The capture is process-wide, so only the lines naming this operation
+        // are evidence for this request. Other tests never log hook configs.
+        let webhook_log = audit_log
+            .lines()
+            .filter(|line| line.contains("list_webhooks"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].decision, audit::AuditDecision::Allow);
+        assert!(
+            audit_text.contains("\"tool\":\"list_webhooks\""),
+            "the audit record is missing: {audit_text}"
+        );
+        assert!(
+            audit_text.contains("\"decision\":\"allow\""),
+            "the audit record is not an allow decision: {audit_text}"
+        );
+        assert!(
+            webhook_log.contains("mcp gateway request"),
+            "the application log was not captured: {audit_log}"
+        );
+        for forbidden in webhook_forbidden_values() {
+            assert!(
+                !response_text.contains(forbidden),
+                "{forbidden:?} leaked into the MCP response"
+            );
+            assert!(
+                !audit_text.contains(forbidden),
+                "{forbidden:?} leaked into the audit record"
+            );
+            assert!(
+                !webhook_log.contains(forbidden),
+                "{forbidden:?} leaked into the application log"
+            );
+        }
+        assert_eq!(
+            requests,
+            vec![(
+                "GET /api/v1/repos/Rawholding/example/hooks?page=1&limit=25 HTTP/1.1".to_string(),
+                true
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn webhook_read_failures_keep_the_status_and_hide_the_upstream_body() {
+        let upstream_body = serde_json::json!({
+            "message": "upstream rejected",
+            "config": {"secret": "hook-secret-value"},
+            "authorization_header": "Bearer top-level-secret-header"
+        })
+        .to_string();
+        let (status, bytes, requests, events, audit_text) = ActionDispatcherFixture::with_scope(
+            vec![(403, "application/json", upstream_body)],
+            8192,
+            policy::WEBHOOK_READ_SCOPE,
+        )
+        .call_arguments(
+            "get_webhook",
+            serde_json::json!({
+                "target": "Rawholding/example",
+                "body": {"hook_id": 17}
+            }),
+            false,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let response_text = String::from_utf8_lossy(&bytes);
+        assert!(!response_text.contains("hook-secret-value"));
+        assert!(!response_text.contains("top-level-secret-header"));
+        assert!(!audit_text.contains("hook-secret-value"));
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].decision, audit::AuditDecision::DownstreamFailure);
+        assert_eq!(
+            requests,
+            vec![(
+                "GET /api/v1/repos/Rawholding/example/hooks/17 HTTP/1.1".to_string(),
+                true
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn webhook_read_validation_failures_never_reach_forgejo() {
+        for (name, arguments) in [
+            (
+                "list_webhooks",
+                serde_json::json!({"target": "owner/repository/extra"}),
+            ),
+            (
+                "list_webhooks",
+                serde_json::json!({"target": "forgejo://admin"}),
+            ),
+            ("list_webhooks", serde_json::json!({})),
+            (
+                "get_webhook",
+                serde_json::json!({"target": "Rawholding/example"}),
+            ),
+            (
+                "get_webhook",
+                serde_json::json!({"target": "Rawholding/example", "body": {"hook_id": 0}}),
+            ),
+            (
+                "get_webhook",
+                serde_json::json!({"target": "Rawholding/example", "body": {"hook_id": -1}}),
+            ),
+            (
+                "get_webhook",
+                serde_json::json!({
+                    "target": "Rawholding/example",
+                    "body": {"hook_id": 17, "secret": "raw-secret-value"}
+                }),
+            ),
+            (
+                "list_webhooks",
+                serde_json::json!({
+                    "target": "Rawholding/example",
+                    "body": {"hook_id": 17}
+                }),
+            ),
+        ] {
+            let (status, bytes, requests, events, _audit_text) =
+                ActionDispatcherFixture::with_scope(Vec::new(), 8192, policy::WEBHOOK_READ_SCOPE)
+                    .call_arguments(name, arguments, false)
+                    .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{name}");
+            assert!(requests.is_empty(), "{name} must not call Forgejo");
+            assert_eq!(events[0].decision, audit::AuditDecision::Deny);
+            assert!(!String::from_utf8_lossy(&bytes).contains("raw-secret-value"));
+        }
     }
 
     #[test]
@@ -11532,6 +14347,7 @@ mod tests {
                 r#"{"branch":"main","sha":"abc123","staging_id":"01932f4a-7b6e-7000-8000-000000000099","content_sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","message":"update"}"#.to_string(),
             ),
             approval_id: Some(Uuid::now_v7().to_string()),
+            operation_lease: None,
             takeover_reason: None,
             dry_run: false,
             unknown_fields: Default::default(),
@@ -11548,6 +14364,7 @@ mod tests {
         ArtifactTerminalAudit::new(
             audit::AuditEvent {
                 request_id: Uuid::now_v7(),
+                timestamp_epoch_ms: audit::now_epoch_ms(),
                 issuer: TEST_ISSUER.to_string(),
                 subject: TEST_SUBJECT.to_string(),
                 oauth_client: Some("artifact-test".to_string()),
@@ -11556,12 +14373,15 @@ mod tests {
                 forgejo_login: Some("review-agent".to_string()),
                 tool: "download_action_artifact".to_string(),
                 target: Some("forgejo://action-artifact/rawholding/example/44/91".to_string()),
+                resource_uri: None,
+                url: None,
                 risk: policy::RiskClass::ReadPrivate,
                 decision: audit::AuditDecision::DownstreamFailure,
                 approval_id: None,
                 forgejo_status: Some(200),
                 duration_ms: 0,
                 response_bytes: 0,
+                details: None,
             },
             Arc::new(move |event| records.lock().unwrap().push(event.clone())),
         )
@@ -11674,23 +14494,39 @@ mod tests {
     }
 
     #[derive(Clone, Copy)]
-    enum MergeResponse {
+    pub(super) enum MergeResponse {
         Success,
         RefuseFirst,
         RefuseEmptyFirst,
         ErrorFirst,
         AlreadyMerged,
+        HoldMerge,
+        Stale,
     }
 
-    struct MergeMock {
+    pub(super) struct MergeMock {
         address: std::net::SocketAddr,
         stop: Arc<AtomicBool>,
         merge_attempts: Arc<AtomicUsize>,
         merged: Arc<AtomicBool>,
+        receipt_status_at_dispatch: Arc<Mutex<Option<String>>>,
+        hold_reached: Arc<(Mutex<bool>, Condvar)>,
+        hold_release: Arc<(Mutex<bool>, Condvar)>,
     }
 
     impl MergeMock {
-        fn spawn(response: MergeResponse) -> Self {
+        pub(super) fn spawn(response: MergeResponse) -> Self {
+            Self::spawn_inner(response, None)
+        }
+
+        pub(super) fn spawn_with_receipt_probe(
+            response: MergeResponse,
+            directory: PathBuf,
+        ) -> Self {
+            Self::spawn_inner(response, Some(directory))
+        }
+
+        fn spawn_inner(response: MergeResponse, receipt_dir: Option<PathBuf>) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             listener.set_nonblocking(true).unwrap();
             let address = listener.local_addr().unwrap();
@@ -11703,16 +14539,36 @@ mod tests {
                 MergeResponse::AlreadyMerged
             )));
             let thread_merged = Arc::clone(&merged);
+            let receipt_status_at_dispatch = Arc::new(Mutex::new(None::<String>));
+            let thread_receipt_status = Arc::clone(&receipt_status_at_dispatch);
+            let thread_receipt_dir = receipt_dir.clone();
+            let hold_reached = Arc::new((Mutex::new(false), Condvar::new()));
+            let hold_release = Arc::new((Mutex::new(false), Condvar::new()));
+            let thread_hold_reached = Arc::clone(&hold_reached);
+            let thread_hold_release = Arc::clone(&hold_release);
             std::thread::spawn(move || {
                 while !thread_stop.load(Ordering::Relaxed) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
-                            let _ = handle_merge_mock_request(
-                                &mut stream,
-                                response,
-                                &thread_merged,
-                                &thread_attempts,
-                            );
+                            let response = response;
+                            let merged = Arc::clone(&thread_merged);
+                            let attempts = Arc::clone(&thread_attempts);
+                            let receipt_dir = thread_receipt_dir.clone();
+                            let receipt_status = Arc::clone(&thread_receipt_status);
+                            let hold_reached = Arc::clone(&thread_hold_reached);
+                            let hold_release = Arc::clone(&thread_hold_release);
+                            std::thread::spawn(move || {
+                                let _ = handle_merge_mock_request(
+                                    &mut stream,
+                                    response,
+                                    &merged,
+                                    &attempts,
+                                    receipt_dir.as_deref(),
+                                    &receipt_status,
+                                    &hold_reached,
+                                    &hold_release,
+                                );
+                            });
                         }
                         Err(err) if err.kind() == ErrorKind::WouldBlock => {
                             std::thread::sleep(Duration::from_millis(5));
@@ -11726,12 +14582,62 @@ mod tests {
                 stop,
                 merge_attempts,
                 merged,
+                receipt_status_at_dispatch,
+                hold_reached,
+                hold_release,
             }
+        }
+
+        /// Read the durable receipt status from the store at the moment the
+        /// upstream merge request arrives, proving the intent was persisted
+        /// before dispatch.
+        pub(super) fn observed_receipt_status(&self) -> Option<String> {
+            self.receipt_status_at_dispatch.lock().unwrap().clone()
+        }
+
+        pub(super) fn merge_attempts(&self) -> usize {
+            self.merge_attempts.load(Ordering::SeqCst)
+        }
+
+        pub(super) fn address(&self) -> std::net::SocketAddr {
+            self.address
+        }
+
+        pub(super) fn is_merged(&self) -> bool {
+            self.merged.load(Ordering::SeqCst)
+        }
+
+        /// Block until the held upstream merge request has arrived.
+        pub(super) fn wait_for_hold(&self, timeout: Duration) -> bool {
+            let (lock, condition) = &*self.hold_reached;
+            let mut reached = lock.lock().unwrap();
+            let deadline = std::time::Instant::now() + timeout;
+            while !*reached {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    return false;
+                }
+                let (next, timed_out) = condition
+                    .wait_timeout(reached, deadline.saturating_duration_since(now))
+                    .unwrap();
+                reached = next;
+                if timed_out.timed_out() && !*reached {
+                    return false;
+                }
+            }
+            true
+        }
+
+        /// Let the retained upstream operation complete.
+        pub(super) fn release_hold(&self) {
+            let (lock, condition) = &*self.hold_release;
+            *lock.lock().unwrap() = true;
+            condition.notify_all();
         }
 
         /// Model the PR being merged by another identity while this gateway
         /// still holds a live reservation.
-        fn mark_merged_by_another_party(&self) {
+        pub(super) fn mark_merged_by_another_party(&self) {
             self.merged.store(true, Ordering::SeqCst);
         }
     }
@@ -11742,14 +14648,32 @@ mod tests {
         }
     }
 
-    const MOCK_REPOSITORY: &str = "/api/v1/repos/Rawholding/example";
-    const MOCK_HEAD_SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    pub(super) const MOCK_REPOSITORY: &str = "/api/v1/repos/Rawholding/example";
+    pub(super) const MOCK_HEAD_SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
+    fn read_only_receipt_status(directory: &std::path::Path) -> Option<String> {
+        let entry = std::fs::read_dir(directory).ok()?.flatten().find(|entry| {
+            entry
+                .path()
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| extension == "json")
+        })?;
+        let bytes = std::fs::read(entry.path()).ok()?;
+        let record: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        record["status"].as_str().map(str::to_string)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn handle_merge_mock_request(
         stream: &mut std::net::TcpStream,
         response: MergeResponse,
         merged: &AtomicBool,
         merge_attempts: &AtomicUsize,
+        receipt_dir: Option<&std::path::Path>,
+        receipt_status: &Mutex<Option<String>>,
+        hold_reached: &(Mutex<bool>, Condvar),
+        hold_release: &(Mutex<bool>, Condvar),
     ) -> std::io::Result<()> {
         let mut reader = BufReader::new(stream.try_clone()?);
         let mut request_line = String::new();
@@ -11777,7 +14701,22 @@ mod tests {
             .split('?')
             .next()
             .unwrap_or_default();
-        let (status, body) = merge_mock_response(method, path, response, merged, merge_attempts);
+        if method == "POST"
+            && path.ends_with("/merge")
+            && let Some(directory) = receipt_dir
+            && let Some(status) = read_only_receipt_status(directory)
+        {
+            *receipt_status.lock().unwrap() = Some(status);
+        }
+        let (status, body) = merge_mock_response(
+            method,
+            path,
+            response,
+            merged,
+            merge_attempts,
+            hold_reached,
+            hold_release,
+        );
         write!(
             stream,
             "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -11786,12 +14725,15 @@ mod tests {
         stream.flush()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn merge_mock_response(
         method: &str,
         path: &str,
         response: MergeResponse,
         merged: &AtomicBool,
         merge_attempts: &AtomicUsize,
+        hold_reached: &(Mutex<bool>, Condvar),
+        hold_release: &(Mutex<bool>, Condvar),
     ) -> (&'static str, String) {
         let pull_path = format!("{MOCK_REPOSITORY}/pulls/7");
         if method == "GET" && path == pull_path {
@@ -11836,16 +14778,28 @@ mod tests {
             );
         }
         if method == "GET" && path == format!("{pull_path}/commits") {
-            return (
-                "200 OK",
-                serde_json::json!([{"sha": MOCK_HEAD_SHA}]).to_string(),
-            );
+            let commits = if matches!(response, MergeResponse::Stale) {
+                serde_json::json!([])
+            } else {
+                serde_json::json!([{"sha": MOCK_HEAD_SHA}])
+            };
+            return ("200 OK", commits.to_string());
         }
         if method == "GET" && path == format!("{pull_path}/files") {
             return ("200 OK", "[]".to_string());
         }
         if method == "POST" && path == format!("{pull_path}/merge") {
             let attempt = merge_attempts.fetch_add(1, Ordering::SeqCst);
+            if matches!(response, MergeResponse::HoldMerge) {
+                *(hold_reached.0.lock().unwrap()) = true;
+                hold_reached.1.notify_all();
+                let (lock, condition) = hold_release;
+                let mut released = lock.lock().unwrap();
+                while !*released {
+                    released = condition.wait(released).unwrap();
+                }
+                drop(released);
+            }
             match response {
                 MergeResponse::RefuseFirst if attempt == 0 => {
                     return (
@@ -11873,7 +14827,10 @@ mod tests {
         ("404 Not Found", "{}".to_string())
     }
 
-    fn merge_regression_state(mock: &MergeMock, approval_path: &std::path::Path) -> AppState {
+    pub(super) fn merge_regression_state(
+        mock: &MergeMock,
+        approval_path: &std::path::Path,
+    ) -> AppState {
         let boundary = RecordingForgejoBoundary::bind();
         let mut state = review_test_state(&boundary);
         state.forgejo = Some(
@@ -11888,7 +14845,7 @@ mod tests {
         state
     }
 
-    fn latest_approval_status(path: &std::path::Path) -> String {
+    pub(super) fn latest_approval_status(path: &std::path::Path) -> String {
         let content = std::fs::read_to_string(path).unwrap();
         let last = content
             .lines()
@@ -11898,7 +14855,7 @@ mod tests {
         record["status"].as_str().unwrap().to_string()
     }
 
-    async fn issue_merge_approval(state: AppState, body: &str) -> String {
+    pub(super) async fn issue_merge_approval(state: AppState, body: &str) -> String {
         let approver = Principal {
             issuer: TEST_ISSUER.to_string(),
             subject: TEST_SUBJECT.to_string(),
@@ -11917,6 +14874,7 @@ mod tests {
             commit_id: None,
             body: Some(body.to_string()),
             approval_id: None,
+            operation_lease: None,
             takeover_reason: None,
             dry_run: false,
             unknown_fields: Default::default(),
@@ -11934,7 +14892,7 @@ mod tests {
             .to_string()
     }
 
-    async fn execute_merge_with_approval(
+    pub(super) async fn execute_merge_with_approval(
         state: AppState,
         approval_id: &str,
         body: &str,
@@ -11957,6 +14915,7 @@ mod tests {
             commit_id: None,
             body: Some(body.to_string()),
             approval_id: Some(approval_id.to_string()),
+            operation_lease: None,
             takeover_reason: None,
             dry_run: false,
             unknown_fields: Default::default(),
@@ -11996,6 +14955,7 @@ mod tests {
             commit_id: None,
             body: Some(body.to_string()),
             approval_id: None,
+            operation_lease: None,
             takeover_reason: takeover_reason.map(str::to_string),
             dry_run: false,
             unknown_fields: Default::default(),
@@ -12197,6 +15157,36 @@ mod tests {
             "{replay}"
         );
         assert_eq!(mock.merge_attempts.load(Ordering::SeqCst), 2);
+        let _ = std::fs::remove_file(&approval_path);
+    }
+
+    /// Without the reservation flag `create_approval` keeps the pre-reservation
+    /// flow: every request mints a legacy record that declares no reservation,
+    /// so a duplicate confirmation yields two independently usable records. The
+    /// consume path used to require the presented record to be the newest one
+    /// and refused the earlier record as "expired or was taken over", which made
+    /// a duplicate mint wedge every later merge that presented it.
+    #[tokio::test]
+    async fn flag_off_merge_accepts_an_older_duplicate_approval_record() {
+        let mock = MergeMock::spawn(MergeResponse::Success);
+        let approval_path =
+            std::env::temp_dir().join(format!("merge-flag-off-{}.jsonl", Uuid::now_v7()));
+        let state = merge_regression_state(&mock, &approval_path);
+        assert!(!state.require_merge_reservation);
+        let body = format!(r#"{{"head_commit_id":"{MOCK_HEAD_SHA}","method":"merge"}}"#);
+
+        let earlier = issue_merge_approval(state.clone(), &body).await;
+        // A distinct creation second makes the later record strictly newest, so
+        // the earlier record is the one the reservation check used to refuse.
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        let later = issue_merge_approval(state.clone(), &body).await;
+        assert_ne!(earlier, later);
+
+        let (status, merged) = execute_merge_with_approval(state.clone(), &earlier, &body).await;
+        assert_eq!(status, StatusCode::OK, "{merged}");
+        assert_eq!(merged["result"]["approval"]["approval_id"], earlier);
+        assert_eq!(mock.merge_attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(latest_approval_status(&approval_path), "consumed");
         let _ = std::fs::remove_file(&approval_path);
     }
 

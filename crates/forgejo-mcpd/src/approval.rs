@@ -522,16 +522,50 @@ impl ApprovalStore {
     /// Atomically claim a validated record for one dispatched operation. A
     /// concurrent executor cannot claim it, and an unresolved attempt can be
     /// claimed for exactly one retry with the same bound payload.
+    ///
+    /// A `merge_pull_request` record must still hold the pull request's single
+    /// reservation. Use [`Self::begin_attempt_without_merge_reservation`] when
+    /// the gateway runs without `FORGEJO_MCPD_REQUIRE_MERGE_RESERVATION`, where
+    /// `create_approval` mints legacy records that declare no reservation.
     pub fn begin_attempt(
         &self,
         request: &McpProbeRequest,
         principal: &Principal,
         mapping: &PrincipalMapping,
     ) -> Result<ApprovalValidation, ApprovalError> {
+        self.begin_attempt_inner(request, principal, mapping, true)
+    }
+
+    /// Claim a validated record without requiring it to be the pull request's
+    /// current merge reservation.
+    ///
+    /// Without `FORGEJO_MCPD_REQUIRE_MERGE_RESERVATION` the create path keeps
+    /// the pre-reservation approval flow: every `create_approval` mints a legacy
+    /// record with no reservation, so minting the same approval twice yields two
+    /// independently usable records. The consume path must accept either one;
+    /// enforcing the reservation here would let a duplicate confirmation
+    /// silently supersede the earlier record and refuse every later merge that
+    /// presents it, which is the create/consume asymmetry this method closes.
+    pub fn begin_attempt_without_merge_reservation(
+        &self,
+        request: &McpProbeRequest,
+        principal: &Principal,
+        mapping: &PrincipalMapping,
+    ) -> Result<ApprovalValidation, ApprovalError> {
+        self.begin_attempt_inner(request, principal, mapping, false)
+    }
+
+    fn begin_attempt_inner(
+        &self,
+        request: &McpProbeRequest,
+        principal: &Principal,
+        mapping: &PrincipalMapping,
+        require_merge_reservation: bool,
+    ) -> Result<ApprovalValidation, ApprovalError> {
         let _process_guard = self.consumer_guard()?;
         let _file_guard = self.lock_consumption()?;
         let mut record = self.validated_record(request, principal, mapping)?;
-        if record.operation == "merge_pull_request" {
+        if require_merge_reservation && record.operation == "merge_pull_request" {
             // A merge may only proceed while this exact record still holds the
             // pull request's single reservation. A takeover revokes the old
             // record, and this check names the loss instead of letting an
@@ -827,18 +861,27 @@ fn bounded(value: &str, limit: usize) -> String {
 }
 
 pub fn request_body_hash(request: &McpProbeRequest) -> String {
-    let value = serde_json::to_vec(&BodyFingerprint {
-        body: canonical_approval_body(request.body.as_deref()),
-    })
-    .expect("body fingerprint serialization should not fail");
+    let body = canonical_approval_body(request);
+    let value = serde_json::to_vec(&BodyFingerprint { body: &body })
+        .expect("body fingerprint serialization should not fail");
     let digest = Sha256::digest(value);
     hex_lower(&digest)
 }
 
-fn canonical_approval_body(body: Option<&str>) -> &str {
-    match body {
-        None | Some("") => "{}",
-        Some(body) => body,
+/// The body text bound into an approval.
+///
+/// The reviewed webhook writes bind their *normalized* payload: required and
+/// defaulted values are present even when the caller omitted them, `events`
+/// are sorted, and JSON key order or whitespace does not change the hash. Every
+/// other operation keeps the byte-exact body, where an omitted or empty body is
+/// the canonical empty JSON object `{}`.
+fn canonical_approval_body(request: &McpProbeRequest) -> String {
+    if let Some(canonical) = crate::webhook_write::canonical_approval_body(request) {
+        return canonical;
+    }
+    match request.body.as_deref() {
+        None | Some("") => "{}".to_string(),
+        Some(body) => body.to_string(),
     }
 }
 
@@ -878,6 +921,7 @@ mod tests {
             commit_id: None,
             body: Some("ship it".to_string()),
             approval_id: None,
+            operation_lease: None,
             takeover_reason: None,
             dry_run: false,
             unknown_fields: Default::default(),
@@ -891,6 +935,44 @@ mod tests {
             oauth_client: Some("agent".to_string()),
             scopes: BTreeSet::new(),
             preferred_username: Some("agent".to_string()),
+        }
+    }
+
+    #[test]
+    fn collaborator_approval_binds_repository_username_permission_and_other_principal() {
+        let path =
+            std::env::temp_dir().join(format!("approval-collaborator-{}.jsonl", Uuid::now_v7()));
+        let store = ApprovalStore::new(path.clone(), 60);
+        let mut command = request("grant_repository_collaborator_access");
+        command.target = Some("example/repo".into());
+        command.body = Some(r#"{"username":"worker","permission":"read"}"#.into());
+        let approver = principal("approver");
+        let executor = principal("executor");
+        let am = mapping("approver");
+        let em = mapping("executor");
+        let grant = store
+            .create(&command.operation, &command, &approver, &am)
+            .unwrap();
+        command.approval_id = Some(grant.approval_id.to_string());
+        assert!(store.validate(&command, &approver, &am).is_err());
+        let valid = command.clone();
+        for body in [
+            r#"{"username":"other","permission":"read"}"#,
+            r#"{"username":"worker","permission":"write"}"#,
+        ] {
+            command.body = Some(body.into());
+            assert!(store.validate(&command, &executor, &em).is_err());
+        }
+        command = valid.clone();
+        command.target = Some("example/other".into());
+        assert!(store.validate(&command, &executor, &em).is_err());
+        store.consume(&valid, &executor, &em).unwrap();
+        assert!(store.consume(&valid, &executor, &em).is_err());
+        std::fs::remove_file(&path).unwrap();
+        let mut lock = path.as_os_str().to_os_string();
+        lock.push(".lock");
+        if std::path::Path::new(&lock).exists() {
+            std::fs::remove_file(lock).unwrap();
         }
     }
 
@@ -912,7 +994,11 @@ mod tests {
         let executor = principal("executor-subject");
         let executor_mapping = mapping("executor-agent");
         let body = serde_json::json!({"required_approvals":1,"enable_status_check":true,
-            "status_check_contexts":["ci / gates (push)"],"apply_to_admins":true,"create_if_missing":true});
+            "status_check_contexts":["ci / gates (push)"],"apply_to_admins":true,
+            "enable_push":true,"enable_push_whitelist":true,"push_whitelist_usernames":[],
+            "enable_merge_whitelist":true,"merge_whitelist_usernames":["punch-ceo-agent"],
+            "dismiss_stale_approvals":true,"block_on_rejected_reviews":true,
+            "create_if_missing":true});
         let mut operation = request("update_branch_protection");
         operation.target = Some("example/repo@main".to_string());
         operation.body = Some(body.to_string());
@@ -933,6 +1019,16 @@ mod tests {
                 serde_json::json!(["another check"]),
             ),
             ("apply_to_admins", serde_json::json!(false)),
+            ("enable_push", serde_json::json!(false)),
+            ("enable_push_whitelist", serde_json::json!(false)),
+            ("push_whitelist_usernames", serde_json::json!(["sa1"])),
+            ("enable_merge_whitelist", serde_json::json!(false)),
+            (
+                "merge_whitelist_usernames",
+                serde_json::json!(["somebody-else"]),
+            ),
+            ("dismiss_stale_approvals", serde_json::json!(false)),
+            ("block_on_rejected_reviews", serde_json::json!(false)),
             ("create_if_missing", serde_json::json!(false)),
         ] {
             let mut changed = body.clone();
@@ -996,6 +1092,7 @@ mod tests {
                 r#"{"branch":"fix/pr5","sha":"17ed8217bd16637f20f62d82223acc58ce30858d","content_sha256":"43d172d808ab82ec24ed10f2fe90d0f329284664020a02a05c48392c0c2fa107","staging_id":"01932f4a-7b6e-7000-8000-000000000001","message":"update uv.lock"}"#.to_string(),
             ),
             approval_id: None,
+            operation_lease: None,
             takeover_reason: None,
             dry_run: false,
             unknown_fields: Default::default(),
@@ -1143,6 +1240,7 @@ mod tests {
                 r#"{"branch":"fix/pr5","sha":"17ed8217bd16637f20f62d82223acc58ce30858d","message":"bulk update","files":[{"operation":"update","path":"uv.lock","sha":"blob123","staging_id":"01932f4a-7b6e-7000-8000-000000000001","content_sha256":"43d172d808ab82ec24ed10f2fe90d0f329284664020a02a05c48392c0c2fa107"}]}"#.to_string(),
             ),
             approval_id: None,
+            operation_lease: None,
             takeover_reason: None,
             dry_run: false,
             unknown_fields: Default::default(),
@@ -1192,6 +1290,7 @@ mod tests {
                 r#"{"branch":"main","sha":"17ed8217bd16637f20f62d82223acc58ce30858d","message":"bulk update","files":[{"operation":"delete","path":"old.txt","sha":"blob123"}]}"#.to_string(),
             ),
             approval_id: None,
+            operation_lease: None,
             takeover_reason: None,
             dry_run: false,
             unknown_fields: Default::default(),
@@ -1589,6 +1688,7 @@ mod merge_reservation_tests {
             commit_id: None,
             body: Some(format!(r#"{{"head_commit_id":"{head}"}}"#)),
             approval_id: None,
+            operation_lease: None,
             takeover_reason: None,
             dry_run: false,
             unknown_fields: Default::default(),

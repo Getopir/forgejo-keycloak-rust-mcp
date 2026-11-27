@@ -6,19 +6,96 @@
 import argparse
 import hashlib
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import shlex
+import shutil
+import subprocess
+import sys
 import tempfile
 import tarfile
 
-from prepare import patch_sources, prepare
+from prepare import patch_sources
+
+
+def copied_adapter_inputs(dockerfile: str) -> list[str]:
+    """Read explicit flat adapter COPY sources from the first Docker build stage."""
+    sources = []
+    stages = 0
+    for line in dockerfile.splitlines():
+        words = shlex.split(line, comments=True)
+        if not words:
+            continue
+        if words[0].upper() == "FROM":
+            stages += 1
+            if stages > 1:
+                break
+        if words[0].upper() != "COPY":
+            continue
+        if len(words) < 3 or words[-1] != "/adapter/":
+            raise ValueError("adapter packaging fixture requires explicit COPY to /adapter/")
+        for name in words[1:-1]:
+            path = PurePosixPath(name)
+            if path.name != name or name in {".", ".."} or any(c in name for c in "*?[]"):
+                raise ValueError("adapter packaging fixture requires flat named COPY inputs")
+            if name in sources:
+                raise ValueError("duplicate adapter COPY source")
+            sources.append(name)
+    return sources
+
+
+def packaged_prepare(archive: Path, workspace: Path, dockerfile: str) -> tuple[subprocess.CompletedProcess, Path]:
+    """Stage only declared Docker inputs and execute their actual preparation CLI."""
+    adapter = workspace / "adapter"
+    adapter.mkdir(parents=True)
+    lock = json.loads(Path(__file__).with_name("source.lock.json").read_text())
+    archive_name = f"forgejo-v{lock['version']}.tar.gz"
+    sources = copied_adapter_inputs(dockerfile)
+    if archive_name not in sources:
+        raise ValueError("Docker COPY does not supply the pinned source archive")
+    for name in sources:
+        source = archive if name == archive_name else Path(__file__).with_name(name)
+        shutil.copyfile(source, adapter / name)
+    destination = workspace / "source"
+    result = subprocess.run(
+        [sys.executable, "-B", str(adapter / "prepare.py"), "--archive", str(adapter / archive_name),
+         "--destination", str(destination)],
+        cwd=workspace, capture_output=True, text=True, timeout=180,
+    )
+    return result, destination
+
+
+def verify_docker_packaging(archive: Path, workspace: Path) -> dict:
+    """Require full CLI preparation from COPY inputs and reject the missing-test predecessor."""
+    dockerfile = Path(__file__).with_name("Dockerfile").read_text()
+    fixture = "cleanup_artifact_retention_test.go"
+    legacy = dockerfile.replace(f" {fixture}", "", 1)
+    if legacy == dockerfile:
+        raise RuntimeError("Docker adapter inputs omit the artifact retention regression test")
+    negative, _ = packaged_prepare(archive, workspace / "missing-input", legacy)
+    if negative.returncode == 0 or "FileNotFoundError" not in negative.stderr or fixture not in negative.stderr:
+        raise RuntimeError("missing Docker COPY input did not fail actual prepare CLI with FileNotFoundError")
+    positive, destination = packaged_prepare(archive, workspace / "complete-inputs", dockerfile)
+    if positive.returncode != 0:
+        raise RuntimeError("actual prepare CLI failed with the declared Docker COPY inputs")
+    copied = destination / "forgejo/services/actions" / fixture
+    if copied.read_bytes() != Path(__file__).with_name(fixture).read_bytes():
+        raise RuntimeError("prepared artifact retention regression fixture differs from its Docker input")
+    receipt = json.loads(positive.stdout)
+    receipt["docker_packaging"] = {
+        "copied_inputs": copied_adapter_inputs(dockerfile),
+        "complete_prepare_cli_exit": positive.returncode,
+        "missing_input": fixture,
+        "missing_input_cli_exit": negative.returncode,
+        "missing_input_error": "FileNotFoundError",
+    }
+    return receipt
 
 
 def verify(archive: Path) -> dict:
     """Prepare approved source and verify rejection precedes any source writes."""
     lock = json.loads(Path(__file__).with_name("source.lock.json").read_text())
     with tempfile.TemporaryDirectory(prefix="forgejo-cas-source-") as directory:
-        destination = Path(directory) / "prepared"
-        receipt = prepare(archive, destination, lock)
+        receipt = verify_docker_packaging(archive, Path(directory) / "docker-packaging")
         unreviewed = Path(directory) / "unreviewed"
         unreviewed.mkdir()
         with tarfile.open(archive) as source:

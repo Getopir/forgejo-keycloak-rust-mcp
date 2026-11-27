@@ -27,6 +27,10 @@ pub use action_rerun::{
     ActionJobRerunRequest, ActionRerunError, ActionRerunOutcome, ActionRerunRequest,
 };
 
+#[path = "collaborator_access.rs"]
+mod collaborator_access;
+pub use collaborator_access::GrantRepositoryCollaboratorAccessOptions;
+
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 pub const REQUIRED_FORGEJO_VERSION: &str = "16.0.0";
@@ -42,6 +46,8 @@ pub struct ForgejoClient {
     commit_source_limit: usize,
     request_timeout: Duration,
     rerun_gates: std::sync::Arc<action_rerun::ActionRerunGates>,
+    collaborator_gate: std::sync::Arc<tokio::sync::Mutex<()>>,
+    collaborator_http: reqwest::Client,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -390,8 +396,39 @@ pub struct UpdateBranchProtectionOptions {
     pub status_check_contexts: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub apply_to_admins: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_push: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_push_whitelist: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub push_whitelist_usernames: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_merge_whitelist: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_whitelist_usernames: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dismiss_stale_approvals: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_on_rejected_reviews: Option<bool>,
     #[serde(default, skip_serializing)]
     pub create_if_missing: bool,
+}
+
+/// The protection fields this gateway reads back and compares. Unrelated
+/// Forgejo protection fields are never part of the managed set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BranchProtectionSettings {
+    pub required_approvals: i64,
+    pub enable_status_check: bool,
+    pub status_check_contexts: Vec<String>,
+    pub apply_to_admins: bool,
+    pub enable_push: bool,
+    pub enable_push_whitelist: bool,
+    pub push_whitelist_usernames: Vec<String>,
+    pub enable_merge_whitelist: bool,
+    pub merge_whitelist_usernames: Vec<String>,
+    pub dismiss_stale_approvals: bool,
+    pub block_on_rejected_reviews: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -406,6 +443,38 @@ struct ForgejoBranchProtection {
     status_check_contexts: Vec<String>,
     #[serde(default)]
     apply_to_admins: bool,
+    #[serde(default)]
+    enable_push: bool,
+    #[serde(default)]
+    enable_push_whitelist: bool,
+    #[serde(default)]
+    push_whitelist_usernames: Vec<String>,
+    #[serde(default)]
+    enable_merge_whitelist: bool,
+    #[serde(default)]
+    merge_whitelist_usernames: Vec<String>,
+    #[serde(default)]
+    dismiss_stale_approvals: bool,
+    #[serde(default)]
+    block_on_rejected_reviews: bool,
+}
+
+impl ForgejoBranchProtection {
+    fn settings(&self) -> BranchProtectionSettings {
+        BranchProtectionSettings {
+            required_approvals: self.required_approvals,
+            enable_status_check: self.enable_status_check,
+            status_check_contexts: self.status_check_contexts.clone(),
+            apply_to_admins: self.apply_to_admins,
+            enable_push: self.enable_push,
+            enable_push_whitelist: self.enable_push_whitelist,
+            push_whitelist_usernames: self.push_whitelist_usernames.clone(),
+            enable_merge_whitelist: self.enable_merge_whitelist,
+            merge_whitelist_usernames: self.merge_whitelist_usernames.clone(),
+            dismiss_stale_approvals: self.dismiss_stale_approvals,
+            block_on_rejected_reviews: self.block_on_rejected_reviews,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -418,6 +487,36 @@ pub struct BranchProtectionSummary {
     pub enable_status_check: bool,
     pub required_contexts: Vec<String>,
     pub apply_to_admins: bool,
+    pub enable_push: bool,
+    pub enable_push_whitelist: bool,
+    pub push_whitelist_usernames: Vec<String>,
+    pub enable_merge_whitelist: bool,
+    pub merge_whitelist_usernames: Vec<String>,
+    pub dismiss_stale_approvals: bool,
+    pub block_on_rejected_reviews: bool,
+}
+
+/// One changed managed field, with the value observed before and after the
+/// governed write. List values are compared as sets; the displayed order is the
+/// order Forgejo returned.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BranchProtectionFieldChange {
+    pub field: &'static str,
+    pub before: serde_json::Value,
+    pub after: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BranchProtectionChange {
+    pub before: Option<BranchProtectionSettings>,
+    pub after: BranchProtectionSettings,
+    pub changes: Vec<BranchProtectionFieldChange>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BranchProtectionUpdate {
+    pub protection: BranchProtectionSummary,
+    pub change: BranchProtectionChange,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1152,6 +1251,290 @@ impl RunnerScopeTarget {
     }
 }
 
+/// One reviewed webhook read scope. The repository form needs `owner/repo`;
+/// the organization form is a bare name. There is deliberately no admin form:
+/// user and site-admin hooks stay outside the reviewed surface.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WebhookTarget {
+    Repository(RepositoryTarget),
+    Organization(String),
+}
+
+impl WebhookTarget {
+    pub fn parse(value: &str) -> Result<Self, ForgejoError> {
+        let value = value.trim();
+        if value.is_empty() {
+            return Err(ForgejoError::InvalidWebhookTarget);
+        }
+        if let Some(organization) = value.strip_prefix("forgejo://organization/") {
+            return Self::organization(organization);
+        }
+        if let Some(repository) = value.strip_prefix("forgejo://repository/") {
+            return RepositoryTarget::parse(repository)
+                .map(Self::Repository)
+                .map_err(|_| ForgejoError::InvalidWebhookTarget);
+        }
+        // A different forgejo:// kind, and every other scheme, is an unknown
+        // target kind rather than a repository or organization name.
+        if value.contains("://") {
+            return Err(ForgejoError::InvalidWebhookTarget);
+        }
+        if value.contains('/') {
+            return RepositoryTarget::parse(value)
+                .map(Self::Repository)
+                .map_err(|_| ForgejoError::InvalidWebhookTarget);
+        }
+        // A bare target is always an organization and never a repository.
+        Self::organization(value)
+    }
+
+    fn organization(value: &str) -> Result<Self, ForgejoError> {
+        let organization = value.trim().trim_end_matches('/');
+        if !valid_repository_segment(organization) {
+            return Err(ForgejoError::InvalidWebhookTarget);
+        }
+        Ok(Self::Organization(organization.to_string()))
+    }
+
+    fn hooks_path(&self) -> String {
+        match self {
+            Self::Repository(target) => {
+                format!("/repos/{}/{}/hooks", target.owner, target.repo)
+            }
+            Self::Organization(organization) => {
+                format!("/orgs/{}/hooks", percent_encode_path_segment(organization))
+            }
+        }
+    }
+
+    fn hook_path(&self, hook_id: u64) -> String {
+        format!("{}/{hook_id}", self.hooks_path())
+    }
+
+    /// Case-folded identity for rate-limit and reservation keys. Forgejo
+    /// resolves repository owner and name case-insensitively, so every
+    /// accepted spelling of one target must share one bucket.
+    pub fn canonical_identity(&self) -> String {
+        match self {
+            Self::Repository(target) => format!(
+                "forgejo://repository/{}/{}",
+                target.owner.to_ascii_lowercase(),
+                target.repo.to_ascii_lowercase()
+            ),
+            Self::Organization(organization) => {
+                format!(
+                    "forgejo://organization/{}",
+                    organization.to_ascii_lowercase()
+                )
+            }
+        }
+    }
+
+    /// Stable audit target for the canonical parsed target, independent of the
+    /// spelling the caller used.
+    pub fn audit_uri(&self) -> String {
+        match self {
+            Self::Repository(target) => {
+                format!("forgejo://repository/{}/{}", target.owner, target.repo)
+            }
+            Self::Organization(organization) => {
+                format!("forgejo://organization/{organization}")
+            }
+        }
+    }
+
+    pub fn repository(&self) -> Option<&RepositoryTarget> {
+        match self {
+            Self::Repository(target) => Some(target),
+            Self::Organization(_) => None,
+        }
+    }
+
+    pub fn hook_resource_uri(&self, hook_id: u64) -> String {
+        match self {
+            Self::Repository(target) => format!(
+                "forgejo://repository-webhook/{}/{}/{hook_id}",
+                target.owner, target.repo
+            ),
+            Self::Organization(organization) => {
+                format!("forgejo://organization-webhook/{organization}/{hook_id}")
+            }
+        }
+    }
+}
+
+/// The closed webhook output allowlist. This is both the deserialization and
+/// serialization shape: `config.secret`, `config.authorization_header`,
+/// `authorization_header`, `metadata`, and every unknown config key are absent
+/// from the typed document, so no response, audit record, or error path can
+/// forward them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WebhookSummary {
+    pub resource_uri: String,
+    pub id: u64,
+    pub r#type: String,
+    pub url: Option<String>,
+    pub content_type: Option<String>,
+    pub events: Vec<String>,
+    pub active: bool,
+    pub branch_filter: Option<String>,
+    pub created_at: Option<String>,
+    pub updated_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct ForgejoHookConfig {
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    content_type: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct ForgejoHook {
+    #[serde(default)]
+    id: i64,
+    #[serde(default, rename = "type")]
+    hook_type: String,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    content_type: Option<String>,
+    #[serde(default)]
+    events: Vec<String>,
+    #[serde(default)]
+    active: bool,
+    #[serde(default)]
+    branch_filter: String,
+    #[serde(default)]
+    created_at: Option<String>,
+    #[serde(default)]
+    updated_at: Option<String>,
+    #[serde(default)]
+    config: Option<ForgejoHookConfig>,
+}
+
+impl WebhookSummary {
+    fn from_forgejo(hook: ForgejoHook, target: &WebhookTarget) -> Result<Self, ForgejoError> {
+        let hook_id = u64::try_from(hook.id)
+            .ok()
+            .filter(|hook_id| *hook_id > 0)
+            .ok_or_else(|| {
+                ForgejoError::Request("Forgejo returned a hook without a positive id".to_string())
+            })?;
+        let config = hook.config.unwrap_or_default();
+        Ok(Self {
+            resource_uri: target.hook_resource_uri(hook_id),
+            id: hook_id,
+            r#type: hook.hook_type,
+            url: non_empty(hook.url).or_else(|| non_empty(config.url)),
+            content_type: non_empty(hook.content_type).or_else(|| non_empty(config.content_type)),
+            events: hook.events,
+            active: hook.active,
+            branch_filter: non_empty(Some(hook.branch_filter)),
+            created_at: non_empty(hook.created_at),
+            updated_at: non_empty(hook.updated_at),
+        })
+    }
+}
+
+/// A get_webhook body. This shape has no free-form or value-like field: the
+/// only accepted key is a positive integer id.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebhookHookOptions {
+    pub hook_id: u64,
+}
+
+impl WebhookHookOptions {
+    pub fn from_body(body: Option<&str>) -> Result<Self, ForgejoError> {
+        let Some(body) = body.map(str::trim).filter(|body| !body.is_empty()) else {
+            return Err(ForgejoError::InvalidWebhookOptions);
+        };
+        let options: Self =
+            serde_json::from_str(body).map_err(|_| ForgejoError::InvalidWebhookOptions)?;
+        if options.hook_id == 0 {
+            return Err(ForgejoError::InvalidWebhookOptions);
+        }
+        Ok(options)
+    }
+}
+
+/// One hook document read only to preserve the authorization header the pinned
+/// Forgejo edit route would otherwise clear. The value is held for one request
+/// and never serialized into a response, audit record, error, or log.
+#[derive(Clone)]
+pub struct WebhookCurrentState {
+    pub summary: WebhookSummary,
+    authorization_header: Option<String>,
+}
+
+impl WebhookCurrentState {
+    pub fn authorization_header(&self) -> Option<&str> {
+        self.authorization_header.as_deref()
+    }
+}
+
+/// A pre-read hook document: the redacted summary plus the one secret-bearing
+/// field an update must resend. Nothing else from the upstream document is
+/// retained.
+#[derive(Debug, Clone, Default, Deserialize)]
+struct ForgejoHookEditState {
+    #[serde(default)]
+    authorization_header: Option<String>,
+    #[serde(flatten)]
+    hook: ForgejoHook,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct ForgejoCreatedHook {
+    #[serde(default)]
+    id: i64,
+}
+
+/// The reviewed create body. The secret and authorization header are resolved
+/// from references immediately before execution and are never serialized into
+/// an MCP response.
+#[derive(Serialize)]
+pub struct CreateWebhookRequest<'a> {
+    #[serde(rename = "type")]
+    pub hook_type: &'static str,
+    pub config: CreateWebhookConfig<'a>,
+    pub events: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch_filter: Option<&'a str>,
+    pub active: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authorization_header: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+pub struct CreateWebhookConfig<'a> {
+    pub url: &'a str,
+    pub content_type: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub secret: Option<&'a str>,
+}
+
+/// The reviewed edit body. An omitted authorization header is cleared by the
+/// pinned Forgejo PATCH route, so an update that means to preserve it must
+/// resend the current value explicitly.
+#[derive(Serialize)]
+pub struct EditWebhookRequest<'a> {
+    pub config: EditWebhookConfig<'a>,
+    pub events: &'a [String],
+    pub branch_filter: &'a str,
+    pub active: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authorization_header: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+pub struct EditWebhookConfig<'a> {
+    pub url: &'a str,
+    pub content_type: &'a str,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ActionRunnerSummary {
     pub resource_uri: String,
@@ -1715,6 +2098,22 @@ pub enum ForgejoError {
     #[error("repository target must be owner/repository")]
     InvalidTarget,
     #[error(
+        "webhook target must be owner/repository, forgejo://repository/owner/repository, an organization name, or forgejo://organization/organization"
+    )]
+    InvalidWebhookTarget,
+    #[error("webhook body must be a JSON object containing only a positive hook_id")]
+    InvalidWebhookOptions,
+    #[error("Forgejo rejected the webhook read with {status}")]
+    WebhookUpstream { status: StatusCode },
+    #[error("Forgejo rejected the webhook write with {status}")]
+    WebhookMutationUpstream { status: StatusCode },
+    #[error("webhook {hook_id} was not found")]
+    WebhookNotFound { hook_id: u64 },
+    #[error(
+        "Forgejo accepted the webhook create but did not return a usable hook id; the hook may exist and requires manual verification"
+    )]
+    WebhookCreateUnconfirmed,
+    #[error(
         "numbered target must be owner/repository#number or owner/repository#pull/<number>; forgejo://issue/owner/repository/<number> and forgejo://pull/owner/repository/<number> are also accepted"
     )]
     InvalidNumberedTarget,
@@ -1858,9 +2257,13 @@ pub enum ForgejoError {
     #[error("repository update body must contain at least one supported bounded field")]
     InvalidRepositoryUpdate,
     #[error(
-        "branch protection requires approvals from 0 through 100, paired status-check settings with at most 50 unique bounded contexts, and safe explicit main creation settings"
+        "branch protection requires approvals from 0 through 100, paired status-check settings with at most 50 unique bounded contexts, paired whitelist settings with at most 50 unique bounded identities, and safe explicit main creation settings"
     )]
     InvalidBranchProtectionUpdate,
+    #[error(
+        "branch protection update would leave the enabled merge whitelist with no merge-authorized identity, locking the repository"
+    )]
+    BranchProtectionLockoutRisk,
     #[error("branch protection readback mismatch: expected {expected}, got {actual}")]
     BranchProtectionReadbackMismatch { expected: i64, actual: i64 },
     #[error("branch protection readback does not match the approved {0}")]
@@ -1969,6 +2372,10 @@ impl ForgejoClient {
     pub const MAX_BRANCH_OUTPUT_BYTES: usize = 320 * 1024;
     pub const MAX_FILE_RESPONSE_BYTES: usize = 1536 * 1024;
     pub const MAX_ASSIGNEE_RESPONSE_BYTES: usize = 256 * 1024;
+    /// Largest upstream webhook list/get document accepted. A hook document
+    /// is secret-bearing, so it is parsed whole and immediately reduced to the
+    /// allowlist instead of being streamed to a caller.
+    pub const MAX_WEBHOOK_RESPONSE_BYTES: usize = 512 * 1024;
     pub const MAX_ASSIGNEES: usize = 50;
     pub const MAX_MILESTONE_RESPONSE_BYTES: usize = 512 * 1024;
     /// Maximum rolling parse window retained while successful repository-file
@@ -1998,7 +2405,15 @@ impl ForgejoClient {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|err| ForgejoError::Request(err.to_string()))?;
+        let collaborator_http = reqwest::Client::builder()
+            .connect_timeout(connect_timeout)
+            .timeout(request_timeout)
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .build()
+            .map_err(|err| ForgejoError::Request(err.to_string()))?;
         Ok(Self {
+            collaborator_http,
             base_url: base_url.into().trim_end_matches('/').to_string(),
             http,
             artifact_http,
@@ -2008,6 +2423,7 @@ impl ForgejoClient {
             commit_source_limit: crate::content_staging::DEFAULT_COMMIT_SOURCE_BYTES,
             request_timeout,
             rerun_gates: std::sync::Arc::new(action_rerun::ActionRerunGates::default()),
+            collaborator_gate: std::sync::Arc::new(tokio::sync::Mutex::new(())),
         })
     }
 
@@ -2548,14 +2964,83 @@ impl ForgejoClient {
         ))
     }
 
+    async fn read_branch_protection(
+        &self,
+        token: &str,
+        target: &BranchTarget,
+    ) -> Result<Option<ForgejoBranchProtection>, ForgejoError> {
+        let url = format!(
+            "{}/api/v1/repos/{}/{}/branch_protections/{}",
+            self.base_url,
+            target.repository.owner,
+            target.repository.repo,
+            percent_encode_path_segment(&target.branch)
+        );
+        let response = self
+            .http
+            .get(url)
+            .header(reqwest::header::AUTHORIZATION, format!("token {token}"))
+            .send()
+            .await
+            .map_err(|err| ForgejoError::Request(err.to_string()))?;
+        let status = response.status();
+        if status == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let body = read_bounded_body(response, Self::MAX_BRANCH_RESPONSE_BYTES).await?;
+        if !status.is_success() {
+            return Err(ForgejoError::Api {
+                status,
+                body: bounded_utf8(&body, 4096),
+            });
+        }
+        let protection = serde_json::from_slice::<ForgejoBranchProtection>(&body)
+            .map_err(|err| ForgejoError::Request(err.to_string()))?;
+        Ok(Some(protection))
+    }
+
+    /// Read the current branch protection and return the diff this update would
+    /// apply. Nothing is written and no approval is consumed.
+    pub async fn preview_branch_protection(
+        &self,
+        token: &str,
+        target: &BranchTarget,
+        options: &UpdateBranchProtectionOptions,
+    ) -> Result<BranchProtectionChange, ForgejoError> {
+        options.validate()?;
+        options.validate_target(target)?;
+        let current = self.read_branch_protection(token, target).await?;
+        if current.is_none() && !options.create_if_missing {
+            return Err(ForgejoError::Api {
+                status: StatusCode::NOT_FOUND,
+                body: format!(
+                    "no branch protection rule named {} exists for {}/{}",
+                    target.branch, target.repository.owner, target.repository.repo
+                ),
+            });
+        }
+        options.change_for(current.as_ref())
+    }
+
     pub async fn update_branch_protection(
         &self,
         token: &str,
         target: &BranchTarget,
         options: &UpdateBranchProtectionOptions,
-    ) -> Result<(BranchProtectionSummary, u16), ForgejoError> {
+    ) -> Result<(BranchProtectionUpdate, u16), ForgejoError> {
         options.validate()?;
         options.validate_target(target)?;
+        let current = self.read_branch_protection(token, target).await?;
+        let proposed_change = options.change_for(current.as_ref())?;
+        if current.is_none() && !options.create_if_missing {
+            return Err(ForgejoError::Api {
+                status: StatusCode::NOT_FOUND,
+                body: format!(
+                    "no branch protection rule named {} exists for {}/{}",
+                    target.branch, target.repository.owner, target.repository.repo
+                ),
+            });
+        }
         let url = format!(
             "{}/api/v1/repos/{}/{}/branch_protections/{}",
             self.base_url,
@@ -2597,60 +3082,32 @@ impl ForgejoClient {
                 body: bounded_utf8(&body, 4096),
             });
         }
-        let protection = serde_json::from_slice::<ForgejoBranchProtection>(&body)
-            .map_err(|err| ForgejoError::Request(err.to_string()))?;
-        if protection
+        // The write response is not authoritative: read the rule back and
+        // compare the observed state with the approved proposed state.
+        let readback = self
+            .read_branch_protection(token, target)
+            .await?
+            .ok_or(ForgejoError::BranchProtectionSettingsMismatch("rule name"))?;
+        if readback
             .rule_name
             .as_deref()
-            .unwrap_or(&protection.branch_name)
+            .unwrap_or(&readback.branch_name)
             != target.branch
         {
             return Err(ForgejoError::BranchProtectionSettingsMismatch("rule name"));
         }
-        if protection.required_approvals != options.required_approvals {
-            return Err(ForgejoError::BranchProtectionReadbackMismatch {
-                expected: options.required_approvals,
-                actual: protection.required_approvals,
-            });
-        }
-        if options
-            .enable_status_check
-            .is_some_and(|expected| expected != protection.enable_status_check)
-        {
-            return Err(ForgejoError::BranchProtectionSettingsMismatch(
-                "status-check enablement",
-            ));
-        }
-        if options
-            .status_check_contexts
-            .as_ref()
-            .is_some_and(|expected| expected != &protection.status_check_contexts)
-        {
-            return Err(ForgejoError::BranchProtectionSettingsMismatch(
-                "status contexts",
-            ));
-        }
-        if options
-            .apply_to_admins
-            .is_some_and(|expected| expected != protection.apply_to_admins)
-        {
-            return Err(ForgejoError::BranchProtectionSettingsMismatch(
-                "administrator protection",
-            ));
-        }
+        verify_branch_protection_readback(&proposed_change.after, &readback)?;
+        let after = readback.settings();
+        let changes = branch_protection_changes(proposed_change.before.as_ref(), &after);
+        let change = BranchProtectionChange {
+            before: proposed_change.before,
+            after,
+            changes,
+        };
         Ok((
-            BranchProtectionSummary {
-                resource_uri: format!(
-                    "forgejo://branch-protection/{}/{}/{}",
-                    target.repository.owner, target.repository.repo, target.branch
-                ),
-                repository_uri: target.repository.resource_uri(),
-                branch: protection.branch_name,
-                rule_name: protection.rule_name,
-                required_approvals: protection.required_approvals,
-                enable_status_check: protection.enable_status_check,
-                required_contexts: protection.status_check_contexts,
-                apply_to_admins: protection.apply_to_admins,
+            BranchProtectionUpdate {
+                protection: branch_protection_summary(target, &readback),
+                change,
             },
             status.as_u16(),
         ))
@@ -4351,6 +4808,253 @@ impl ForgejoClient {
             ),
             status,
         ))
+    }
+
+    /// List one bounded page of repository or organization hooks. Each item is
+    /// rebuilt from the closed allowlist, and a failed upstream call yields no
+    /// downstream body.
+    pub async fn list_webhooks(
+        &self,
+        token: &str,
+        target: &WebhookTarget,
+        page: PageRequest,
+    ) -> Result<(Page<WebhookSummary>, u16), ForgejoError> {
+        tokio::time::timeout(self.request_timeout, async {
+            let url = format!("{}/api/v1{}", self.base_url, target.hooks_path());
+            let query = page.query();
+            let (hooks, status) = self
+                .get_webhook_json::<Vec<ForgejoHook>>(token, url, &query)
+                .await?;
+            let items = hooks
+                .into_iter()
+                .map(|hook| WebhookSummary::from_forgejo(hook, target))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok((Page::new(items, page), status))
+        })
+        .await
+        .map_err(|_| ForgejoError::Request("Forgejo webhook operation timed out".to_string()))?
+    }
+
+    /// Read one repository or organization hook by positive id.
+    pub async fn get_webhook(
+        &self,
+        token: &str,
+        target: &WebhookTarget,
+        hook_id: u64,
+    ) -> Result<(WebhookSummary, u16), ForgejoError> {
+        tokio::time::timeout(self.request_timeout, async {
+            let url = format!("{}/api/v1{}", self.base_url, target.hook_path(hook_id));
+            let (hook, status) = self
+                .get_webhook_json::<ForgejoHook>(token, url, &[])
+                .await?;
+            Ok((WebhookSummary::from_forgejo(hook, target)?, status))
+        })
+        .await
+        .map_err(|_| ForgejoError::Request("Forgejo webhook operation timed out".to_string()))?
+    }
+
+    /// Bounded webhook-document read.
+    ///
+    /// Unlike the ordinary client helpers, a non-success upstream response is
+    /// reduced to its status before the body is read, so a hook document or
+    /// upstream error text cannot reach an MCP error, an audit record, or a
+    /// log. Successful documents are size-bounded before parsing.
+    async fn get_webhook_json<T: for<'de> Deserialize<'de>>(
+        &self,
+        token: &str,
+        url: String,
+        query: &[(&'static str, String)],
+    ) -> Result<(T, u16), ForgejoError> {
+        let response = self
+            .http
+            .get(url)
+            .header(reqwest::header::AUTHORIZATION, format!("token {token}"))
+            .query(query)
+            .send()
+            .await
+            .map_err(|err| ForgejoError::Request(err.to_string()))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(ForgejoError::WebhookUpstream { status });
+        }
+        let body = read_bounded_body(response, Self::MAX_WEBHOOK_RESPONSE_BYTES).await?;
+        let value = serde_json::from_slice::<T>(&body)
+            .map_err(|err| ForgejoError::Request(err.to_string()))?;
+        Ok((value, status.as_u16()))
+    }
+
+    /// Read one hook for an update, retaining the authorization header that the
+    /// pinned PATCH route clears when it is omitted. Only the redacted summary
+    /// and that one field survive this call.
+    pub async fn webhook_current_state(
+        &self,
+        token: &str,
+        target: &WebhookTarget,
+        hook_id: u64,
+    ) -> Result<Option<(WebhookCurrentState, u16)>, ForgejoError> {
+        tokio::time::timeout(self.request_timeout, async {
+            let url = format!("{}/api/v1{}", self.base_url, target.hook_path(hook_id));
+            let response = self
+                .http
+                .get(url)
+                .header(reqwest::header::AUTHORIZATION, format!("token {token}"))
+                .send()
+                .await
+                .map_err(|err| ForgejoError::Request(err.to_string()))?;
+            let status = response.status();
+            if status == StatusCode::NOT_FOUND {
+                return Ok(None);
+            }
+            if !status.is_success() {
+                return Err(ForgejoError::WebhookUpstream { status });
+            }
+            let body = read_bounded_body(response, Self::MAX_WEBHOOK_RESPONSE_BYTES).await?;
+            let state = serde_json::from_slice::<ForgejoHookEditState>(&body)
+                .map_err(|err| ForgejoError::Request(err.to_string()))?;
+            let summary = WebhookSummary::from_forgejo(state.hook, target)?;
+            Ok(Some((
+                WebhookCurrentState {
+                    summary,
+                    authorization_header: non_empty(state.authorization_header),
+                },
+                status.as_u16(),
+            )))
+        })
+        .await
+        .map_err(|_| ForgejoError::Request("Forgejo webhook operation timed out".to_string()))?
+    }
+
+    /// Create one hook. The upstream document is bounded and reduced to the new
+    /// positive id before anything else is read; a failed or unparseable
+    /// response never carries a hook config or error body to the caller.
+    pub async fn create_webhook(
+        &self,
+        token: &str,
+        target: &WebhookTarget,
+        request: &CreateWebhookRequest<'_>,
+    ) -> Result<(u64, u16), ForgejoError> {
+        tokio::time::timeout(self.request_timeout, async {
+            let url = format!("{}/api/v1{}", self.base_url, target.hooks_path());
+            let response = self
+                .http
+                .post(url)
+                .header(reqwest::header::AUTHORIZATION, format!("token {token}"))
+                .json(request)
+                .send()
+                .await
+                .map_err(|err| ForgejoError::Request(err.to_string()))?;
+            let status = response.status();
+            let body = read_bounded_body(response, Self::MAX_WEBHOOK_RESPONSE_BYTES).await?;
+            if !status.is_success() {
+                return Err(ForgejoError::WebhookMutationUpstream { status });
+            }
+            let created = serde_json::from_slice::<ForgejoCreatedHook>(&body)
+                .map_err(|_| ForgejoError::WebhookCreateUnconfirmed)?;
+            let hook_id = u64::try_from(created.id)
+                .ok()
+                .filter(|hook_id| *hook_id > 0)
+                .ok_or(ForgejoError::WebhookCreateUnconfirmed)?;
+            Ok((hook_id, status.as_u16()))
+        })
+        .await
+        .map_err(|_| ForgejoError::Request("Forgejo webhook operation timed out".to_string()))?
+    }
+
+    /// Replace the named mutable fields of one hook.
+    pub async fn edit_webhook(
+        &self,
+        token: &str,
+        target: &WebhookTarget,
+        hook_id: u64,
+        request: &EditWebhookRequest<'_>,
+    ) -> Result<u16, ForgejoError> {
+        tokio::time::timeout(self.request_timeout, async {
+            let url = format!("{}/api/v1{}", self.base_url, target.hook_path(hook_id));
+            let response = self
+                .http
+                .patch(url)
+                .header(reqwest::header::AUTHORIZATION, format!("token {token}"))
+                .json(request)
+                .send()
+                .await
+                .map_err(|err| ForgejoError::Request(err.to_string()))?;
+            let status = response.status();
+            // Consume the body under the bound before deciding, so an error or
+            // echo of the hook config cannot reach a caller.
+            let _ = read_bounded_body(response, Self::MAX_WEBHOOK_RESPONSE_BYTES).await?;
+            if !status.is_success() {
+                return Err(ForgejoError::WebhookMutationUpstream { status });
+            }
+            Ok(status.as_u16())
+        })
+        .await
+        .map_err(|_| ForgejoError::Request("Forgejo webhook operation timed out".to_string()))?
+    }
+
+    /// Delete one hook. A 404 is an explicit absence result, not a generic
+    /// upstream failure, because the reviewed contract reports it as
+    /// `already_absent`.
+    pub async fn delete_webhook(
+        &self,
+        token: &str,
+        target: &WebhookTarget,
+        hook_id: u64,
+    ) -> Result<u16, ForgejoError> {
+        tokio::time::timeout(self.request_timeout, async {
+            let url = format!("{}/api/v1{}", self.base_url, target.hook_path(hook_id));
+            let response = self
+                .http
+                .delete(url)
+                .header(reqwest::header::AUTHORIZATION, format!("token {token}"))
+                .send()
+                .await
+                .map_err(|err| ForgejoError::Request(err.to_string()))?;
+            let status = response.status();
+            let _ = read_bounded_body(response, Self::MAX_WEBHOOK_RESPONSE_BYTES).await?;
+            if status == StatusCode::NOT_FOUND {
+                return Err(ForgejoError::WebhookNotFound { hook_id });
+            }
+            if !status.is_success() {
+                return Err(ForgejoError::WebhookMutationUpstream { status });
+            }
+            Ok(status.as_u16())
+        })
+        .await
+        .map_err(|_| ForgejoError::Request("Forgejo webhook operation timed out".to_string()))?
+    }
+
+    /// Request exactly one Forgejo test delivery for a stored repository hook.
+    /// The pinned contract has no organization test route.
+    pub async fn test_webhook(
+        &self,
+        token: &str,
+        repository: &RepositoryTarget,
+        hook_id: u64,
+    ) -> Result<u16, ForgejoError> {
+        tokio::time::timeout(self.request_timeout, async {
+            let url = format!(
+                "{}/api/v1/repos/{}/{}/hooks/{hook_id}/tests",
+                self.base_url, repository.owner, repository.repo
+            );
+            let response = self
+                .http
+                .post(url)
+                .header(reqwest::header::AUTHORIZATION, format!("token {token}"))
+                .send()
+                .await
+                .map_err(|err| ForgejoError::Request(err.to_string()))?;
+            let status = response.status();
+            let _ = read_bounded_body(response, Self::MAX_WEBHOOK_RESPONSE_BYTES).await?;
+            if status == StatusCode::NOT_FOUND {
+                return Err(ForgejoError::WebhookNotFound { hook_id });
+            }
+            if !status.is_success() {
+                return Err(ForgejoError::WebhookMutationUpstream { status });
+            }
+            Ok(status.as_u16())
+        })
+        .await
+        .map_err(|_| ForgejoError::Request("Forgejo webhook operation timed out".to_string()))?
     }
 
     pub async fn create_release(
@@ -6089,7 +6793,18 @@ impl UpdateBranchProtectionOptions {
         if !(0..=100).contains(&self.required_approvals) {
             return Err(ForgejoError::InvalidBranchProtectionUpdate);
         }
-        if self.enable_status_check == Some(false) || self.apply_to_admins == Some(false) {
+        if self.enable_status_check == Some(false)
+            || self.apply_to_admins == Some(false)
+            || self.enable_push == Some(false)
+        {
+            return Err(ForgejoError::InvalidBranchProtectionUpdate);
+        }
+        // Forgejo applies `enable_push_whitelist` only inside its
+        // `enable_push` edit branch, so the approved payload must pin
+        // `enable_push: true` whenever the push whitelist is governed.
+        if (self.enable_push_whitelist.is_some() || self.push_whitelist_usernames.is_some())
+            && self.enable_push != Some(true)
+        {
             return Err(ForgejoError::InvalidBranchProtectionUpdate);
         }
         match (&self.enable_status_check, &self.status_check_contexts) {
@@ -6112,6 +6827,36 @@ impl UpdateBranchProtectionOptions {
             }
             _ => return Err(ForgejoError::InvalidBranchProtectionUpdate),
         }
+        // Push and merge whitelists are paired settings: enabling one without
+        // its identity list (or disabling it with a list) would leave the rule
+        // describing a state Forgejo never applied.
+        match (&self.enable_push_whitelist, &self.push_whitelist_usernames) {
+            (None, None) => {}
+            (Some(enabled), Some(identities)) => {
+                // An empty push whitelist is deliberate: it removes direct
+                // pushes from every non-owner identity.
+                if !valid_protection_identities(identities) || (!*enabled && !identities.is_empty())
+                {
+                    return Err(ForgejoError::InvalidBranchProtectionUpdate);
+                }
+            }
+            _ => return Err(ForgejoError::InvalidBranchProtectionUpdate),
+        }
+        match (
+            &self.enable_merge_whitelist,
+            &self.merge_whitelist_usernames,
+        ) {
+            (None, None) => {}
+            (Some(enabled), Some(identities)) => {
+                if !valid_protection_identities(identities)
+                    || (*enabled && identities.is_empty())
+                    || (!*enabled && !identities.is_empty())
+                {
+                    return Err(ForgejoError::InvalidBranchProtectionUpdate);
+                }
+            }
+            _ => return Err(ForgejoError::InvalidBranchProtectionUpdate),
+        }
         if self.create_if_missing
             && (self.required_approvals == 0
                 || self.enable_status_check != Some(true)
@@ -6127,6 +6872,291 @@ impl UpdateBranchProtectionOptions {
             return Err(ForgejoError::InvalidBranchProtectionUpdate);
         }
         Ok(())
+    }
+
+    /// Apply the requested fields to the current rule. Omitted fields keep the
+    /// current value; a missing rule is described by an all-default rule with
+    /// the requested required-approval count.
+    pub fn proposed_settings(
+        &self,
+        current: Option<&BranchProtectionSettings>,
+    ) -> BranchProtectionSettings {
+        let base = current.cloned().unwrap_or(BranchProtectionSettings {
+            required_approvals: self.required_approvals,
+            enable_status_check: false,
+            status_check_contexts: Vec::new(),
+            apply_to_admins: false,
+            enable_push: false,
+            enable_push_whitelist: false,
+            push_whitelist_usernames: Vec::new(),
+            enable_merge_whitelist: false,
+            merge_whitelist_usernames: Vec::new(),
+            dismiss_stale_approvals: false,
+            block_on_rejected_reviews: false,
+        });
+        BranchProtectionSettings {
+            required_approvals: self.required_approvals,
+            enable_status_check: self.enable_status_check.unwrap_or(base.enable_status_check),
+            status_check_contexts: self
+                .status_check_contexts
+                .clone()
+                .unwrap_or(base.status_check_contexts),
+            apply_to_admins: self.apply_to_admins.unwrap_or(base.apply_to_admins),
+            enable_push: self.enable_push.unwrap_or(base.enable_push),
+            enable_push_whitelist: self
+                .enable_push_whitelist
+                .unwrap_or(base.enable_push_whitelist),
+            push_whitelist_usernames: self
+                .push_whitelist_usernames
+                .clone()
+                .unwrap_or(base.push_whitelist_usernames),
+            enable_merge_whitelist: self
+                .enable_merge_whitelist
+                .unwrap_or(base.enable_merge_whitelist),
+            merge_whitelist_usernames: self
+                .merge_whitelist_usernames
+                .clone()
+                .unwrap_or(base.merge_whitelist_usernames),
+            dismiss_stale_approvals: self
+                .dismiss_stale_approvals
+                .unwrap_or(base.dismiss_stale_approvals),
+            block_on_rejected_reviews: self
+                .block_on_rejected_reviews
+                .unwrap_or(base.block_on_rejected_reviews),
+        }
+    }
+
+    fn change_for(
+        &self,
+        current: Option<&ForgejoBranchProtection>,
+    ) -> Result<BranchProtectionChange, ForgejoError> {
+        let before = current.map(ForgejoBranchProtection::settings);
+        let after = self.proposed_settings(before.as_ref());
+        validate_branch_protection_safety(&after)?;
+        let changes = branch_protection_changes(before.as_ref(), &after);
+        Ok(BranchProtectionChange {
+            before,
+            after,
+            changes,
+        })
+    }
+}
+
+fn valid_protection_identities(identities: &[String]) -> bool {
+    let mut seen = std::collections::BTreeSet::new();
+    identities.len() <= 50
+        && identities.iter().all(|identity| {
+            !identity.is_empty()
+                && identity.len() <= 100
+                && identity.trim() == identity
+                && !identity.chars().any(char::is_control)
+                && seen.insert(identity)
+        })
+}
+
+fn normalize_protection_identities(identities: &[String]) -> Vec<String> {
+    let mut normalized = identities.to_vec();
+    normalized.sort();
+    normalized
+}
+
+fn same_protection_identities(left: &[String], right: &[String]) -> bool {
+    normalize_protection_identities(left) == normalize_protection_identities(right)
+}
+
+/// A rule that keeps the merge whitelist enabled with no identity on it would
+/// leave the repository with no merge authority at all. The operation refuses
+/// to create that state instead of locking the repository.
+fn validate_branch_protection_safety(
+    settings: &BranchProtectionSettings,
+) -> Result<(), ForgejoError> {
+    if settings.enable_merge_whitelist && settings.merge_whitelist_usernames.is_empty() {
+        return Err(ForgejoError::BranchProtectionLockoutRisk);
+    }
+    Ok(())
+}
+
+fn branch_protection_changes(
+    before: Option<&BranchProtectionSettings>,
+    after: &BranchProtectionSettings,
+) -> Vec<BranchProtectionFieldChange> {
+    let mut changes = Vec::new();
+    let mut push = |field: &'static str,
+                    changed: bool,
+                    before_value: Option<serde_json::Value>,
+                    after_value: serde_json::Value| {
+        if changed {
+            changes.push(BranchProtectionFieldChange {
+                field,
+                before: before_value.unwrap_or(serde_json::Value::Null),
+                after: after_value,
+            });
+        }
+    };
+    let changed = |current: Option<bool>| current != Some(true);
+    push(
+        "required_approvals",
+        before.is_none_or(|value| value.required_approvals != after.required_approvals),
+        before.map(|value| serde_json::json!(value.required_approvals)),
+        serde_json::json!(after.required_approvals),
+    );
+    push(
+        "enable_status_check",
+        changed(before.map(|value| value.enable_status_check == after.enable_status_check)),
+        before.map(|value| serde_json::json!(value.enable_status_check)),
+        serde_json::json!(after.enable_status_check),
+    );
+    push(
+        "status_check_contexts",
+        before.is_none_or(|value| {
+            !same_protection_identities(&value.status_check_contexts, &after.status_check_contexts)
+        }),
+        before.map(|value| serde_json::json!(value.status_check_contexts)),
+        serde_json::json!(after.status_check_contexts),
+    );
+    push(
+        "apply_to_admins",
+        changed(before.map(|value| value.apply_to_admins == after.apply_to_admins)),
+        before.map(|value| serde_json::json!(value.apply_to_admins)),
+        serde_json::json!(after.apply_to_admins),
+    );
+    push(
+        "enable_push",
+        changed(before.map(|value| value.enable_push == after.enable_push)),
+        before.map(|value| serde_json::json!(value.enable_push)),
+        serde_json::json!(after.enable_push),
+    );
+    push(
+        "enable_push_whitelist",
+        changed(before.map(|value| value.enable_push_whitelist == after.enable_push_whitelist)),
+        before.map(|value| serde_json::json!(value.enable_push_whitelist)),
+        serde_json::json!(after.enable_push_whitelist),
+    );
+    push(
+        "push_whitelist_usernames",
+        before.is_none_or(|value| {
+            !same_protection_identities(
+                &value.push_whitelist_usernames,
+                &after.push_whitelist_usernames,
+            )
+        }),
+        before.map(|value| serde_json::json!(value.push_whitelist_usernames)),
+        serde_json::json!(after.push_whitelist_usernames),
+    );
+    push(
+        "enable_merge_whitelist",
+        changed(before.map(|value| value.enable_merge_whitelist == after.enable_merge_whitelist)),
+        before.map(|value| serde_json::json!(value.enable_merge_whitelist)),
+        serde_json::json!(after.enable_merge_whitelist),
+    );
+    push(
+        "merge_whitelist_usernames",
+        before.is_none_or(|value| {
+            !same_protection_identities(
+                &value.merge_whitelist_usernames,
+                &after.merge_whitelist_usernames,
+            )
+        }),
+        before.map(|value| serde_json::json!(value.merge_whitelist_usernames)),
+        serde_json::json!(after.merge_whitelist_usernames),
+    );
+    push(
+        "dismiss_stale_approvals",
+        changed(before.map(|value| value.dismiss_stale_approvals == after.dismiss_stale_approvals)),
+        before.map(|value| serde_json::json!(value.dismiss_stale_approvals)),
+        serde_json::json!(after.dismiss_stale_approvals),
+    );
+    push(
+        "block_on_rejected_reviews",
+        changed(
+            before.map(|value| value.block_on_rejected_reviews == after.block_on_rejected_reviews),
+        ),
+        before.map(|value| serde_json::json!(value.block_on_rejected_reviews)),
+        serde_json::json!(after.block_on_rejected_reviews),
+    );
+    changes
+}
+
+/// The independent read-back must match the approved proposed state, not the
+/// body that was sent. List order is not significant; membership is.
+fn verify_branch_protection_readback(
+    proposed: &BranchProtectionSettings,
+    readback: &ForgejoBranchProtection,
+) -> Result<(), ForgejoError> {
+    let actual = readback.settings();
+    if actual.required_approvals != proposed.required_approvals {
+        return Err(ForgejoError::BranchProtectionReadbackMismatch {
+            expected: proposed.required_approvals,
+            actual: actual.required_approvals,
+        });
+    }
+    let mismatch = |field| Err(ForgejoError::BranchProtectionSettingsMismatch(field));
+    if actual.enable_status_check != proposed.enable_status_check {
+        return mismatch("status-check enablement");
+    }
+    if !same_protection_identities(
+        &actual.status_check_contexts,
+        &proposed.status_check_contexts,
+    ) {
+        return mismatch("status contexts");
+    }
+    if actual.apply_to_admins != proposed.apply_to_admins {
+        return mismatch("administrator protection");
+    }
+    if actual.enable_push != proposed.enable_push {
+        return mismatch("direct-push enablement");
+    }
+    if actual.enable_push_whitelist != proposed.enable_push_whitelist {
+        return mismatch("push whitelist enablement");
+    }
+    if !same_protection_identities(
+        &actual.push_whitelist_usernames,
+        &proposed.push_whitelist_usernames,
+    ) {
+        return mismatch("push whitelist identities");
+    }
+    if actual.enable_merge_whitelist != proposed.enable_merge_whitelist {
+        return mismatch("merge whitelist enablement");
+    }
+    if !same_protection_identities(
+        &actual.merge_whitelist_usernames,
+        &proposed.merge_whitelist_usernames,
+    ) {
+        return mismatch("merge whitelist identities");
+    }
+    if actual.dismiss_stale_approvals != proposed.dismiss_stale_approvals {
+        return mismatch("stale approval dismissal");
+    }
+    if actual.block_on_rejected_reviews != proposed.block_on_rejected_reviews {
+        return mismatch("rejected-review blocking");
+    }
+    Ok(())
+}
+
+fn branch_protection_summary(
+    target: &BranchTarget,
+    readback: &ForgejoBranchProtection,
+) -> BranchProtectionSummary {
+    let settings = readback.settings();
+    BranchProtectionSummary {
+        resource_uri: format!(
+            "forgejo://branch-protection/{}/{}/{}",
+            target.repository.owner, target.repository.repo, target.branch
+        ),
+        repository_uri: target.repository.resource_uri(),
+        branch: readback.branch_name.clone(),
+        rule_name: readback.rule_name.clone(),
+        required_approvals: settings.required_approvals,
+        enable_status_check: settings.enable_status_check,
+        required_contexts: settings.status_check_contexts,
+        apply_to_admins: settings.apply_to_admins,
+        enable_push: settings.enable_push,
+        enable_push_whitelist: settings.enable_push_whitelist,
+        push_whitelist_usernames: settings.push_whitelist_usernames,
+        enable_merge_whitelist: settings.enable_merge_whitelist,
+        merge_whitelist_usernames: settings.merge_whitelist_usernames,
+        dismiss_stale_approvals: settings.dismiss_stale_approvals,
+        block_on_rejected_reviews: settings.block_on_rejected_reviews,
     }
 }
 
@@ -7519,7 +8549,7 @@ mod tests {
         let err = CreateOrganizationTeamOptions::from_body(None).unwrap_err();
         assert!(err.contains("body is required"), "{err}");
     }
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
 
     fn spawn_version_server(
         status: &str,
@@ -7586,6 +8616,260 @@ mod tests {
             requests
         });
         (address, server)
+    }
+
+    #[test]
+    fn webhook_targets_distinguish_repository_organization_and_unknown_kinds() {
+        assert_eq!(
+            WebhookTarget::parse("Rawholding/example").unwrap(),
+            WebhookTarget::Repository(RepositoryTarget {
+                owner: "Rawholding".to_string(),
+                repo: "example".to_string(),
+            })
+        );
+        assert_eq!(
+            WebhookTarget::parse("forgejo://repository/Rawholding/example").unwrap(),
+            WebhookTarget::Repository(RepositoryTarget {
+                owner: "Rawholding".to_string(),
+                repo: "example".to_string(),
+            })
+        );
+        assert_eq!(
+            WebhookTarget::parse("Rawholding").unwrap(),
+            WebhookTarget::Organization("Rawholding".to_string())
+        );
+        assert_eq!(
+            WebhookTarget::parse("forgejo://organization/Rawholding").unwrap(),
+            WebhookTarget::Organization("Rawholding".to_string())
+        );
+        for invalid in [
+            "",
+            "   ",
+            "owner/repository/extra",
+            "forgejo://repo/owner/repository",
+            "forgejo://admin",
+            "forgejo://user/owner",
+            "https://forgejo.example/owner/repository",
+            "../example",
+            "owner/",
+            "/repository",
+        ] {
+            assert!(
+                matches!(
+                    WebhookTarget::parse(invalid),
+                    Err(ForgejoError::InvalidWebhookTarget)
+                ),
+                "{invalid:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn webhook_hook_options_accept_only_one_positive_integer() {
+        assert_eq!(
+            WebhookHookOptions::from_body(Some(r#"{"hook_id":17}"#))
+                .unwrap()
+                .hook_id,
+            17
+        );
+        for invalid in [
+            None,
+            Some(""),
+            Some("{}"),
+            Some(r#"{"hook_id":0}"#),
+            Some(r#"{"hook_id":-1}"#),
+            Some(r#"{"hook_id":"17"}"#),
+            Some(r#"{"hook_id":1.5}"#),
+            Some(r#"{"hook_id":17,"target":"x"}"#),
+            Some(r#"{"hook_id":17,"url":"https://hooks.example/x"}"#),
+            Some(r#"{"hook_id":17,"config":{"secret":"x"}}"#),
+            Some("not-json"),
+        ] {
+            assert!(
+                matches!(
+                    WebhookHookOptions::from_body(invalid),
+                    Err(ForgejoError::InvalidWebhookOptions)
+                ),
+                "{invalid:?} must be rejected"
+            );
+        }
+    }
+
+    fn secret_bearing_hook(id: i64, event: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": id,
+            "type": "forgejo",
+            "url": "https://hooks.example.net/forgejo",
+            "content_type": "json",
+            "events": [event],
+            "active": true,
+            "branch_filter": "main",
+            "created_at": "2026-11-22T00:00:00Z",
+            "updated_at": "2026-11-22T00:00:01Z",
+            "authorization_header": "Bearer top-level-secret-header",
+            "config": {
+                "url": "https://hooks.example.net/forgejo",
+                "content_type": "json",
+                "secret": "hook-secret-value",
+                "authorization_header": "Bearer config-secret-header",
+                "unknown_key": "unknown-config-value"
+            },
+            "metadata": {"secret": "metadata-secret-value"},
+            "surprise": "unknown-top-level-value"
+        })
+    }
+
+    #[tokio::test]
+    async fn webhook_list_returns_only_the_closed_allowlist() {
+        let body = serde_json::json!([
+            secret_bearing_hook(17, "push"),
+            secret_bearing_hook(18, "issues")
+        ])
+        .to_string();
+        let (address, server) = spawn_json_sequence(vec![("200 OK", body)]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let target = WebhookTarget::parse("Rawholding/example").unwrap();
+        let (page, status) = client
+            .list_webhooks("token", &target, PageRequest { page: 2, limit: 2 })
+            .await
+            .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(page.limit, 2);
+        assert_eq!(page.next_cursor.as_deref(), Some("3"));
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(
+            page.items[0].resource_uri,
+            "forgejo://repository-webhook/Rawholding/example/17"
+        );
+        assert_eq!(page.items[0].id, 17);
+        assert_eq!(page.items[0].r#type, "forgejo");
+        assert_eq!(
+            page.items[0].url.as_deref(),
+            Some("https://hooks.example.net/forgejo")
+        );
+        assert_eq!(page.items[0].content_type.as_deref(), Some("json"));
+        assert_eq!(page.items[0].events, vec!["push".to_string()]);
+        assert!(page.items[0].active);
+        assert_eq!(page.items[0].branch_filter.as_deref(), Some("main"));
+        assert_eq!(
+            server.join().unwrap(),
+            vec!["GET /api/v1/repos/Rawholding/example/hooks?page=2&limit=2 HTTP/1.1\r\n"]
+        );
+
+        let serialized = serde_json::to_string(&page).unwrap();
+        for forbidden in [
+            "hook-secret-value",
+            "top-level-secret-header",
+            "config-secret-header",
+            "metadata-secret-value",
+            "unknown-config-value",
+            "unknown-top-level-value",
+            "authorization_header",
+            "metadata",
+            "\"config\"",
+        ] {
+            assert!(
+                !serialized.contains(forbidden),
+                "{forbidden:?} leaked into {serialized}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn webhook_get_reads_organization_scope_with_typed_resource_uri() {
+        let body = secret_bearing_hook(23, "push").to_string();
+        let (address, server) = spawn_json_sequence(vec![("200 OK", body)]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let target = WebhookTarget::parse("Rawholding").unwrap();
+        let (hook, status) = client.get_webhook("token", &target, 23).await.unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(
+            hook.resource_uri,
+            "forgejo://organization-webhook/Rawholding/23"
+        );
+        assert_eq!(hook.id, 23);
+        assert!(
+            !serde_json::to_string(&hook)
+                .unwrap()
+                .contains("hook-secret")
+        );
+        assert_eq!(
+            server.join().unwrap(),
+            vec!["GET /api/v1/orgs/Rawholding/hooks/23 HTTP/1.1\r\n"]
+        );
+    }
+
+    #[tokio::test]
+    async fn webhook_list_returns_an_empty_page_without_a_cursor() {
+        let (address, server) = spawn_json_sequence(vec![("200 OK", "[]".to_string())]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let target = WebhookTarget::parse("Rawholding/example").unwrap();
+        let (page, status) = client
+            .list_webhooks("token", &target, PageRequest { page: 1, limit: 10 })
+            .await
+            .unwrap();
+        assert_eq!(status, 200);
+        assert!(page.items.is_empty());
+        assert!(page.next_cursor.is_none());
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn webhook_reads_are_bounded_and_never_expose_upstream_error_bodies() {
+        for (status, body, expect_too_large) in [
+            (
+                "200 OK",
+                " ".repeat(ForgejoClient::MAX_WEBHOOK_RESPONSE_BYTES + 1),
+                true,
+            ),
+            (
+                "403 Forbidden",
+                "upstream-private-hook-secret".to_string(),
+                false,
+            ),
+        ] {
+            let (address, server) = spawn_json_sequence(vec![(status, body)]);
+            let client = ForgejoClient::with_timeouts(
+                format!("http://{address}"),
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+            )
+            .unwrap();
+            let target = WebhookTarget::parse("Rawholding/example").unwrap();
+            let error = client
+                .list_webhooks("token", &target, PageRequest { page: 1, limit: 1 })
+                .await
+                .unwrap_err();
+            assert!(!error.to_string().contains("upstream-private-hook-secret"));
+            if expect_too_large {
+                assert!(matches!(
+                    error,
+                    ForgejoError::ResponseTooLarge { limit }
+                        if limit == ForgejoClient::MAX_WEBHOOK_RESPONSE_BYTES
+                ));
+            } else {
+                assert!(matches!(
+                    error,
+                    ForgejoError::WebhookUpstream { status } if status == reqwest::StatusCode::FORBIDDEN
+                ));
+            }
+            assert_eq!(server.join().unwrap().len(), 1);
+        }
     }
 
     #[tokio::test]
@@ -8152,7 +9436,7 @@ mod tests {
         );
         assert!(
             UpdateBranchProtectionOptions::from_body(Some(
-                r#"{"required_approvals":1,"enable_push":true}"#
+                r#"{"required_approvals":1,"enable_force_push":true}"#
             ))
             .is_err()
         );
@@ -8169,6 +9453,377 @@ mod tests {
             base64::engine::general_purpose::STANDARD.encode(vec![b'x'; 1_048_577])
         );
         assert!(RepositoryFileWriteOptions::from_body(Some(&oversized_inline), true).is_err());
+    }
+
+    fn spawn_collaborator_sequence(
+        responses: Vec<(&str, String)>,
+    ) -> (std::net::SocketAddr, std::thread::JoinHandle<Vec<String>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let responses = responses
+            .into_iter()
+            .map(|(status, body)| (status.to_string(), body))
+            .collect::<Vec<_>>();
+        let handle = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for (status, body) in responses {
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            assert!(
+                                std::time::Instant::now() < deadline,
+                                "missing collaborator request"
+                            );
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        Err(err) => panic!("collaborator accept failed:{err}"),
+                    }
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                reader.read_line(&mut first).unwrap();
+                let mut size = 0;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        size = v.trim().parse::<usize>().unwrap();
+                    }
+                }
+                assert!(size <= 1024);
+                let mut payload = vec![0; size];
+                reader.read_exact(&mut payload).unwrap();
+                requests.push(first);
+                if status == "DROP" {
+                    continue;
+                }
+                write!(stream,"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+            }
+            requests
+        });
+        (address, handle)
+    }
+
+    #[tokio::test]
+    async fn collaborator_client_clones_share_admission_before_any_http() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{}", listener.local_addr().unwrap()),
+            Duration::from_millis(10),
+            Duration::from_millis(30),
+        )
+        .unwrap();
+        let clone = client.clone();
+        assert!(std::sync::Arc::ptr_eq(
+            &client.collaborator_gate,
+            &clone.collaborator_gate
+        ));
+        let _guard = client.collaborator_gate.lock().await;
+        let options = GrantRepositoryCollaboratorAccessOptions::from_body(Some(
+            r#"{"username":"worker","permission":"read"}"#,
+        ))
+        .unwrap();
+        assert!(
+            clone
+                .grant_repository_collaborator_access(
+                    "mapped-token",
+                    &RepositoryTarget::parse("EXAMPLE/REPO").unwrap(),
+                    &options,
+                    true
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    fn collaborator_repository(admin: bool) -> String {
+        serde_json::json!({"full_name":"example/repo", "name":"repo", "owner":{"login":"example"},
+            "private":true,"permissions":{"admin":admin}})
+        .to_string()
+    }
+
+    fn collaborator_permission(permission: &str) -> String {
+        serde_json::json!({"permission":permission,"user":{"login":"worker"}}).to_string()
+    }
+
+    #[tokio::test]
+    async fn collaborator_dry_run_reads_current_permission_without_put() {
+        for permission in ["none", "admin"] {
+            let (address, server) = spawn_collaborator_sequence(vec![
+                ("200 OK", collaborator_repository(true)),
+                ("200 OK", r#"{"login":"worker"}"#.into()),
+                ("200 OK", collaborator_permission(permission)),
+            ]);
+            let client = ForgejoClient::with_timeouts(
+                format!("http://{address}"),
+                Duration::from_secs(1),
+                Duration::from_secs(2),
+            )
+            .unwrap();
+            let options = GrantRepositoryCollaboratorAccessOptions::from_body(Some(
+                r#"{"username":"worker","permission":"write"}"#,
+            ))
+            .unwrap();
+            let (value, _) = client
+                .grant_repository_collaborator_access(
+                    "mapped-token",
+                    &RepositoryTarget::parse("example/repo").unwrap(),
+                    &options,
+                    true,
+                )
+                .await
+                .unwrap();
+            assert_eq!(value["dry_run"], true);
+            assert_eq!(value["changed"], false);
+            assert_eq!(value["before_permission"], permission);
+            assert_eq!(value["would_change"], permission == "none");
+            assert!(
+                server
+                    .join()
+                    .unwrap()
+                    .iter()
+                    .all(|line| line.starts_with("GET "))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn collaborator_grant_reads_acl_and_confirms_one_put() {
+        let (address, server) = spawn_collaborator_sequence(vec![
+            ("200 OK", collaborator_repository(true)),
+            ("200 OK", r#"{"login":"worker"}"#.into()),
+            ("200 OK", collaborator_permission("none")),
+            ("204 No Content", String::new()),
+            ("200 OK", collaborator_permission("write")),
+        ]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let target = RepositoryTarget::parse("example/repo").unwrap();
+        let options = GrantRepositoryCollaboratorAccessOptions::from_body(Some(
+            r#"{"username":"worker","permission":"write"}"#,
+        ))
+        .unwrap();
+        let (result, status) = client
+            .grant_repository_collaborator_access("mapped-token", &target, &options, false)
+            .await
+            .unwrap();
+        assert_eq!(status, 204);
+        assert_eq!(result["changed"], true);
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 5);
+        assert!(requests[3].starts_with("PUT /api/v1/repos/example/repo/collaborators/worker "));
+    }
+
+    #[tokio::test]
+    async fn collaborator_grant_preserves_observed_stronger_permissions() {
+        for permission in ["read", "write", "admin", "owner"] {
+            let (address, server) = spawn_collaborator_sequence(vec![
+                ("200 OK", collaborator_repository(true)),
+                ("200 OK", r#"{"login":"worker"}"#.into()),
+                ("200 OK", collaborator_permission(permission)),
+            ]);
+            let client = ForgejoClient::with_timeouts(
+                format!("http://{address}"),
+                Duration::from_secs(1),
+                Duration::from_secs(2),
+            )
+            .unwrap();
+            let options = GrantRepositoryCollaboratorAccessOptions::from_body(Some(
+                r#"{"username":"worker","permission":"read"}"#,
+            ))
+            .unwrap();
+            let (result, _) = client
+                .grant_repository_collaborator_access(
+                    "mapped-token",
+                    &RepositoryTarget::parse("example/repo").unwrap(),
+                    &options,
+                    false,
+                )
+                .await
+                .unwrap();
+            assert_eq!(result["already_satisfied"], true);
+            assert_eq!(result["after_permission"], permission);
+            assert!(
+                server
+                    .join()
+                    .unwrap()
+                    .iter()
+                    .all(|request| request.starts_with("GET "))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn collaborator_grant_refuses_nonadmin_unknown_user_and_ambiguous_permissions() {
+        let cases = vec![
+            vec![("200 OK", collaborator_repository(false))],
+            vec![
+                ("200 OK", collaborator_repository(true)),
+                ("404 Not Found", "{}".into()),
+            ],
+            vec![
+                ("200 OK", collaborator_repository(true)),
+                ("200 OK", r#"{"login":"other"}"#.into()),
+            ],
+            vec![
+                ("200 OK", collaborator_repository(true)),
+                ("200 OK", r#"{"login":"worker"}"#.into()),
+                ("404 Not Found", "{}".into()),
+            ],
+            vec![
+                ("200 OK", collaborator_repository(true)),
+                ("200 OK", r#"{"login":"worker"}"#.into()),
+                ("403 Forbidden", "{}".into()),
+            ],
+            vec![
+                ("200 OK", collaborator_repository(true)),
+                ("200 OK", r#"{"login":"worker"}"#.into()),
+                ("200 OK", collaborator_permission("custom")),
+            ],
+            vec![
+                ("200 OK", collaborator_repository(true)),
+                ("200 OK", r#"{"login":"worker"}"#.into()),
+                (
+                    "200 OK",
+                    r#"{"permission":"none","user":{"login":"other"}}"#.into(),
+                ),
+            ],
+        ];
+        for responses in cases {
+            let (address, server) = spawn_collaborator_sequence(responses);
+            let client = ForgejoClient::with_timeouts(
+                format!("http://{address}"),
+                Duration::from_secs(1),
+                Duration::from_secs(2),
+            )
+            .unwrap();
+            let options = GrantRepositoryCollaboratorAccessOptions::from_body(Some(
+                r#"{"username":"worker","permission":"write"}"#,
+            ))
+            .unwrap();
+            assert!(
+                client
+                    .grant_repository_collaborator_access(
+                        "mapped-token",
+                        &RepositoryTarget::parse("example/repo").unwrap(),
+                        &options,
+                        false
+                    )
+                    .await
+                    .is_err()
+            );
+            assert!(
+                server
+                    .join()
+                    .unwrap()
+                    .iter()
+                    .all(|request| request.starts_with("GET "))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn collaborator_lost_put_response_is_unknown_and_is_not_replayed() {
+        let (address, server) = spawn_collaborator_sequence(vec![
+            ("200 OK", collaborator_repository(true)),
+            ("200 OK", r#"{"login":"worker"}"#.into()),
+            ("200 OK", collaborator_permission("none")),
+            ("DROP", String::new()),
+        ]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let options = GrantRepositoryCollaboratorAccessOptions::from_body(Some(
+            r#"{"username":"worker","permission":"write"}"#,
+        ))
+        .unwrap();
+        let error = client
+            .grant_repository_collaborator_access(
+                "mapped-token",
+                &RepositoryTarget::parse("example/repo").unwrap(),
+                &options,
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("outcome unknown"));
+        assert_eq!(
+            server
+                .join()
+                .unwrap()
+                .iter()
+                .filter(|request| request.starts_with("PUT "))
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn collaborator_grant_readback_failure_never_replays_put() {
+        for after in [
+            ("404 Not Found", "{}".into()),
+            ("200 OK", collaborator_permission("none")),
+        ] {
+            let (address, server) = spawn_collaborator_sequence(vec![
+                ("200 OK", collaborator_repository(true)),
+                ("200 OK", r#"{"login":"worker"}"#.into()),
+                ("200 OK", collaborator_permission("none")),
+                ("204 No Content", String::new()),
+                after,
+            ]);
+            let client = ForgejoClient::with_timeouts(
+                format!("http://{address}"),
+                Duration::from_secs(1),
+                Duration::from_secs(2),
+            )
+            .unwrap();
+            let options = GrantRepositoryCollaboratorAccessOptions::from_body(Some(
+                r#"{"username":"worker","permission":"write"}"#,
+            ))
+            .unwrap();
+            assert!(
+                client
+                    .grant_repository_collaborator_access(
+                        "mapped-token",
+                        &RepositoryTarget::parse("example/repo").unwrap(),
+                        &options,
+                        false
+                    )
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                server
+                    .join()
+                    .unwrap()
+                    .iter()
+                    .filter(|request| request.starts_with("PUT "))
+                    .count(),
+                1
+            );
+        }
     }
 
     #[tokio::test]
@@ -8204,6 +9859,8 @@ mod tests {
             ("200 OK", file_response),
             ("200 OK", repository),
             ("204 No Content", String::new()),
+            ("200 OK", branch_protection.clone()),
+            ("200 OK", branch_protection.clone()),
             ("200 OK", branch_protection),
             ("200 OK", updated_repository),
             ("204 No Content", String::new()),
@@ -8252,8 +9909,9 @@ mod tests {
             .await
             .unwrap()
             .0;
-        assert_eq!(protection.required_approvals, 1);
-        assert_eq!(protection.required_contexts, vec!["ci / rust"]);
+        assert_eq!(protection.protection.required_approvals, 1);
+        assert_eq!(protection.protection.required_contexts, vec!["ci / rust"]);
+        assert_eq!(protection.change.after.required_approvals, 1);
         client
             .update_repository("token", &repository_target, &repository_update)
             .await
@@ -8272,7 +9930,9 @@ mod tests {
                 "PUT /api/v1/repos/rawholding/example/contents/docs/read%20me.md HTTP/1.1\r\n",
                 "GET /api/v1/repos/rawholding/example HTTP/1.1\r\n",
                 "DELETE /api/v1/repos/rawholding/example/branches/feature HTTP/1.1\r\n",
+                "GET /api/v1/repos/rawholding/example/branch_protections/feature HTTP/1.1\r\n",
                 "PATCH /api/v1/repos/rawholding/example/branch_protections/feature HTTP/1.1\r\n",
+                "GET /api/v1/repos/rawholding/example/branch_protections/feature HTTP/1.1\r\n",
                 "PATCH /api/v1/repos/rawholding/example HTTP/1.1\r\n",
                 "DELETE /api/v1/repos/rawholding/example HTTP/1.1\r\n",
             ]
@@ -8381,7 +10041,12 @@ mod tests {
                     }
                     let mut bytes = vec![0; length];
                     reader.read_exact(&mut bytes).unwrap();
-                    requests.push((method, serde_json::from_slice(&bytes).unwrap()));
+                    let request_body = if bytes.is_empty() {
+                        serde_json::Value::Null
+                    } else {
+                        serde_json::from_slice(&bytes).unwrap()
+                    };
+                    requests.push((method, request_body));
                     write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
                 }
                 requests
@@ -8418,16 +10083,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn protection_upsert_creates_only_after_not_found_and_preserves_existing_other_settings()
-    {
+    async fn protection_upsert_creates_only_after_not_found_and_reads_back_the_rule() {
         for create in [false, true] {
+            let current = main_protection();
+            let mut created = main_protection();
+            created["block_on_rejected_reviews"] = serde_json::json!(false);
             let fixture = ProtectionFixture::start(if create {
                 vec![
                     ("404 Not Found", serde_json::json!({"message":"missing"})),
-                    ("201 Created", main_protection()),
+                    ("404 Not Found", serde_json::json!({"message":"missing"})),
+                    ("201 Created", created.clone()),
+                    ("200 OK", created),
                 ]
             } else {
-                vec![("200 OK", main_protection())]
+                vec![
+                    ("200 OK", current.clone()),
+                    ("200 OK", current.clone()),
+                    ("200 OK", current),
+                ]
             });
             let client = ForgejoClient::with_timeouts(
                 format!("http://{}", fixture.address),
@@ -8444,25 +10117,43 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(status, if create { 201 } else { 200 });
-            assert_eq!(result.required_approvals, 1);
-            assert!(result.enable_status_check && result.apply_to_admins);
-            assert_eq!(result.required_contexts, vec!["ci / gates (push)"]);
+            assert_eq!(result.protection.required_approvals, 1);
+            assert!(result.protection.enable_status_check && result.protection.apply_to_admins);
+            assert_eq!(
+                result.protection.required_contexts,
+                vec!["ci / gates (push)"]
+            );
+            assert_eq!(result.change.after.required_approvals, 1);
             let requests = fixture.finish();
             let expected = serde_json::json!({"required_approvals":1,"enable_status_check":true,
                 "status_check_contexts":["ci / gates (push)"],"apply_to_admins":true});
             assert_eq!(
                 requests[0].0,
+                "GET /api/v1/repos/example/repo/branch_protections/main HTTP/1.1\r\n"
+            );
+            assert_eq!(requests[0].1, serde_json::Value::Null);
+            assert_eq!(
+                requests[1].0,
                 "PATCH /api/v1/repos/example/repo/branch_protections/main HTTP/1.1\r\n"
             );
-            assert_eq!(requests[0].1, expected);
+            assert_eq!(requests[1].1, expected);
             if create {
                 assert_eq!(
-                    requests[1].0,
+                    requests[2].0,
                     "POST /api/v1/repos/example/repo/branch_protections HTTP/1.1\r\n"
                 );
                 let mut creation = expected;
                 creation["rule_name"] = serde_json::json!("main");
-                assert_eq!(requests[1].1, creation);
+                assert_eq!(requests[2].1, creation);
+                assert_eq!(
+                    requests[3].0,
+                    "GET /api/v1/repos/example/repo/branch_protections/main HTTP/1.1\r\n"
+                );
+            } else {
+                assert_eq!(
+                    requests[2].0,
+                    "GET /api/v1/repos/example/repo/branch_protections/main HTTP/1.1\r\n"
+                );
             }
         }
     }
@@ -8470,8 +10161,10 @@ mod tests {
     #[tokio::test]
     async fn protection_upsert_never_creates_after_denial_or_ignored_policy_fields() {
         for status in ["403 Forbidden", "500 Internal Server Error"] {
-            let fixture =
-                ProtectionFixture::start(vec![(status, serde_json::json!({"message":"denied"}))]);
+            let fixture = ProtectionFixture::start(vec![
+                ("200 OK", main_protection()),
+                (status, serde_json::json!({"message":"denied"})),
+            ]);
             let client = ForgejoClient::with_timeouts(
                 format!("http://{}", fixture.address),
                 Duration::from_secs(5),
@@ -8488,7 +10181,7 @@ mod tests {
                     .await
                     .is_err()
             );
-            assert_eq!(fixture.finish().len(), 1);
+            assert_eq!(fixture.finish().len(), 2);
         }
         let fixture = ProtectionFixture::start(vec![(
             "404 Not Found",
@@ -8527,7 +10220,11 @@ mod tests {
                 "status_check_contexts" => serde_json::json!([]),
                 _ => serde_json::json!(false),
             };
-            let fixture = ProtectionFixture::start(vec![("200 OK", response)]);
+            let fixture = ProtectionFixture::start(vec![
+                ("200 OK", main_protection()),
+                ("200 OK", main_protection()),
+                ("200 OK", response),
+            ]);
             let client = ForgejoClient::with_timeouts(
                 format!("http://{}", fixture.address),
                 Duration::from_secs(5),
@@ -8545,7 +10242,7 @@ mod tests {
                     .is_err(),
                 "{field}"
             );
-            assert_eq!(fixture.finish().len(), 1);
+            assert_eq!(fixture.finish().len(), 3);
         }
     }
 
@@ -11950,5 +13647,385 @@ mod tests {
             ForgejoError::Api { status, .. } if status == reqwest::StatusCode::FORBIDDEN
         ));
         server.join().unwrap();
+    }
+
+    fn measured_branch_protection_options() -> UpdateBranchProtectionOptions {
+        UpdateBranchProtectionOptions::from_body(Some(
+            r#"{
+                "required_approvals": 1,
+                "enable_push": true,
+                "enable_push_whitelist": true,
+                "push_whitelist_usernames": [],
+                "enable_merge_whitelist": true,
+                "merge_whitelist_usernames": ["punch-ceo-agent", "kentthoresen"],
+                "dismiss_stale_approvals": true,
+                "block_on_rejected_reviews": true
+            }"#,
+        ))
+        .unwrap()
+    }
+
+    fn branch_protection_rule() -> serde_json::Value {
+        serde_json::json!({
+            "branch_name": "main",
+            "rule_name": "main",
+            "required_approvals": 1,
+            "enable_status_check": true,
+            "status_check_contexts": ["ci / gates (push)"],
+            "apply_to_admins": true,
+            "enable_push": true,
+            "enable_push_whitelist": true,
+            "push_whitelist_usernames": ["sa1"],
+            "enable_merge_whitelist": false,
+            "merge_whitelist_usernames": [],
+            "dismiss_stale_approvals": false,
+            "block_on_rejected_reviews": false
+        })
+    }
+
+    fn measured_branch_protection_after() -> serde_json::Value {
+        let mut rule = branch_protection_rule();
+        rule["push_whitelist_usernames"] = serde_json::json!([]);
+        rule["enable_merge_whitelist"] = serde_json::json!(true);
+        rule["merge_whitelist_usernames"] = serde_json::json!(["punch-ceo-agent", "kentthoresen"]);
+        rule["dismiss_stale_approvals"] = serde_json::json!(true);
+        rule["block_on_rejected_reviews"] = serde_json::json!(true);
+        rule
+    }
+
+    #[test]
+    fn branch_protection_whitelists_are_paired_and_bounded() {
+        let parse = |body: serde_json::Value| {
+            UpdateBranchProtectionOptions::from_body(Some(&body.to_string()))
+        };
+        parse(serde_json::json!({
+            "required_approvals": 1,
+            "enable_push": true,
+            "enable_push_whitelist": true,
+            "push_whitelist_usernames": []
+        }))
+        .unwrap();
+        parse(serde_json::json!({
+            "required_approvals": 1,
+            "enable_merge_whitelist": true,
+            "merge_whitelist_usernames": ["owner"]
+        }))
+        .unwrap();
+        for refused in [
+            serde_json::json!({
+                "required_approvals": 1,
+                "enable_push_whitelist": true,
+                "push_whitelist_usernames": []
+            }),
+            serde_json::json!({
+                "required_approvals": 1,
+                "enable_push": false
+            }),
+            serde_json::json!({
+                "required_approvals": 1,
+                "enable_push": true,
+                "enable_push_whitelist": false,
+                "push_whitelist_usernames": ["sa1"]
+            }),
+            serde_json::json!({
+                "required_approvals": 1,
+                "enable_merge_whitelist": true,
+                "merge_whitelist_usernames": []
+            }),
+            serde_json::json!({
+                "required_approvals": 1,
+                "enable_merge_whitelist": false,
+                "merge_whitelist_usernames": ["owner"]
+            }),
+            serde_json::json!({
+                "required_approvals": 1,
+                "enable_merge_whitelist": true,
+                "merge_whitelist_usernames": ["owner", "owner"]
+            }),
+            serde_json::json!({
+                "required_approvals": 1,
+                "enable_merge_whitelist": true
+            }),
+            serde_json::json!({
+                "required_approvals": 1,
+                "merge_whitelist_usernames": ["owner"]
+            }),
+        ] {
+            assert!(matches!(
+                parse(refused.clone()),
+                Err(ForgejoError::InvalidBranchProtectionUpdate)
+            ));
+        }
+    }
+
+    #[test]
+    fn branch_protection_carries_omitted_fields_from_the_current_rule() {
+        let current: ForgejoBranchProtection =
+            serde_json::from_value(branch_protection_rule()).unwrap();
+        let options =
+            UpdateBranchProtectionOptions::from_body(Some(r#"{"required_approvals":2}"#)).unwrap();
+        let proposed = options.proposed_settings(Some(&current.settings()));
+        let expected = current.settings();
+        assert_eq!(proposed.required_approvals, 2);
+        assert_eq!(
+            proposed.push_whitelist_usernames,
+            expected.push_whitelist_usernames
+        );
+        assert_eq!(
+            proposed.dismiss_stale_approvals,
+            expected.dismiss_stale_approvals
+        );
+    }
+
+    #[test]
+    fn branch_protection_refuses_a_lockout_of_the_enabled_merge_whitelist() {
+        let mut current = branch_protection_rule();
+        current["enable_merge_whitelist"] = serde_json::json!(true);
+        current["merge_whitelist_usernames"] = serde_json::json!(["owner"]);
+        let current: ForgejoBranchProtection = serde_json::from_value(current).unwrap();
+        let mut emptied = branch_protection_rule();
+        emptied["enable_merge_whitelist"] = serde_json::json!(true);
+        emptied["merge_whitelist_usernames"] = serde_json::json!([]);
+        let emptied: ForgejoBranchProtection = serde_json::from_value(emptied).unwrap();
+        let options = UpdateBranchProtectionOptions::from_body(Some(
+            r#"{"required_approvals":1,"enable_merge_whitelist":true,"merge_whitelist_usernames":[]}"#,
+        ));
+        assert!(matches!(
+            options,
+            Err(ForgejoError::InvalidBranchProtectionUpdate)
+        ));
+        let untouched =
+            UpdateBranchProtectionOptions::from_body(Some(r#"{"required_approvals":2}"#)).unwrap();
+        assert!(untouched.change_for(Some(&current)).is_ok());
+        assert!(matches!(
+            untouched.change_for(Some(&emptied)),
+            Err(ForgejoError::BranchProtectionLockoutRisk)
+        ));
+    }
+
+    #[test]
+    fn branch_protection_request_serializes_every_pair_and_never_the_creation_flag() {
+        let value = serde_json::to_value(measured_branch_protection_options()).unwrap();
+        assert_eq!(value["enable_push"], true);
+        assert_eq!(value["enable_push_whitelist"], true);
+        assert_eq!(value["push_whitelist_usernames"], serde_json::json!([]));
+        assert_eq!(value["enable_merge_whitelist"], true);
+        assert_eq!(
+            value["merge_whitelist_usernames"],
+            serde_json::json!(["punch-ceo-agent", "kentthoresen"])
+        );
+        assert_eq!(value["dismiss_stale_approvals"], true);
+        assert_eq!(value["block_on_rejected_reviews"], true);
+        assert!(value.get("create_if_missing").is_none());
+    }
+
+    #[tokio::test]
+    async fn branch_protection_preview_returns_the_diff_and_never_writes() {
+        let (address, server) =
+            spawn_json_sequence(vec![("200 OK", branch_protection_rule().to_string())]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let target = BranchTarget::parse("Rawholding/Punch@main").unwrap();
+        let change = client
+            .preview_branch_protection("token", &target, &measured_branch_protection_options())
+            .await
+            .unwrap();
+        assert_eq!(
+            change.before.as_ref().unwrap().push_whitelist_usernames,
+            vec!["sa1".to_string()]
+        );
+        assert!(change.after.push_whitelist_usernames.is_empty());
+        assert!(change.after.enable_merge_whitelist);
+        assert!(change.changes.iter().any(|change| {
+            change.field == "dismiss_stale_approvals" && change.after == serde_json::json!(true)
+        }));
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0]
+                .starts_with("GET /api/v1/repos/Rawholding/Punch/branch_protections/main HTTP/1.1")
+        );
+    }
+
+    #[tokio::test]
+    async fn branch_protection_update_reads_the_actual_state_after_the_write() {
+        let after = measured_branch_protection_after();
+        let (address, server) = spawn_json_sequence(vec![
+            ("200 OK", branch_protection_rule().to_string()),
+            ("200 OK", after.to_string()),
+            ("200 OK", after.to_string()),
+        ]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let target = BranchTarget::parse("Rawholding/Punch@main").unwrap();
+        let (update, status) = client
+            .update_branch_protection("token", &target, &measured_branch_protection_options())
+            .await
+            .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(
+            update
+                .change
+                .before
+                .as_ref()
+                .unwrap()
+                .push_whitelist_usernames,
+            vec!["sa1".to_string()]
+        );
+        assert!(update.change.after.push_whitelist_usernames.is_empty());
+        assert!(update.change.after.dismiss_stale_approvals);
+        assert!(update.change.after.block_on_rejected_reviews);
+        assert_eq!(
+            update.protection.merge_whitelist_usernames,
+            vec!["punch-ceo-agent".to_string(), "kentthoresen".to_string()]
+        );
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert!(
+            requests[0]
+                .starts_with("GET /api/v1/repos/Rawholding/Punch/branch_protections/main HTTP/1.1")
+        );
+        assert!(
+            requests[1].starts_with(
+                "PATCH /api/v1/repos/Rawholding/Punch/branch_protections/main HTTP/1.1"
+            )
+        );
+        assert!(
+            requests[2]
+                .starts_with("GET /api/v1/repos/Rawholding/Punch/branch_protections/main HTTP/1.1")
+        );
+    }
+
+    #[tokio::test]
+    async fn branch_protection_update_payload_pins_direct_push_and_lists() {
+        let after = measured_branch_protection_after();
+        let fixture = ProtectionFixture::start(vec![
+            ("200 OK", branch_protection_rule()),
+            ("200 OK", after.clone()),
+            ("200 OK", after),
+        ]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{}", fixture.address),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        client
+            .update_branch_protection(
+                "fixture-token",
+                &BranchTarget::parse("Rawholding/Punch@main").unwrap(),
+                &measured_branch_protection_options(),
+            )
+            .await
+            .unwrap();
+        let requests = fixture.finish();
+        assert_eq!(
+            requests[1].0,
+            "PATCH /api/v1/repos/Rawholding/Punch/branch_protections/main HTTP/1.1\r\n"
+        );
+        assert_eq!(requests[1].1["enable_push"], true);
+        assert_eq!(requests[1].1["enable_push_whitelist"], true);
+        assert_eq!(
+            requests[1].1["push_whitelist_usernames"],
+            serde_json::json!([])
+        );
+        assert_eq!(requests[1].1["enable_merge_whitelist"], true);
+        assert_eq!(
+            requests[1].1["merge_whitelist_usernames"],
+            serde_json::json!(["punch-ceo-agent", "kentthoresen"])
+        );
+        assert_eq!(requests[1].1["dismiss_stale_approvals"], true);
+        assert_eq!(requests[1].1["block_on_rejected_reviews"], true);
+    }
+
+    #[tokio::test]
+    async fn branch_protection_update_refuses_a_readback_that_differs_from_the_proposal() {
+        let mut divergent = measured_branch_protection_after();
+        divergent["dismiss_stale_approvals"] = serde_json::json!(false);
+        let (address, server) = spawn_json_sequence(vec![
+            ("200 OK", branch_protection_rule().to_string()),
+            ("200 OK", measured_branch_protection_after().to_string()),
+            ("200 OK", divergent.to_string()),
+        ]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let target = BranchTarget::parse("Rawholding/Punch@main").unwrap();
+        let error = client
+            .update_branch_protection("token", &target, &measured_branch_protection_options())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            ForgejoError::BranchProtectionSettingsMismatch("stale approval dismissal")
+        ));
+        assert_eq!(server.join().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn branch_protection_update_detects_an_out_of_band_direct_push_revert() {
+        let mut reverted = measured_branch_protection_after();
+        reverted["enable_push"] = serde_json::json!(false);
+        let fixture = ProtectionFixture::start(vec![
+            ("200 OK", branch_protection_rule()),
+            ("200 OK", measured_branch_protection_after()),
+            ("200 OK", reverted),
+        ]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{}", fixture.address),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let error = client
+            .update_branch_protection(
+                "fixture-token",
+                &BranchTarget::parse("Rawholding/Punch@main").unwrap(),
+                &measured_branch_protection_options(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            ForgejoError::BranchProtectionSettingsMismatch("direct-push enablement")
+        ));
+        assert_eq!(fixture.finish().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn branch_protection_update_does_not_patch_an_absent_rule_without_creation() {
+        let (address, server) = spawn_json_sequence(vec![(
+            "404 Not Found",
+            r#"{"message":"not found"}"#.to_string(),
+        )]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let target = BranchTarget::parse("Rawholding/Punch@main").unwrap();
+        let error = client
+            .update_branch_protection("token", &target, &measured_branch_protection_options())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            ForgejoError::Api { status, .. } if status == reqwest::StatusCode::NOT_FOUND
+        ));
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].starts_with("GET "));
     }
 }
