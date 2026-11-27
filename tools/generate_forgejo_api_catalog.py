@@ -30,6 +30,7 @@ SEMANTIC_OVERLAY = {
     ("POST", "/repos/{owner}/{repo}/contents"): "commit_repository_files",
     ("POST", "/repos/{owner}/{repo}/contents/{filepath}"): "create_repository_file",
     ("PUT", "/repos/{owner}/{repo}/contents/{filepath}"): "update_repository_file",
+    ("PUT", "/repos/{owner}/{repo}/collaborators/{collaborator}"): "grant_repository_collaborator_access",
     ("PATCH", "/repos/{owner}/{repo}"): "update_repository",
     ("DELETE", "/repos/{owner}/{repo}"): "delete_repository",
     ("POST", "/orgs/{org}/teams"): "create_organization_team",

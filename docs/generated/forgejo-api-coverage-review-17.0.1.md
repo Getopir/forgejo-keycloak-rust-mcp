@@ -35,6 +35,14 @@ the added endpoints above. The overlay requires `forgejo:pr:merge` and
 exact-payload approval and is limited to same-repository pull-request heads,
 never the repository default branch. No new endpoint becomes reachable.
 
+Release 4.15.0 adds a semantic overlay on the existing
+`PUT /repos/{owner}/{repo}/collaborators/{collaborator}` endpoint
+(`repoAddCollaborator`) under the org-admin scope with exact approval. The
+route already exists in `16.0.0`, so no new endpoint becomes reachable. The
+overlay was reachable from the operation registry before this review recorded
+it; the generated report now lists it, so the report's semantic-overlay count
+matches the catalog.
+
 The repository-milestone read tools add semantic overlays for the existing
 `GET /repos/{owner}/{repo}/milestones` and
 `GET /repos/{owner}/{repo}/milestones/{id}` routes under

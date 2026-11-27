@@ -7,8 +7,8 @@ Generated from the pinned Forgejo Swagger document.
 - SHA-256: `dc84d216e852f0eed59b29db80e0bcebd91e7b127d62ba31ebd0ed9432a60bc3`
 - Refresh review: `docs/generated/forgejo-api-coverage-review-17.0.1.md`
 - Total operations: `512`
-- Semantic overlay operations: `71`
-- Disabled metadata-only operations: `441`
+- Semantic overlay operations: `72`
+- Disabled metadata-only operations: `440`
 - Approval-required operations: `275`
 - Destructive operations: `75`
 - Admin operations: `51`
@@ -88,6 +88,7 @@ scope, risk class, output limit, and approval policy.
 | `create_branch` | `POST` | `/repos/{owner}/{repo}/branches` | `repoCreateBranch` | `write_mutating` | `yes` |
 | `delete_branch` | `DELETE` | `/repos/{owner}/{repo}/branches/{branch}` | `repoDeleteBranch` | `destructive` | `yes` |
 | `get_branch_status` | `GET` | `/repos/{owner}/{repo}/branches/{branch}` | `repoGetBranch` | `read_private` | `no` |
+| `grant_repository_collaborator_access` | `PUT` | `/repos/{owner}/{repo}/collaborators/{collaborator}` | `repoAddCollaborator` | `write_mutating` | `yes` |
 | `get_branch_status` | `GET` | `/repos/{owner}/{repo}/commits/{ref}/status` | `repoGetCombinedStatusByRef` | `read_private` | `no` |
 | `commit_repository_files` | `POST` | `/repos/{owner}/{repo}/contents` | `repoChangeFiles` | `write_mutating` | `yes` |
 | `get_repository_file` | `GET` | `/repos/{owner}/{repo}/contents/{filepath}` | `repoGetContents` | `read_private` | `no` |

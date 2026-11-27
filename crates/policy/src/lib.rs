@@ -1560,7 +1560,9 @@ mod tests {
             .iter()
             .filter(|endpoint| endpoint.exposure == EndpointExposure::SemanticOverlay)
             .count();
-        assert_eq!(semantic, 70);
+        // 70 reviewed overlays on main plus the two repository-milestone reads
+        // (#91) merged in here.
+        assert_eq!(semantic, 72);
         assert!(
             catalog
                 .endpoints
@@ -2075,8 +2077,10 @@ mod tests {
         }
         // The reviewed webhook reads add the `Hook` schema graph and the
         // reviewed webhook writes add the create and edit option schemas to the
-        // 16.0.0-to-17.0.1 comparison; every referenced field is checked above.
-        assert_eq!(seen.len(), 135);
+        // 16.0.0-to-17.0.1 comparison; the merged repository-milestone reads add
+        // the `Milestone` and `MilestoneList` graphs on top of those. Every
+        // referenced field is checked above.
+        assert_eq!(seen.len(), 137);
         let catalog = ForgejoApiCatalog::current().unwrap();
         let mut added = 0;
         for endpoint in &catalog.endpoints {
