@@ -2366,9 +2366,19 @@ pub enum ForgejoError {
     )]
     EmptyMilestoneUpdate,
     #[error(
-        "Forgejo 17.0.1 cannot clear a milestone deadline: PATCH ignores a null or zero due_on. This gateway refuses the request with `unsupported` instead of silently keeping the old deadline"
+        "Forgejo 17.0.1 cannot clear a milestone deadline: it ignores a null due_on and a zero-valued deadline. This gateway refuses an explicit clear (due_on:null or clear_due_on:true) with `unsupported` instead of silently keeping the old deadline"
     )]
     MilestoneDeadlineClearUnsupported,
+    #[error("expected_updated_at must be an RFC3339 timestamp with a timezone")]
+    InvalidMilestonePrecondition,
+    #[error(
+        "a different milestone (id {colliding_id}) is titled exactly \"{requested}\"; Forgejo may resolve the numeric milestone path by that name, so this write is refused"
+    )]
+    MilestoneNumericNameCollision { requested: u64, colliding_id: i64 },
+    #[error(
+        "could not verify that no other milestone is titled like the requested numeric id after {pages} result pages; the write is refused because a name fallback could target the wrong milestone"
+    )]
+    MilestoneNameFallbackUnverifiable { pages: u32 },
     #[error(
         "milestone precondition failed: expected updated_at {expected}, observed {actual}; nothing was written"
     )]
@@ -3612,6 +3622,51 @@ impl ForgejoClient {
         ))
     }
 
+    /// Refuse a write when another milestone is titled exactly like the
+    /// requested numeric id.
+    ///
+    /// Forgejo resolves `/milestones/{id}` first by numeric id and then by an
+    /// exact milestone-name lookup. If the requested id disappears between the
+    /// gateway's preflight read and the write, a milestone titled `"7"` would
+    /// be edited or deleted by a request for id 7. A bounded preflight list
+    /// detects that collision before any write; an unverifiable list refuses
+    /// the write rather than guessing.
+    pub async fn ensure_milestone_numeric_name_is_unique(
+        &self,
+        token: &str,
+        target: &MilestoneTarget,
+    ) -> Result<(), ForgejoError> {
+        const PAGE_LIMIT: u32 = 50;
+        const MAX_PAGES: u32 = 20;
+        let numeric = target.id.to_string();
+        for page in 1..=MAX_PAGES {
+            let (results, _) = self
+                .list_milestones(
+                    token,
+                    &target.repository,
+                    Some("all"),
+                    PageRequest {
+                        page,
+                        limit: PAGE_LIMIT,
+                    },
+                )
+                .await?;
+            for milestone in results.items {
+                if u64::try_from(milestone.id).ok() != Some(target.id) && milestone.title == numeric
+                {
+                    return Err(ForgejoError::MilestoneNumericNameCollision {
+                        requested: target.id,
+                        colliding_id: milestone.id,
+                    });
+                }
+            }
+            if results.next_cursor.is_none() {
+                return Ok(());
+            }
+        }
+        Err(ForgejoError::MilestoneNameFallbackUnverifiable { pages: MAX_PAGES })
+    }
+
     /// Read one repository milestone by its positive Forgejo milestone id.
     pub async fn repository_milestone(
         &self,
@@ -4376,12 +4431,13 @@ impl ForgejoClient {
                 body: bounded_utf8(&body, 4096),
             });
         }
-        // A name-fallback answer for the requested numeric id proves that the
-        // requested id no longer exists, so it is a successful delete
-        // confirmation rather than a different milestone.
+        // A 404 or a name-fallback answer for the requested numeric id means
+        // the requested id no longer exists, which confirms the delete. A
+        // milestone that still reads back, or an unreadable confirmation,
+        // cannot prove the outcome.
         match self.repository_milestone_optional(token, target).await {
+            Ok(None) | Err(ForgejoError::MilestoneIdMismatch { .. }) => {}
             Ok(Some(_)) | Err(_) => return Err(ForgejoError::MilestoneDeleteUnconfirmed),
-            Ok(None) => {}
         }
         Ok((status.as_u16(), before))
     }
@@ -8090,7 +8146,7 @@ impl CreateMilestoneOptions {
             Some(value) if value.trim().is_empty() => Err(ForgejoError::InvalidMilestoneDueOn),
             Some(value) => {
                 let value = value.trim();
-                if parse_rfc3339_epoch(value).is_none() {
+                if parse_rfc3339_epoch(value).is_none() || is_zero_deadline(value) {
                     return Err(ForgejoError::InvalidMilestoneDueOn);
                 }
                 Ok(Some(value.to_string()))
@@ -8147,7 +8203,7 @@ impl UpdateMilestoneOptions {
         if let Some(expected) = &self.expected_updated_at
             && parse_rfc3339_epoch(expected).is_none()
         {
-            return Err(ForgejoError::InvalidMilestoneDueOn);
+            return Err(ForgejoError::InvalidMilestonePrecondition);
         }
         Ok(())
     }
@@ -8170,6 +8226,9 @@ impl UpdateMilestoneOptions {
                 let value = value.trim();
                 if parse_rfc3339_epoch(value).is_none() {
                     return Err(ForgejoError::InvalidMilestoneDueOn);
+                }
+                if is_zero_deadline(value) {
+                    return Err(ForgejoError::MilestoneDeadlineClearUnsupported);
                 }
                 Ok(Some(value.to_string()))
             }
@@ -9049,6 +9108,11 @@ pub(crate) fn same_instant(left: Option<&str>, right: Option<&str>) -> bool {
         }
         _ => false,
     }
+}
+
+/// The Go zero time that Forgejo treats as "no deadline": 0001-01-01T00:00:00Z.
+fn is_zero_deadline(value: &str) -> bool {
+    parse_rfc3339_epoch(value) == parse_rfc3339_epoch("0001-01-01T00:00:00Z")
 }
 
 fn parse_rfc3339_epoch(value: &str) -> Option<i64> {
@@ -15984,6 +16048,13 @@ mod tests {
             CreateMilestoneOptions::from_body(Some(r#"{"title":"x","due_on":"2027-01-15"}"#))
                 .is_err()
         );
+        assert!(
+            CreateMilestoneOptions::from_body(Some(
+                r#"{"title":"x","due_on":"0001-01-01T00:00:00Z"}"#
+            ))
+            .is_err(),
+            "a zero deadline is not a creatable deadline; omit due_on instead"
+        );
         assert!(CreateMilestoneOptions::from_body(Some(r#"{"title":"x","extra":1}"#)).is_err());
         assert!(CreateMilestoneOptions::from_body(None).is_err());
     }
@@ -16005,10 +16076,16 @@ mod tests {
             UpdateMilestoneOptions::from_body(Some(r#"{"clear_due_on":true}"#)),
             Err(ForgejoError::MilestoneDeadlineClearUnsupported)
         ));
-        assert!(
-            UpdateMilestoneOptions::from_body(Some(r#"{"due_on":"0001-01-01T00:00:00Z"}"#)).is_ok(),
-            "a zero timestamp is a valid RFC3339 value; Forgejo treats it as a no-op"
-        );
+        assert!(matches!(
+            UpdateMilestoneOptions::from_body(Some(r#"{"due_on":"0001-01-01T00:00:00Z"}"#)),
+            Err(ForgejoError::MilestoneDeadlineClearUnsupported)
+        ));
+        assert!(matches!(
+            UpdateMilestoneOptions::from_body(Some(
+                r#"{"title":"New","expected_updated_at":"not-a-time"}"#
+            )),
+            Err(ForgejoError::InvalidMilestonePrecondition)
+        ));
         assert!(
             UpdateMilestoneOptions::from_body(Some(
                 r#"{"title":"New","expected_updated_at":"2026-11-10T09:00:00Z"}"#
@@ -16249,6 +16326,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn numeric_name_collision_guard_rejects_a_different_milestone_titled_like_the_id() {
+        let (address, server) = spawn_body_capture_server(vec![(
+            "200 OK",
+            r#"[{"id":9,"title":"7"},{"id":7,"title":"Ship"}]"#.to_string(),
+        )]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let target = MilestoneTarget::parse("rawholding/example@milestone/7").unwrap();
+        assert!(matches!(
+            client
+                .ensure_milestone_numeric_name_is_unique("token", &target)
+                .await,
+            Err(ForgejoError::MilestoneNumericNameCollision {
+                requested: 7,
+                colliding_id: 9
+            })
+        ));
+        assert_eq!(server.join().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn numeric_name_collision_guard_allows_the_target_itself_titled_like_the_id() {
+        let (address, server) = spawn_body_capture_server(vec![(
+            "200 OK",
+            r#"[{"id":7,"title":"7"},{"id":9,"title":"Other"}]"#.to_string(),
+        )]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let target = MilestoneTarget::parse("rawholding/example@milestone/7").unwrap();
+        client
+            .ensure_milestone_numeric_name_is_unique("token", &target)
+            .await
+            .unwrap();
+        assert_eq!(server.join().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
     async fn delete_milestone_requires_a_404_readback_after_the_delete() {
         let before = milestone_summary(&milestone_document(
             12,
@@ -16453,6 +16575,45 @@ mod tests {
         let requests = server.join().unwrap();
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&requests[0].1).unwrap(),
+            serde_json::json!({"milestone":0})
+        );
+    }
+
+    #[tokio::test]
+    async fn update_issue_milestone_clears_a_linked_milestone_successfully() {
+        let before = IssueMilestoneSnapshot {
+            resource_uri: "forgejo://issue/rawholding/example/44".to_string(),
+            number: 44,
+            title: "Task".to_string(),
+            state: Some("open".to_string()),
+            assignees: vec!["sa1".to_string()],
+            labels: vec!["bug".to_string()],
+            milestone: Some(MilestoneReference {
+                id: 12,
+                title: "Ship".to_string(),
+            }),
+            is_pull_request: false,
+        };
+        let (address, server) = spawn_body_capture_server(vec![(
+            "200 OK",
+            issue_with_milestone(44, None, "open", "Task", &["bug"], &["sa1"]),
+        )]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let target = NumberedTarget::parse("rawholding/example#44").unwrap();
+        let (updated, status) = client
+            .update_issue_milestone("token", &target, None, before)
+            .await
+            .unwrap();
+        assert_eq!(status, 200);
+        assert!(updated.changed);
+        assert_eq!(updated.issue.milestone, None);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&server.join().unwrap()[0].1).unwrap(),
             serde_json::json!({"milestone":0})
         );
     }

@@ -9283,7 +9283,10 @@ fn milestone_write_is_uncertain(err: &ForgejoError) -> bool {
         ForgejoError::Api { status, .. } => status.is_server_error(),
         ForgejoError::ResponseTooLarge { .. }
         | ForgejoError::MilestoneCreateUnconfirmed
-        | ForgejoError::MilestoneDeleteUnconfirmed => true,
+        | ForgejoError::MilestoneDeleteUnconfirmed
+        | ForgejoError::MilestoneReadbackMismatch { .. }
+        | ForgejoError::IssueMilestoneMismatch { .. }
+        | ForgejoError::IssueMilestoneSideEffect { .. } => true,
         _ => false,
     }
 }
@@ -9335,6 +9338,18 @@ async fn repository_milestone_write_response(
     }
 }
 
+fn milestone_options_error_response(
+    request_id: Uuid,
+    err: ForgejoError,
+) -> axum::response::Response {
+    let status = if matches!(err, ForgejoError::MilestoneDeadlineClearUnsupported) {
+        StatusCode::UNPROCESSABLE_ENTITY
+    } else {
+        StatusCode::BAD_REQUEST
+    };
+    error_response(status, request_id, &err.to_string())
+}
+
 async fn create_repository_milestone_response(
     request_id: Uuid,
     state: AppState,
@@ -9351,7 +9366,7 @@ async fn create_repository_milestone_response(
     };
     let options = match CreateMilestoneOptions::from_body(body.body.as_deref()) {
         Ok(options) => options,
-        Err(err) => return error_response(StatusCode::BAD_REQUEST, request_id, &err.to_string()),
+        Err(err) => return milestone_options_error_response(request_id, err),
     };
     if body.dry_run {
         let mapping = state
@@ -9494,7 +9509,7 @@ async fn update_repository_milestone_response(
     };
     let options = match UpdateMilestoneOptions::from_body(body.body.as_deref()) {
         Ok(options) => options,
-        Err(err) => return error_response(StatusCode::BAD_REQUEST, request_id, &err.to_string()),
+        Err(err) => return milestone_options_error_response(request_id, err),
     };
     if body.dry_run {
         let mapping = state
@@ -9642,6 +9657,29 @@ async fn update_repository_milestone_response(
         )
             .into_response();
     }
+    // Forgejo resolves the numeric milestone path by exact name when the id is
+    // absent. Refuse a write when another milestone is titled exactly like the
+    // requested id, so a concurrent id disappearance cannot edit it.
+    if let Err(err) = access
+        .forgejo
+        .ensure_milestone_numeric_name_is_unique(&access.token, &target)
+        .await
+    {
+        audit_decision(
+            request_id,
+            &principal,
+            Some(&access.mapping),
+            &body,
+            &decision,
+            AuditDecision::Deny,
+            None,
+        );
+        return forgejo_error_response(
+            request_id,
+            "Forgejo milestone name-collision preflight failed",
+            err,
+        );
+    }
     audit_decision(
         request_id,
         &principal,
@@ -9761,7 +9799,7 @@ async fn delete_repository_milestone_response(
     };
     let options = match DeleteMilestoneOptions::from_body(body.body.as_deref()) {
         Ok(options) => options,
-        Err(err) => return error_response(StatusCode::BAD_REQUEST, request_id, &err.to_string()),
+        Err(err) => return milestone_options_error_response(request_id, err),
     };
     if body.dry_run {
         let mapping = state
@@ -9869,6 +9907,29 @@ async fn delete_repository_milestone_response(
             &ForgejoError::MilestoneInUse { in_use: linked }.to_string(),
         );
     }
+    // Forgejo resolves the numeric milestone path by exact name when the id is
+    // absent. Refuse a delete when another milestone is titled exactly like the
+    // requested id, so a concurrent id disappearance cannot delete it.
+    if let Err(err) = access
+        .forgejo
+        .ensure_milestone_numeric_name_is_unique(&access.token, &target)
+        .await
+    {
+        audit_decision(
+            request_id,
+            &principal,
+            Some(&access.mapping),
+            &body,
+            &decision,
+            AuditDecision::Deny,
+            None,
+        );
+        return forgejo_error_response(
+            request_id,
+            "Forgejo milestone name-collision preflight failed",
+            err,
+        );
+    }
     audit_decision(
         request_id,
         &principal,
@@ -9900,6 +9961,67 @@ async fn delete_repository_milestone_response(
             return response;
         }
     };
+    // Re-read immediately before DELETE. The in-use guard is a preflight
+    // observation, not an upstream CAS; this narrows the window and the
+    // reported detached count is the latest observation.
+    let (before, _) = match access
+        .forgejo
+        .repository_milestone(&access.token, &target)
+        .await
+    {
+        Ok(result) => result,
+        Err(err) => {
+            audit_decision(
+                request_id,
+                &principal,
+                Some(&access.mapping),
+                &body,
+                &decision,
+                AuditDecision::DownstreamFailure,
+                forgejo_status_from_error(&err),
+            );
+            return forgejo_error_response(
+                request_id,
+                "Forgejo milestone re-read before delete failed",
+                err,
+            );
+        }
+    };
+    let Some(latest_linked) = before.in_use() else {
+        audit_decision(
+            request_id,
+            &principal,
+            Some(&access.mapping),
+            &body,
+            &decision,
+            AuditDecision::Deny,
+            None,
+        );
+        return error_response(
+            StatusCode::BAD_GATEWAY,
+            request_id,
+            "milestone re-read did not include both in-use counts; refusing to delete without them",
+        );
+    };
+    if latest_linked > 0 && !options.force {
+        audit_decision(
+            request_id,
+            &principal,
+            Some(&access.mapping),
+            &body,
+            &decision,
+            AuditDecision::Deny,
+            None,
+        );
+        return error_response(
+            StatusCode::CONFLICT,
+            request_id,
+            &ForgejoError::MilestoneInUse {
+                in_use: latest_linked,
+            }
+            .to_string(),
+        );
+    }
     let receipt = serde_json::json!({
         "operation": "delete_repository_milestone",
         "target": body.target,
@@ -9996,7 +10118,7 @@ async fn update_issue_milestone_response(
     };
     let options = match UpdateIssueMilestoneOptions::from_body(body.body.as_deref()) {
         Ok(options) => options,
-        Err(err) => return error_response(StatusCode::BAD_REQUEST, request_id, &err.to_string()),
+        Err(err) => return milestone_options_error_response(request_id, err),
     };
     let requested: Option<Option<u64>> = match options.requested_milestone() {
         Ok(requested) => requested,
@@ -11587,6 +11709,12 @@ fn forgejo_error_response(
             request_id,
             &format!("{prefix}: {err}"),
         ),
+        err @ (ForgejoError::MilestoneNumericNameCollision { .. }
+        | ForgejoError::MilestoneNameFallbackUnverifiable { .. }) => error_response(
+            StatusCode::CONFLICT,
+            request_id,
+            &format!("{prefix}: {err}"),
+        ),
         err @ (ForgejoError::InvalidMilestoneState
         | ForgejoError::InvalidMilestoneTarget
         | ForgejoError::InvalidMilestoneOptions
@@ -11594,6 +11722,7 @@ fn forgejo_error_response(
         | ForgejoError::InvalidMilestoneTitle
         | ForgejoError::InvalidMilestoneDescription
         | ForgejoError::InvalidMilestoneDueOn
+        | ForgejoError::InvalidMilestonePrecondition
         | ForgejoError::EmptyMilestoneUpdate) => error_response(
             StatusCode::BAD_REQUEST,
             request_id,
@@ -17773,10 +17902,12 @@ mod tests {
                 "200 OK",
                 milestone_fixture(12, "Ship", "open", None, 0, 0, "2026-11-10T09:00:00Z"),
             ),
+            ("200 OK", "[]".to_string()),
             (
                 "200 OK",
                 milestone_fixture(12, "Ship", "open", None, 0, 0, "2026-11-10T09:00:00Z"),
             ),
+            ("200 OK", "[]".to_string()),
             (
                 "200 OK",
                 milestone_fixture(12, "Ship more", "open", None, 0, 0, "2026-11-27T11:00:00Z"),
@@ -17799,12 +17930,14 @@ mod tests {
         assert_eq!(payload["result"]["update"]["changed_fields"][0], "title");
         assert_eq!(payload["result"]["update"]["concurrency"], "conditional");
         let requests = fixture.finish();
-        assert_eq!(requests.len(), 3);
-        assert!(requests[0].0.starts_with("GET "));
-        assert!(requests[1].0.starts_with("GET "));
-        assert!(requests[2].0.starts_with("PATCH "));
+        assert_eq!(requests.len(), 5);
+        assert!(requests[0].0.contains("/milestones/12"));
+        assert!(requests[1].0.contains("/milestones?"));
+        assert!(requests[2].0.contains("/milestones/12"));
+        assert!(requests[3].0.contains("/milestones?"));
+        assert!(requests[4].0.starts_with("PATCH "));
         assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&requests[2].1).unwrap(),
+            serde_json::from_str::<serde_json::Value>(&requests[4].1).unwrap(),
             serde_json::json!({"title": "Ship more"})
         );
         let _ = std::fs::remove_file(&approval_path);
@@ -17899,8 +18032,197 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn update_repository_milestone_refuses_a_numeric_name_collision() {
+        let fixture = IssueStateForgejo::start(vec![
+            (
+                "200 OK",
+                milestone_fixture(7, "Ship", "open", None, 0, 0, "2026-11-10T09:00:00Z"),
+            ),
+            ("200 OK", r#"[{"id":9,"title":"7"}]"#.to_string()),
+        ]);
+        let (state, approval_path) = milestone_state(&fixture);
+        let (status, payload) = call_milestone_operation(
+            state.clone(),
+            milestone_request(
+                "update_repository_milestone",
+                "rawholding/example@milestone/7",
+                r#"{"title":"New"}"#,
+                None,
+                false,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{payload}");
+        assert!(
+            payload["error"]
+                .as_str()
+                .unwrap()
+                .contains("titled exactly")
+        );
+        let requests = fixture.finish();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1].0.contains("/milestones?"));
+        let _ = std::fs::remove_file(&approval_path);
+    }
+
+    #[tokio::test]
+    async fn delete_repository_milestone_refuses_a_numeric_name_collision() {
+        let fixture = IssueStateForgejo::start(vec![
+            (
+                "200 OK",
+                milestone_fixture(7, "Ship", "open", None, 0, 0, "2026-11-10T09:00:00Z"),
+            ),
+            ("200 OK", r#"[{"id":9,"title":"7"}]"#.to_string()),
+        ]);
+        let (state, approval_path) = milestone_state(&fixture);
+        let (status, payload) = call_milestone_operation(
+            state.clone(),
+            milestone_request(
+                "delete_repository_milestone",
+                "rawholding/example@milestone/7",
+                r#"{"force":false}"#,
+                None,
+                false,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{payload}");
+        assert!(
+            payload["error"]
+                .as_str()
+                .unwrap()
+                .contains("titled exactly")
+        );
+        let requests = fixture.finish();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1].0.contains("/milestones?"));
+        let _ = std::fs::remove_file(&approval_path);
+    }
+
+    #[tokio::test]
+    async fn update_repository_milestone_deadline_clear_is_422() {
+        let fixture = IssueStateForgejo::start(vec![]);
+        let (state, approval_path) = milestone_state(&fixture);
+        for body in [
+            r#"{"due_on":null}"#,
+            r#"{"clear_due_on":true}"#,
+            r#"{"due_on":"0001-01-01T00:00:00Z"}"#,
+        ] {
+            let (status, payload) = call_milestone_operation(
+                state.clone(),
+                milestone_request(
+                    "update_repository_milestone",
+                    "rawholding/example@milestone/7",
+                    body,
+                    None,
+                    false,
+                ),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{body}: {payload}"
+            );
+            assert!(payload["error"].as_str().unwrap().contains("unsupported"));
+        }
+        fixture.finish();
+        let _ = std::fs::remove_file(&approval_path);
+    }
+
+    #[tokio::test]
+    async fn create_repository_milestone_5xx_is_uncertain() {
+        let fixture = IssueStateForgejo::start(vec![(
+            "500 Internal Server Error",
+            r#"{"message":"upstream failed"}"#.to_string(),
+        )]);
+        let (state, approval_path) = milestone_state(&fixture);
+        let (status, payload) = call_milestone_operation(
+            state.clone(),
+            milestone_request(
+                "create_repository_milestone",
+                "rawholding/example",
+                r#"{"title":"Ship"}"#,
+                None,
+                false,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{payload}");
+        assert_eq!(payload["outcome"], "uncertain");
+        assert_eq!(fixture.finish().len(), 1);
+        let _ = std::fs::remove_file(&approval_path);
+    }
+
+    #[tokio::test]
+    async fn delete_repository_milestone_without_approval_is_denied() {
+        let fixture = IssueStateForgejo::start(vec![
+            (
+                "200 OK",
+                milestone_fixture(12, "Ship", "open", None, 0, 0, "2026-11-10T09:00:00Z"),
+            ),
+            ("200 OK", "[]".to_string()),
+        ]);
+        let (state, approval_path) = milestone_state(&fixture);
+        let (status, payload) = call_milestone_operation(
+            state.clone(),
+            milestone_request(
+                "delete_repository_milestone",
+                "rawholding/example@milestone/12",
+                r#"{"force":false}"#,
+                None,
+                false,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{payload}");
+        let requests = fixture.finish();
+        assert_eq!(requests.len(), 2);
+        assert!(requests.iter().all(|(line, _)| line.starts_with("GET ")));
+        let _ = std::fs::remove_file(&approval_path);
+    }
+
+    #[tokio::test]
+    async fn milestone_dry_runs_do_not_call_forgejo() {
+        let fixture = IssueStateForgejo::start(vec![]);
+        let (state, approval_path) = milestone_state(&fixture);
+        for (operation, target, body) in [
+            (
+                "update_repository_milestone",
+                "rawholding/example@milestone/12",
+                r#"{"title":"New"}"#,
+            ),
+            (
+                "delete_repository_milestone",
+                "rawholding/example@milestone/12",
+                r#"{"force":true}"#,
+            ),
+            (
+                "update_issue_milestone",
+                "rawholding/example#44",
+                r#"{"milestone":12}"#,
+            ),
+        ] {
+            let (status, payload) = call_milestone_operation(
+                state.clone(),
+                milestone_request(operation, target, body, None, true),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{operation}: {payload}");
+            assert_eq!(payload["result"]["dry_run"], true, "{operation}");
+        }
+        fixture.finish();
+        let _ = std::fs::remove_file(&approval_path);
+    }
+
+    #[tokio::test]
     async fn forced_delete_reports_detached_issues_and_requires_404_readback() {
         let fixture = IssueStateForgejo::start(vec![
+            (
+                "200 OK",
+                milestone_fixture(12, "Ship", "open", None, 2, 1, "2026-11-10T09:00:00Z"),
+            ),
+            ("200 OK", "[]".to_string()),
             (
                 "200 OK",
                 milestone_fixture(12, "Ship", "open", None, 2, 1, "2026-11-10T09:00:00Z"),
@@ -17923,9 +18245,11 @@ mod tests {
         assert_eq!(payload["result"]["delete"]["detached_issues"], 3);
         assert_eq!(payload["result"]["delete"]["forced"], true);
         let requests = fixture.finish();
-        assert_eq!(requests.len(), 3);
-        assert!(requests[1].0.starts_with("DELETE "));
-        assert!(requests[2].0.starts_with("GET "));
+        assert_eq!(requests.len(), 5);
+        assert!(requests[1].0.contains("/milestones?"));
+        assert!(requests[2].0.contains("/milestones/12"));
+        assert!(requests[3].0.starts_with("DELETE "));
+        assert!(requests[4].0.starts_with("GET "));
         let _ = std::fs::remove_file(&approval_path);
     }
 

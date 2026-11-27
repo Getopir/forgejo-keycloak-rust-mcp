@@ -360,9 +360,14 @@ approval from a different mapped principal. Update PATCHes only supplied
 `title`, `description`, `state`, or `due_on`, optionally checks
 `expected_updated_at` before writing, and verifies every field after the write.
 Forgejo 17.0.1 cannot clear a deadline, so `due_on: null` and
-`clear_due_on: true` are refused as `unsupported` instead of silently keeping
-the old value. Delete refuses a milestone that still has linked issues unless
-`force: true`, reports the detached count, and requires a `404` readback.
+`clear_due_on: true`, or a zero-valued `due_on` are refused as `unsupported`
+instead of silently keeping the old value. Before update or delete the gateway
+lists milestones under a bounded cap and refuses with `409` when a different
+milestone's exact title equals the requested numeric id, so Forgejo's
+name-fallback cannot reach another milestone after a concurrent id
+disappearance. Delete re-reads the milestone immediately before `DELETE`,
+refuses a milestone that still has linked issues unless `force: true`, reports
+the latest observed detached count, and requires a `404` readback.
 
 `update_issue_milestone` accepts `owner/repository#number` and exactly one of
 `{"milestone": <positive id>}` or `{"clear_milestone": true}`. It requires
