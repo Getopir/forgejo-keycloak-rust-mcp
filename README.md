@@ -30,6 +30,7 @@ Clean-room Rust MCP gateway for Forgejo with Keycloak identity and Forgejo ACL e
 | `4.13.0` | Same compatibility line; adds the governed webhook write surface (`create_webhook`, `update_webhook`, `delete_webhook`, `test_webhook`) with exact-payload approval, reference-only secrets, and a URL allowlist |
 | `4.14.0` | Same compatibility line; adds gateway-owned durable operation receipts for exact pull-request merges, bound to the authenticated operation id, canonical payload digest, broker lease and fence, with restart reconciliation and pre-dispatch release refusal |
 | `4.15.0` | Same compatibility line; adds independently approved read/write repository collaborator grants with mapped administrator ACLs and bounded permission readback |
+| `4.16.0` | Same compatibility line; adds governed repository-milestone reads |
 
 Version `4.3.0` adds bounded action-run artifact metadata and an authenticated gateway download stream that never exposes the mapped Forgejo credential or artifact bytes through MCP. Version `4.0.0` makes final MCP `2026-07-28` the primary stateless protocol,
 adds `server/discover` and Streamable HTTP metadata validation, and retains the
@@ -64,6 +65,7 @@ This project does not copy or translate GPL implementation code from other Forge
 - Implemented: generated Forgejo API classification coverage pinned to the public Forgejo `17.0.1` Swagger document, with the `16.0.0` pin retained.
 - Shipped: bounded `get_branch_status` readback for one typed branch target and at most 50 commit-status summaries.
 - Shipped: bounded paginated `list_repository_branches` readback for repository branch cleanup and inventory.
+- Shipped: bounded `list_repository_milestones` and `get_repository_milestone` readback by Forgejo milestone id; the `milestone/` target marker keeps ids distinct from issue numbers.
 - Shipped: bounded `create_branch` execution from one named existing branch without exposing Forgejo credentials.
 - Remaining: arbitrary generated endpoint forwarding, unrelated administrator
   APIs, action-run deletion, release deletion/replacement, and release asset

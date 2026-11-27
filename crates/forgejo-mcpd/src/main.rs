@@ -17,7 +17,7 @@ use forgejo::{
     CreateBranchOptions, CreateIssueOptions, CreateOrganizationTeamOptions,
     CreatePullRequestOptions, CreateReleaseOptions, DeleteActionRunnerOptions, ForgejoClient,
     ForgejoError, GrantRepositoryCollaboratorAccessOptions, MergePullRequestOptions,
-    NumberedTarget, PageRequest, PullRequestReadback, REQUIRED_FORGEJO_VERSION,
+    MilestoneTarget, NumberedTarget, PageRequest, PullRequestReadback, REQUIRED_FORGEJO_VERSION,
     REVIEWER_SELECTION_RULE, RepositoryFileTarget, RepositoryFileWriteOptions, RepositoryMetadata,
     RepositoryTarget, RequestReviewersOptions, RunnerScopeTarget, UpdateBranchProtectionOptions,
     UpdateIssueStateOptions, UpdatePullRequestBranchOptions, UpdatePullRequestOptions,
@@ -1792,6 +1792,8 @@ fn mcp_operation_input_schema(operation: &str) -> serde_json::Value {
         "delete_repository",
         "list_repository_issues",
         "list_repository_assignees",
+        "list_repository_milestones",
+        "get_repository_milestone",
         "list_issue_comments",
         "create_issue",
         "create_issue_comment",
@@ -1851,6 +1853,12 @@ fn mcp_operation_input_schema(operation: &str) -> serde_json::Value {
             "list_webhooks" | "get_webhook" | "create_webhook" | "update_webhook"
             | "delete_webhook" | "test_webhook" => {
                 "owner/repository or forgejo://repository/owner/repository for repository hooks; a bare organization name or forgejo://organization/<name> for organization hooks. A bare name is never a repository. test_webhook accepts only a repository target."
+            }
+            "list_repository_milestones" => {
+                "owner/repository or forgejo://repository/owner/repository. This read is repository-scoped and takes no milestone id."
+            }
+            "get_repository_milestone" => {
+                "owner/repository@milestone/<id> or forgejo://milestone/owner/repository/<id>; the id is the positive Forgejo milestone id returned by list_repository_milestones, never an issue number or pull-request index."
             }
             _ => "Typed Forgejo target for this operation.",
         };
@@ -1940,6 +1948,7 @@ fn mcp_operation_input_schema(operation: &str) -> serde_json::Value {
         "list_repository_branches",
         "list_repository_issues",
         "list_issue_comments",
+        "list_repository_milestones",
         "list_pull_requests",
         "list_pull_request_reviews",
         "list_releases",
@@ -1974,6 +1983,18 @@ fn mcp_operation_input_schema(operation: &str) -> serde_json::Value {
             &mut properties,
             "state",
             serde_json::json!({"type": "string"}),
+        );
+    }
+    if operation == "list_repository_milestones" {
+        add(
+            &mut properties,
+            "state",
+            serde_json::json!({
+                "type": "string",
+                "enum": ["open", "closed", "all"],
+                "default": "open",
+                "description": "Milestone state filter; defaults to open. An empty list is a real empty page."
+            }),
         );
     }
     if matches!(
@@ -2835,12 +2856,17 @@ async fn execute_mcp_operation_for_principal(
             "list_pull_requests"
             | "list_pull_request_reviews"
             | "list_issue_comments"
+            | "list_repository_milestones"
             | "list_releases"
             | "list_action_runs"
             | "list_action_run_artifacts"
             | "list_notifications"
             | "list_wiki_pages" => {
                 return phase2_list_response(request_id, state, principal, body, decision).await;
+            }
+            "get_repository_milestone" => {
+                return repository_milestone_response(request_id, state, principal, body, decision)
+                    .await;
             }
             "get_pull_request_diff" => {
                 return pull_request_diff_response(request_id, state, principal, body, decision)
@@ -6384,6 +6410,64 @@ async fn create_issue_response(
         .into_response()
 }
 
+async fn repository_milestone_response(
+    request_id: Uuid,
+    state: AppState,
+    principal: identity::Principal,
+    body: McpProbeRequest,
+    decision: policy::PolicyDecision,
+) -> axum::response::Response {
+    let target = match parse_milestone_target(&body, request_id) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let access = match forgejo_access(&state, &principal, request_id) {
+        Ok(access) => access,
+        Err(response) => return response,
+    };
+    let (milestone, forgejo_status) = match access
+        .forgejo
+        .repository_milestone(&access.token, &target)
+        .await
+    {
+        Ok(result) => result,
+        Err(err) => {
+            return forgejo_error_response(request_id, "Forgejo milestone lookup failed", err);
+        }
+    };
+    audit_success(
+        request_id,
+        &principal,
+        &access.mapping,
+        &body,
+        &decision,
+        forgejo_status,
+    );
+    (
+        StatusCode::OK,
+        Json(McpResponse {
+            request_id,
+            subject: principal.subject,
+            oauth_client: principal.oauth_client,
+            preferred_username: principal.preferred_username,
+            forgejo_login: Some(access.mapping.forgejo_login.clone()),
+            forgejo_user_id: access.mapping.forgejo_user_id,
+            trusted_delegation_headers: state.trusted_headers.delegated_headers(&access.mapping),
+            operation: body.operation,
+            allowed: true,
+            reason: "required scope present and Forgejo milestone returned".to_string(),
+            required_scope: decision.required_scope.to_string(),
+            approval_required: decision.approval_required,
+            target: body.target,
+            repository: None,
+            result: Some(serde_json::to_value(milestone).unwrap_or_default()),
+            limit: None,
+            next_cursor: None,
+        }),
+    )
+        .into_response()
+}
+
 async fn get_wiki_page_response(
     request_id: Uuid,
     state: AppState,
@@ -7672,6 +7756,26 @@ async fn phase2_list_response(
                 }
                 Err(err) => {
                     return forgejo_error_response(request_id, "Forgejo assignee list failed", err);
+                }
+            }
+        }
+        "list_repository_milestones" => {
+            let target = match parse_repository_target(&body, request_id) {
+                Ok(target) => target,
+                Err(response) => return response,
+            };
+            match access
+                .forgejo
+                .list_milestones(&access.token, &target, body.state.as_deref(), page)
+                .await
+            {
+                Ok((page, status)) => (serde_json::to_value(&page).unwrap_or_default(), status),
+                Err(err) => {
+                    return forgejo_error_response(
+                        request_id,
+                        "Forgejo milestone list failed",
+                        err,
+                    );
                 }
             }
         }
@@ -9717,6 +9821,22 @@ fn parse_numbered_target(
         .map_err(|err| error_response(StatusCode::BAD_REQUEST, request_id, &err.to_string()))
 }
 
+#[allow(clippy::result_large_err)]
+fn parse_milestone_target(
+    body: &McpProbeRequest,
+    request_id: Uuid,
+) -> Result<MilestoneTarget, axum::response::Response> {
+    let Some(target) = body.target.as_deref() else {
+        return Err(error_response(
+            StatusCode::BAD_REQUEST,
+            request_id,
+            "target is required: owner/repository@milestone/<id> or forgejo://milestone/owner/repository/<id>",
+        ));
+    };
+    MilestoneTarget::parse(target)
+        .map_err(|err| error_response(StatusCode::BAD_REQUEST, request_id, &err.to_string()))
+}
+
 fn pr_number_from_target(target: &str) -> Option<u64> {
     NumberedTarget::parse(target)
         .ok()
@@ -9804,6 +9924,18 @@ fn forgejo_error_response(
             request_id,
             &format!("{prefix}: {err}"),
         ),
+        err @ ForgejoError::MilestoneIdMismatch { .. } => error_response(
+            StatusCode::NOT_FOUND,
+            request_id,
+            &format!("{prefix}: {err}"),
+        ),
+        err @ (ForgejoError::InvalidMilestoneState | ForgejoError::InvalidMilestoneTarget) => {
+            error_response(
+                StatusCode::BAD_REQUEST,
+                request_id,
+                &format!("{prefix}: {err}"),
+            )
+        }
         err => error_response(StatusCode::BAD_GATEWAY, request_id, &err.to_string()),
     }
 }
@@ -10273,6 +10405,276 @@ mod tests {
             .unwrap();
         assert!(description.contains("owner/repository#pull/<number>"));
         assert!(description.contains("owner/repository#number"));
+    }
+
+    #[test]
+    fn milestone_tool_schemas_require_typed_targets_and_a_state_enum() {
+        let list = crate::mcp_operation_input_schema("list_repository_milestones");
+        assert_eq!(list["required"], serde_json::json!(["target"]));
+        assert_eq!(
+            list["properties"]["state"]["enum"],
+            serde_json::json!(["open", "closed", "all"])
+        );
+        assert_eq!(list["properties"]["limit"]["minimum"], 1);
+        assert_eq!(list["properties"]["cursor"]["type"], "string");
+
+        let get = crate::mcp_operation_input_schema("get_repository_milestone");
+        assert_eq!(get["required"], serde_json::json!(["target"]));
+        assert!(get["properties"].get("limit").is_none());
+        let description = get["properties"]["target"]["description"]
+            .as_str()
+            .expect("target description");
+        assert!(description.contains("@milestone/<id>"));
+        assert!(description.contains("never an issue number"));
+    }
+
+    #[test]
+    fn milestone_tools_follow_the_issue_read_scope_filter() {
+        let registry = OperationRegistry::current();
+        let issue_read = mcp_tool_descriptors(
+            &registry,
+            &BTreeSet::from(["forgejo:issue:read".to_string()]),
+        );
+        for name in ["list_repository_milestones", "get_repository_milestone"] {
+            let tool = issue_read
+                .iter()
+                .find(|tool| tool["name"] == name)
+                .unwrap_or_else(|| panic!("{name} must be visible with forgejo:issue:read"));
+            assert_eq!(tool["_meta"]["forgejo/requiredScope"], "forgejo:issue:read");
+            assert_eq!(tool["_meta"]["forgejo/risk"], "read_private");
+            assert_eq!(
+                tool["_meta"]["forgejo/approvalRequired"],
+                serde_json::json!(false)
+            );
+        }
+
+        let repo_read = mcp_tool_descriptors(
+            &registry,
+            &BTreeSet::from(["forgejo:repo:read".to_string()]),
+        );
+        for name in ["list_repository_milestones", "get_repository_milestone"] {
+            assert!(
+                !repo_read.iter().any(|tool| tool["name"] == name),
+                "{name} must stay hidden without forgejo:issue:read"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn milestone_list_returns_a_bounded_page_with_state_and_cursor() {
+        let upstream = serde_json::json!([{
+            "id": 7,
+            "title": "Research ↔ Plan",
+            "description": "Governed setup",
+            "state": "open",
+            "open_issues": 3,
+            "closed_issues": 1,
+            "due_on": "2027-01-14T00:00:00Z",
+            "created_at": "2026-11-21T10:00:00Z",
+            "updated_at": "2026-11-21T10:00:00Z",
+            "closed_at": null
+        }])
+        .to_string();
+        let fixture = ActionDispatcherFixture::with_scope(
+            vec![(200, "application/json", upstream)],
+            65_536,
+            "forgejo:issue:read",
+        );
+        let (status, bytes, requests, _events, _audit_text) = fixture
+            .call_arguments(
+                "list_repository_milestones",
+                serde_json::json!({"target":"rawholding/example","state":"open","limit":1}),
+                false,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let payload: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(payload["result"]["items"][0]["id"], 7);
+        assert_eq!(payload["result"]["items"][0]["state"], "open");
+        assert_eq!(
+            payload["result"]["items"][0]["resource_uri"],
+            "forgejo://milestone/rawholding/example/7"
+        );
+        assert_eq!(payload["result"]["limit"], 1);
+        assert_eq!(payload["next_cursor"], "2");
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0]
+                .0
+                .contains("/api/v1/repos/rawholding/example/milestones?page=1&limit=1&state=open"),
+            "{}",
+            requests[0].0
+        );
+        assert!(requests[0].1, "mapped token must be sent");
+    }
+
+    #[tokio::test]
+    async fn milestone_get_returns_the_bound_milestone_and_keeps_404_honest() {
+        let upstream = serde_json::json!({
+            "id": 7,
+            "title": "Research ↔ Plan",
+            "state": "open",
+            "open_issues": 0,
+            "closed_issues": 0,
+            "created_at": "2026-11-21T10:00:00Z",
+            "updated_at": "2026-11-21T10:00:00Z"
+        })
+        .to_string();
+        let fixture = ActionDispatcherFixture::with_scope(
+            vec![(200, "application/json", upstream)],
+            65_536,
+            "forgejo:issue:read",
+        );
+        let (status, bytes, requests, _events, _audit) = fixture
+            .call_arguments(
+                "get_repository_milestone",
+                serde_json::json!({"target":"rawholding/example@milestone/7"}),
+                false,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let payload: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(payload["result"]["id"], 7);
+        assert_eq!(
+            payload["result"]["resource_uri"],
+            "forgejo://milestone/rawholding/example/7"
+        );
+        assert!(
+            requests[0]
+                .0
+                .contains("/api/v1/repos/rawholding/example/milestones/7"),
+            "{}",
+            requests[0].0
+        );
+
+        let fixture = ActionDispatcherFixture::with_scope(
+            vec![(
+                404,
+                "application/json",
+                r#"{"message":"not found"}"#.to_string(),
+            )],
+            65_536,
+            "forgejo:issue:read",
+        );
+        let (status, _bytes, _requests, _events, _audit) = fixture
+            .call_arguments(
+                "get_repository_milestone",
+                serde_json::json!({"target":"rawholding/example@milestone/99"}),
+                false,
+            )
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn milestone_get_rejects_a_forgejo_name_fallback_result() {
+        // Forgejo resolves `/milestones/{id}` by id first and then by exact
+        // name. A milestone titled "7" with a different real id must not be
+        // reported as the requested id; the returned id and URI must agree.
+        let upstream = serde_json::json!({
+            "id": 9,
+            "title": "7",
+            "state": "open",
+            "open_issues": 0,
+            "closed_issues": 0
+        })
+        .to_string();
+        let fixture = ActionDispatcherFixture::with_scope(
+            vec![(200, "application/json", upstream)],
+            65_536,
+            "forgejo:issue:read",
+        );
+        let (status, bytes, requests, _events, _audit) = fixture
+            .call_arguments(
+                "get_repository_milestone",
+                serde_json::json!({"target":"rawholding/example@milestone/7"}),
+                false,
+            )
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let payload: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(
+            payload["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("name fallback is not accepted")
+        );
+        assert_eq!(requests.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn milestone_list_returns_an_empty_page_without_inventing_items() {
+        let fixture = ActionDispatcherFixture::with_scope(
+            vec![(200, "application/json", "[]".to_string())],
+            65_536,
+            "forgejo:issue:read",
+        );
+        let (status, bytes, requests, _events, _audit) = fixture
+            .call_arguments(
+                "list_repository_milestones",
+                serde_json::json!({"target":"rawholding/example"}),
+                false,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let payload: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(payload["result"]["items"], serde_json::json!([]));
+        assert!(payload["result"]["next_cursor"].is_null());
+        assert!(
+            requests[0].0.contains("state=open"),
+            "default state must be open: {}",
+            requests[0].0
+        );
+    }
+
+    #[tokio::test]
+    async fn milestone_get_maps_an_upstream_forbidden_response() {
+        let fixture = ActionDispatcherFixture::with_scope(
+            vec![(
+                403,
+                "application/json",
+                r#"{"message":"forbidden"}"#.to_string(),
+            )],
+            65_536,
+            "forgejo:issue:read",
+        );
+        let (status, _bytes, _requests, _events, _audit) = fixture
+            .call_arguments(
+                "get_repository_milestone",
+                serde_json::json!({"target":"rawholding/example@milestone/7"}),
+                false,
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn milestone_reads_reject_issue_numbers_and_unknown_states_before_forgejo() {
+        for (operation, arguments) in [
+            (
+                "list_repository_milestones",
+                serde_json::json!({"target":"rawholding/example","state":"in_progress"}),
+            ),
+            (
+                "get_repository_milestone",
+                serde_json::json!({"target":"rawholding/example#7"}),
+            ),
+            (
+                "get_repository_milestone",
+                serde_json::json!({"target":"rawholding/example@milestone/0"}),
+            ),
+        ] {
+            let fixture = ActionDispatcherFixture::with_scope(vec![], 1024, "forgejo:issue:read");
+            let (status, bytes, requests, _events, _audit) =
+                fixture.call_arguments(operation, arguments, false).await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{operation}: {}",
+                String::from_utf8_lossy(&bytes)
+            );
+            assert!(requests.is_empty(), "{operation} must not call Forgejo");
+        }
     }
 
     fn issue_comment_response() -> (u16, &'static str, String) {

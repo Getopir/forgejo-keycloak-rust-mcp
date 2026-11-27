@@ -35,6 +35,21 @@ the added endpoints above. The overlay requires `forgejo:pr:merge` and
 exact-payload approval and is limited to same-repository pull-request heads,
 never the repository default branch. No new endpoint becomes reachable.
 
+Release 4.15.0 adds a semantic overlay on the existing
+`PUT /repos/{owner}/{repo}/collaborators/{collaborator}` endpoint
+(`repoAddCollaborator`) under the org-admin scope with exact approval. The
+route already exists in `16.0.0`, so no new endpoint becomes reachable. The
+overlay was reachable from the operation registry before this review recorded
+it; the generated report now lists it, so the report's semantic-overlay count
+matches the catalog.
+
+The repository-milestone read tools add semantic overlays for the existing
+`GET /repos/{owner}/{repo}/milestones` and
+`GET /repos/{owner}/{repo}/milestones/{id}` routes under
+`forgejo:issue:read`. Both routes were already present in `16.0.0` and remain
+read-only; no new endpoint becomes reachable and no write or lifecycle
+operation is exposed.
+
 The same-run and guarded failed-PR job rerun overlays use repository-write with
 no additional approval. Failed-job retry requires explicit authorization for ALL
 parent-run artifacts to be invalidated and dependent jobs to rerun. The declared API accepts finished runs and acknowledges with HTTP 204.
