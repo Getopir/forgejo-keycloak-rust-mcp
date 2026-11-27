@@ -263,7 +263,7 @@ fn issue_url_parts(url: &str) -> Option<(&str, &str, &str, u64)> {
 /// same-repository issue becomes a link reference, because Forgejo never applies
 /// a closing keyword to one. References to another repository are dropped.
 fn normalize_references(body: &str, repository: Option<&str>) -> String {
-    let cleaned = body.replace(LINK_START, " ").replace(LINK_END, " ");
+    let cleaned = body.replace([LINK_START, LINK_END], " ");
     let linked = markdown_link()
         .replace_all(&cleaned, |captures: &regex::Captures| {
             let Some((url_owner, url_name, kind, number)) = captures
