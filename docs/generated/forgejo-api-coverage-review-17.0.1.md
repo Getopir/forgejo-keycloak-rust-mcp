@@ -43,12 +43,24 @@ overlay was reachable from the operation registry before this review recorded
 it; the generated report now lists it, so the report's semantic-overlay count
 matches the catalog.
 
-The repository-milestone read tools add semantic overlays for the existing
-`GET /repos/{owner}/{repo}/milestones` and
+The 4.16.0 repository-milestone read tools add semantic overlays for the
+existing `GET /repos/{owner}/{repo}/milestones` and
 `GET /repos/{owner}/{repo}/milestones/{id}` routes under
 `forgejo:issue:read`. Both routes were already present in `16.0.0` and remain
-read-only; no new endpoint becomes reachable and no write or lifecycle
-operation is exposed.
+read-only.
+
+Release 4.17.0 adds semantic overlays on the existing
+`POST /repos/{owner}/{repo}/milestones`,
+`PATCH /repos/{owner}/{repo}/milestones/{id}`, and
+`DELETE /repos/{owner}/{repo}/milestones/{id}` routes under
+`forgejo:issue:write`. Create is additive and audited without a second
+principal; update and delete require an independent exact-payload approval,
+and an in-use delete additionally requires `force: true`. The milestone-only
+issue link adds a second reviewed operation, `update_issue_milestone`, to the
+existing issue PATCH endpoint already used by `update_issue_state`; the
+endpoint row therefore names both reviewed operations. All four routes were
+already present in `16.0.0`; no new endpoint becomes reachable, and the
+gateway exposes no generic milestone or issue edit.
 
 The same-run and guarded failed-PR job rerun overlays use repository-write with
 no additional approval. Failed-job retry requires explicit authorization for ALL

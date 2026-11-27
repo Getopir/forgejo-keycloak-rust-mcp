@@ -67,6 +67,10 @@ The endpoint validates the token and evaluates policy for these registered opera
 - `list_issue_comments`
 - `create_issue`
 - `create_issue_comment`
+- `update_issue_milestone`
+- `create_repository_milestone`
+- `update_repository_milestone`
+- `delete_repository_milestone`
 - `list_pull_requests`
 - `create_pull_request`
 - `update_pull_request`
@@ -338,3 +342,36 @@ the [full reference](../mcp-functions.md#governed-pull-request-branch-update).
 A dry run validates inputs and performs bounded mapped repository administrator, username and current permission reads without consuming an approval or sending PUT. It returns before_permission, would_change and already_satisfied for reconciliation. Execution verifies the repository administrator ACL and existing username, then reads effective permissions. A verified equal or stronger permission returns `already_satisfied:true` without PUT. Missing, unreadable or unknown permission data fails closed; HTTP 404 is not treated as no access. A weaker verified permission permits one PUT and bounded fresh permission readback. Results contain only username, requested/before/after permissions and change flags; normal audit records bind the principal, operation, target, decision and downstream status.
 
 The complete operation, including gateway-local serialization, has the configured Forgejo request deadline; individual JSON responses are capped at 16KiB. Requests using the same shared client are serialized, including differently cased repository/user aliases. Forgejo collaborator PUT has no compare-and-swap: a simultaneous external administrator can race the permission read and write. Coordinate external permission writers; this operation preserves observed stronger access but does not promise globally monotonic permissions. No mutation is automatically replayed after a timeout, refusal or failed readback. Inspect current access before obtaining a new exact approval.
+
+## Repository milestone lifecycle
+
+`create_repository_milestone` accepts a typed `owner/repository` target and a
+body with `title`, optional `description`, optional `state` (`open`/`closed`,
+default `open`), and optional RFC3339 `due_on`. It requires
+`forgejo:issue:write`, sends exactly one POST, and verifies the returned id,
+title, state, and requested deadline instant. A timeout or 5xx after the POST
+is reported as `outcome: "uncertain"` with a reconciliation receipt; the
+gateway never retries the create.
+
+`update_repository_milestone` and `delete_repository_milestone` use
+`owner/repository@milestone/<id>` or
+`forgejo://milestone/owner/repository/<id>` and require a single-use exact
+approval from a different mapped principal. Update PATCHes only supplied
+`title`, `description`, `state`, or `due_on`, optionally checks
+`expected_updated_at` before writing, and verifies every field after the write.
+Forgejo 17.0.1 cannot clear a deadline, so `due_on: null` and
+`clear_due_on: true`, or a zero-valued `due_on` are refused as `unsupported`
+instead of silently keeping the old value. Before update or delete the gateway
+lists milestones under a bounded cap and refuses with `409` when a different
+milestone's exact title equals the requested numeric id, so Forgejo's
+name-fallback cannot reach another milestone after a concurrent id
+disappearance. Delete re-reads the milestone immediately before `DELETE`,
+refuses a milestone that still has linked issues unless `force: true`, reports
+the latest observed detached count, and requires a `404` readback.
+
+`update_issue_milestone` accepts `owner/repository#number` and exactly one of
+`{"milestone": <positive id>}` or `{"clear_milestone": true}`. It requires
+approval, confirms the milestone resolves in the same repository, sends a
+milestone-only PATCH, and verifies that state, title, labels, and assignees
+are unchanged. See the
+[full reference](../mcp-functions.md#repository-milestone-lifecycle).

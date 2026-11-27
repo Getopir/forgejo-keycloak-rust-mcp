@@ -84,6 +84,15 @@ pub struct ForgejoApiEndpoint {
     pub approval_required: bool,
     pub exposure: EndpointExposure,
     pub semantic_operation: Option<String>,
+    /// Additional reviewed MCP operations reachable through the same endpoint.
+    ///
+    /// Forgejo has no separate issue-milestone route, so `update_issue_milestone`
+    /// shares the reviewed issue PATCH endpoint with `update_issue_state`. The
+    /// primary `semantic_operation` stays the one used for endpoint-level risk
+    /// and approval classification; this list keeps the operation-to-endpoint
+    /// coverage honest without duplicating the endpoint row.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_semantic_operations: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -295,6 +304,34 @@ impl OperationRegistry {
                 risk: RiskClass::WriteMutating,
                 approval_required: true,
                 description: "Open or close one issue, optionally with a bounded title, labels or assignees, after independent exact-payload approval.",
+            },
+            Operation {
+                name: "update_issue_milestone",
+                scope: "forgejo:issue:write",
+                risk: RiskClass::WriteMutating,
+                approval_required: true,
+                description: "Set or clear the milestone on one existing issue with a milestone-only edit, after independent exact-payload approval, and verify state, title, labels and assignees are unchanged.",
+            },
+            Operation {
+                name: "create_repository_milestone",
+                scope: "forgejo:issue:write",
+                risk: RiskClass::WriteAdditive,
+                approval_required: false,
+                description: "Create one repository milestone with title, description, state, and optional due_on; verify the returned document and never replay an uncertain create.",
+            },
+            Operation {
+                name: "update_repository_milestone",
+                scope: "forgejo:issue:write",
+                risk: RiskClass::WriteMutating,
+                approval_required: true,
+                description: "PATCH only supplied milestone fields after independent exact-payload approval, refuse an unsupported deadline clear, and verify each field by readback.",
+            },
+            Operation {
+                name: "delete_repository_milestone",
+                scope: "forgejo:issue:write",
+                risk: RiskClass::Destructive,
+                approval_required: true,
+                description: "Delete one repository milestone after independent exact-payload approval; refuse a linked-issue delete without force and confirm the milestone no longer reads back.",
             },
             Operation {
                 name: "list_repository_assignees",
@@ -881,6 +918,10 @@ fn classify_endpoint(
         .filter(|value| !value.is_empty());
     let target_type = classify_target_type(path, &tags);
     let semantic_operation = semantic_operation(&method, path).map(ToString::to_string);
+    let additional_semantic_operations = additional_semantic_operations(&method, path)
+        .iter()
+        .map(|operation| (*operation).to_string())
+        .collect::<Vec<_>>();
     // The generated classifier treats every `/hooks` path as secret-bearing,
     // which is right for reads and for the credential fields. The reviewed
     // write contract names a different risk for the mutating operations, so
@@ -889,6 +930,7 @@ fn classify_endpoint(
     let risk = match semantic_operation.as_deref() {
         Some("create_webhook" | "update_webhook") => RiskClass::WriteMutating,
         Some("test_webhook") => RiskClass::NetworkEgress,
+        Some("create_repository_milestone") => RiskClass::WriteAdditive,
         _ => classify_risk(&method, path, operation_id.as_deref(), target_type),
     };
     let approval_required = !matches!(
@@ -927,6 +969,7 @@ fn classify_endpoint(
             EndpointExposure::Disabled
         },
         semantic_operation,
+        additional_semantic_operations,
     }
 }
 
@@ -990,6 +1033,16 @@ fn classify_risk(
     }
 }
 
+/// Reviewed MCP operations that share one Forgejo endpoint with another
+/// semantic operation. The primary operation owns endpoint risk/approval
+/// metadata; these are still reviewed and covered.
+fn additional_semantic_operations(method: &str, path: &str) -> &'static [&'static str] {
+    match (method, path) {
+        ("PATCH", "/repos/{owner}/{repo}/issues/{index}") => &["update_issue_milestone"],
+        _ => &[],
+    }
+}
+
 fn semantic_operation(method: &str, path: &str) -> Option<&'static str> {
     match (method, path) {
         ("GET", "/repos/{owner}/{repo}") => Some("list_repository_metadata"),
@@ -1020,6 +1073,9 @@ fn semantic_operation(method: &str, path: &str) -> Option<&'static str> {
         ("POST", "/repos/{owner}/{repo}/issues/{index}/comments") => Some("create_issue_comment"),
         ("GET", "/repos/{owner}/{repo}/issues/{index}/comments") => Some("list_issue_comments"),
         ("PATCH", "/repos/{owner}/{repo}/issues/{index}") => Some("update_issue_state"),
+        ("POST", "/repos/{owner}/{repo}/milestones") => Some("create_repository_milestone"),
+        ("PATCH", "/repos/{owner}/{repo}/milestones/{id}") => Some("update_repository_milestone"),
+        ("DELETE", "/repos/{owner}/{repo}/milestones/{id}") => Some("delete_repository_milestone"),
         ("GET", "/repos/{owner}/{repo}/pulls") => Some("list_pull_requests"),
         ("POST", "/repos/{owner}/{repo}/pulls") => Some("create_pull_request"),
         ("PATCH", "/repos/{owner}/{repo}/pulls/{index}") => Some("update_pull_request"),
@@ -1560,9 +1616,9 @@ mod tests {
             .iter()
             .filter(|endpoint| endpoint.exposure == EndpointExposure::SemanticOverlay)
             .count();
-        // 70 reviewed overlays on main plus the two repository-milestone reads
-        // (#91) merged in here.
-        assert_eq!(semantic, 72);
+        // 72 reviewed overlays after the merged milestone reads, plus the three
+        // milestone write routes added by Milestones B.
+        assert_eq!(semantic, 75);
         assert!(
             catalog
                 .endpoints
@@ -1765,6 +1821,12 @@ mod tests {
                 registry.operation(operation).is_ok(),
                 "{operation} must be a registered policy operation"
             );
+            for additional in &endpoint.additional_semantic_operations {
+                assert!(
+                    registry.operation(additional).is_ok(),
+                    "{additional} must be a registered policy operation"
+                );
+            }
         }
     }
 
@@ -1941,7 +2003,13 @@ mod tests {
         let actual = catalog
             .endpoints
             .iter()
-            .filter_map(|endpoint| endpoint.semantic_operation.as_deref())
+            .flat_map(|endpoint| {
+                endpoint
+                    .semantic_operation
+                    .iter()
+                    .chain(endpoint.additional_semantic_operations.iter())
+                    .map(String::as_str)
+            })
             .collect::<BTreeSet<_>>();
         let expected = BTreeSet::from([
             "grant_repository_collaborator_access",
@@ -1950,6 +2018,7 @@ mod tests {
             "create_branch",
             "create_issue",
             "create_issue_comment",
+            "create_repository_milestone",
             "create_pull_request",
             "create_release",
             "create_repository_file",
@@ -1958,6 +2027,7 @@ mod tests {
             "delete_branch",
             "delete_action_runner",
             "delete_repository",
+            "delete_repository_milestone",
             "delete_webhook",
             "download_action_artifact",
             "dispatch_workflow",
@@ -1994,6 +2064,8 @@ mod tests {
             "update_pull_request",
             "update_pull_request_branch",
             "update_issue_state",
+            "update_issue_milestone",
+            "update_repository_milestone",
             "update_branch_protection",
             "update_repository",
             "update_repository_file",
@@ -2078,9 +2150,10 @@ mod tests {
         // The reviewed webhook reads add the `Hook` schema graph and the
         // reviewed webhook writes add the create and edit option schemas to the
         // 16.0.0-to-17.0.1 comparison; the merged repository-milestone reads add
-        // the `Milestone` and `MilestoneList` graphs on top of those. Every
+        // the `Milestone` and `MilestoneList` graphs, and the milestone writes
+        // add `CreateMilestoneOption` and `EditMilestoneOption`. Every
         // referenced field is checked above.
-        assert_eq!(seen.len(), 137);
+        assert_eq!(seen.len(), 139);
         let catalog = ForgejoApiCatalog::current().unwrap();
         let mut added = 0;
         for endpoint in &catalog.endpoints {
