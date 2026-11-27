@@ -2,17 +2,24 @@
 
 //! Repository-scoped PR admission shared by gateway processes on one durable store.
 
-use crate::forgejo::{ForgejoClient, ForgejoError, RepositoryTarget};
+use crate::forgejo::{ForgejoClient, ForgejoError, PullRequestSummary, RepositoryTarget};
 use crate::hex::lower_hex;
+use audit::now_epoch_ms;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 const MAX_STATE_BYTES: u64 = 1024 * 1024;
+const MAX_RECONCILIATION_REPORT_BYTES: usize = 256 * 1024;
+/// Bound the evidence list so one report cannot grow without limit. Every
+/// settled reservation is still released; an omitted tail is marked.
+const MAX_RECONCILIATION_ENTRIES: usize = 64;
+/// Retained attempts always need an independent operator, never an expiry.
+const REPAIR_OWNER: &str = "gateway-operator";
 
 #[derive(Clone, Default)]
 pub struct PrQueueStore {
@@ -40,6 +47,21 @@ pub enum QueueError {
     Forgejo(#[from] ForgejoError),
 }
 
+/// What the gateway knows about a retained attempt after its upstream call.
+///
+/// `Unknown` is the only safe default: a transport failure, caller disconnect
+/// or restart proves nothing, so the attempt may still apply and must hold
+/// capacity. `DefinitiveError` records that the gateway received a complete
+/// `500 Internal Server Error` reply from the create call; a later complete
+/// repository scan may then show that no matching pull request exists.
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum ReservationOutcome {
+    #[default]
+    Unknown,
+    DefinitiveError,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Reservation {
@@ -49,8 +71,20 @@ struct Reservation {
     operation: String,
     target: String,
     payload_sha256: String,
+    #[serde(default)]
     head: Option<String>,
+    #[serde(default)]
     base: Option<String>,
+    /// Mapped Forgejo author of the caller. Binding a completed attempt to an
+    /// existing pull request requires this identity; records written before the
+    /// field existed stay unresolved instead of being guessed.
+    #[serde(default)]
+    forgejo_login: Option<String>,
+    /// Evidence only. Binding never compares gateway and Forgejo clocks.
+    #[serde(default)]
+    created_at_epoch_ms: u64,
+    #[serde(default)]
+    outcome: ReservationOutcome,
 }
 
 #[derive(Debug, Serialize)]
@@ -59,6 +93,56 @@ pub struct AdmissionReceipt {
     pub open_before: usize,
     pub unresolved_before: usize,
     pub limit: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reconciliation: Option<ReconciliationReport>,
+}
+
+/// One deterministic reconciliation pass over the unresolved attempts that
+/// share a repository. Only attempts whose outcome is provable are settled;
+/// every other attempt is retained and names the operator who must repair it
+/// after independent review.
+#[derive(Debug, Default, Serialize)]
+pub struct ReconciliationReport {
+    pub scanned_pull_requests: usize,
+    #[serde(default, skip_serializing_if = "std::vec::Vec::is_empty")]
+    pub settled: Vec<SettledReservation>,
+    #[serde(default, skip_serializing_if = "std::vec::Vec::is_empty")]
+    pub retained: Vec<RetainedReservation>,
+    /// True when the evidence lists omit a tail beyond the fixed entry bound.
+    pub truncated: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SettledReservation {
+    pub request_id: Uuid,
+    /// `completed` when one pull request is provably this attempt's result;
+    /// `not_applied` when a complete backend error and a complete scan prove
+    /// that the attempt did not apply.
+    pub decision: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pull_request: Option<RecoveredPullRequest>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RecoveredPullRequest {
+    pub number: u64,
+    pub url: Option<String>,
+    pub state: Option<String>,
+    pub merged: bool,
+    pub merge_commit_sha: Option<String>,
+    pub author: Option<String>,
+    pub head: Option<String>,
+    pub base: Option<String>,
+    pub created_at: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RetainedReservation {
+    pub request_id: Uuid,
+    pub head: Option<String>,
+    pub base: Option<String>,
+    pub reason: &'static str,
+    pub repair_owner: &'static str,
 }
 
 pub struct QueueLease {
@@ -165,14 +249,112 @@ impl QueueLease {
         repository: &RepositoryTarget,
         attempt: AdmissionAttempt<'_>,
     ) -> Result<AdmissionReceipt, QueueError> {
-        let open = client.count_open_pull_requests(token, repository).await?;
-        self.reserve(open, attempt)
+        let mut open = client.count_open_pull_requests(token, repository).await?;
+        let mut reconciliation = None;
+        // A full queue can only be relieved by settling something, so an
+        // unresolved attempt is required before paying for a repository scan.
+        if open.saturating_add(self.reservations.len()) >= self.limit
+            && !self.reservations.is_empty()
+        {
+            let report = self
+                .reconcile(client, token, repository, attempt.request_id)
+                .await?;
+            if !report.settled.is_empty() {
+                // A completed attempt's pull request may have appeared after the
+                // first count, so capacity is recounted from the current state.
+                open = client.count_open_pull_requests(token, repository).await?;
+            }
+            reconciliation = Some(report);
+        }
+        self.reserve(open, attempt, reconciliation)
+    }
+
+    /// Prove or retain every unresolved attempt without mutating Forgejo.
+    ///
+    /// Only two outcomes are settled automatically. A lost response is
+    /// `completed` only when the repository scan finds exactly one pull request
+    /// with the reserved head, base and mapped author and no other unresolved
+    /// attempt shares that identity. A recorded complete `500` reply is
+    /// `not_applied` only when the same complete scan finds no matching pull
+    /// request. Anything
+    /// else stays unresolved for the reviewed operator procedure.
+    async fn reconcile(
+        &mut self,
+        client: &ForgejoClient,
+        token: &str,
+        repository: &RepositoryTarget,
+        triggering_request_id: Uuid,
+    ) -> Result<ReconciliationReport, QueueError> {
+        let observed: Vec<ObservedPullRequest> = client
+            .enumerate_pull_requests(token, repository, "all")
+            .await?
+            .into_iter()
+            .map(ObservedPullRequest::from_summary)
+            .collect();
+        let mut report = ReconciliationReport {
+            scanned_pull_requests: observed.len(),
+            ..ReconciliationReport::default()
+        };
+        let mut settlements = Vec::new();
+        let mut truncated = false;
+        for reservation in &self.reservations {
+            match decide_reconciliation(reservation, &self.reservations, &observed) {
+                ReconciliationDecision::Completed(pull_request) => {
+                    if report.settled.len() < MAX_RECONCILIATION_ENTRIES {
+                        report.settled.push(SettledReservation {
+                            request_id: reservation.request_id,
+                            decision: "completed",
+                            pull_request: Some(pull_request.recovered()),
+                        });
+                    } else {
+                        truncated = true;
+                    }
+                    settlements.push(reservation.request_id);
+                }
+                ReconciliationDecision::NotApplied => {
+                    if report.settled.len() < MAX_RECONCILIATION_ENTRIES {
+                        report.settled.push(SettledReservation {
+                            request_id: reservation.request_id,
+                            decision: "not_applied",
+                            pull_request: None,
+                        });
+                    } else {
+                        truncated = true;
+                    }
+                    settlements.push(reservation.request_id);
+                }
+                ReconciliationDecision::Retained(reason) => {
+                    if report.retained.len() < MAX_RECONCILIATION_ENTRIES {
+                        report.retained.push(RetainedReservation {
+                            request_id: reservation.request_id,
+                            head: reservation.head.clone(),
+                            base: reservation.base.clone(),
+                            reason,
+                            repair_owner: REPAIR_OWNER,
+                        });
+                    } else {
+                        truncated = true;
+                    }
+                }
+            }
+        }
+        report.truncated = truncated;
+        // Durable evidence is written before capacity is released so a crash
+        // cannot free a slot without the reason that authorised it.
+        self.persist_reconciliation(triggering_request_id, &report)?;
+        if !settlements.is_empty() {
+            self.reservations
+                .retain(|reservation| !settlements.contains(&reservation.request_id));
+            self.persist()?;
+        }
+        Ok(report)
     }
 
     fn reserve(
         &mut self,
         open: usize,
         attempt: AdmissionAttempt<'_>,
+        reconciliation: Option<ReconciliationReport>,
     ) -> Result<AdmissionReceipt, QueueError> {
         let unresolved = self.reservations.len();
         if open.saturating_add(unresolved) >= self.limit {
@@ -198,6 +380,9 @@ impl QueueLease {
                 .get("base")
                 .and_then(|value| value.as_str())
                 .map(str::to_owned),
+            forgejo_login: attempt.forgejo_login.map(str::to_owned),
+            created_at_epoch_ms: now_epoch_ms(),
+            outcome: ReservationOutcome::Unknown,
         };
         self.reservations.push(reservation);
         self.persist()?;
@@ -207,7 +392,29 @@ impl QueueLease {
             open_before: open,
             unresolved_before: unresolved,
             limit: self.limit,
+            reconciliation,
         })
+    }
+
+    /// Record that the create call received a complete `500 Internal Server
+    /// Error` reply. A later complete scan can then prove non-application
+    /// instead of waiting for an operator forever.
+    pub fn record_definitive_error(&mut self) -> Result<(), QueueError> {
+        let Some(active) = self.active else {
+            return Ok(());
+        };
+        let Some(reservation) = self
+            .reservations
+            .iter_mut()
+            .find(|reservation| reservation.request_id == active)
+        else {
+            return Ok(());
+        };
+        if reservation.outcome == ReservationOutcome::DefinitiveError {
+            return Ok(());
+        }
+        reservation.outcome = ReservationOutcome::DefinitiveError;
+        self.persist()
     }
 
     /// Release only after authoritative success or a definitive pre-mutation rejection.
@@ -227,23 +434,55 @@ impl QueueLease {
         if bytes.len() as u64 > MAX_STATE_BYTES {
             return Err(QueueError::Storage("reservation file exceeds limit".into()));
         }
-        let temporary = self.path.with_extension(format!("{}.tmp", Uuid::now_v7()));
-        let mut file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&temporary)
-            .map_err(storage)?;
-        file.write_all(&bytes).map_err(storage)?;
-        file.sync_all().map_err(storage)?;
-        drop(file);
-        std::fs::rename(&temporary, &self.path).map_err(storage)?;
-        #[cfg(unix)]
-        File::open(self.path.parent().expect("queue directory"))
-            .map_err(storage)?
-            .sync_all()
-            .map_err(storage)?;
-        Ok(())
+        write_atomic(&self.path, &bytes)
     }
+
+    fn persist_reconciliation(
+        &self,
+        triggering_request_id: Uuid,
+        report: &ReconciliationReport,
+    ) -> Result<(), QueueError> {
+        #[derive(Serialize)]
+        struct ReconciliationEnvelope<'a> {
+            triggered_by_request_id: Uuid,
+            recorded_at_epoch_ms: u64,
+            #[serde(flatten)]
+            report: &'a ReconciliationReport,
+        }
+        let bytes = serde_json::to_vec(&ReconciliationEnvelope {
+            triggered_by_request_id: triggering_request_id,
+            recorded_at_epoch_ms: now_epoch_ms(),
+            report,
+        })
+        .map_err(storage)?;
+        if bytes.len() > MAX_RECONCILIATION_REPORT_BYTES {
+            return Err(QueueError::Storage(
+                "reconciliation report exceeds limit".into(),
+            ));
+        }
+        write_atomic(&self.path.with_extension("reconciliation.json"), &bytes)
+    }
+}
+
+/// Replace one queue file atomically and durably. An incomplete temporary file
+/// is never authoritative and the stable file is only replaced once complete.
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), QueueError> {
+    let temporary = path.with_extension(format!("{}.tmp", Uuid::now_v7()));
+    let mut file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&temporary)
+        .map_err(storage)?;
+    file.write_all(bytes).map_err(storage)?;
+    file.sync_all().map_err(storage)?;
+    drop(file);
+    std::fs::rename(&temporary, path).map_err(storage)?;
+    #[cfg(unix)]
+    File::open(path.parent().expect("queue directory"))
+        .map_err(storage)?
+        .sync_all()
+        .map_err(storage)?;
+    Ok(())
 }
 
 pub struct AdmissionAttempt<'a> {
@@ -253,6 +492,161 @@ pub struct AdmissionAttempt<'a> {
     pub operation: &'a str,
     pub target: &'a str,
     pub payload: &'a str,
+    pub forgejo_login: Option<&'a str>,
+}
+
+/// The repository scan view used for binding. Branch identity is exact, while
+/// the mapped login is compared case-insensitively like other Forgejo logins.
+#[derive(Debug, Clone)]
+struct ObservedPullRequest {
+    number: u64,
+    url: Option<String>,
+    state: Option<String>,
+    merged: bool,
+    merge_commit_sha: Option<String>,
+    author: Option<String>,
+    head_ref: Option<String>,
+    head_label: Option<String>,
+    base_ref: Option<String>,
+    base_label: Option<String>,
+    created_at: Option<String>,
+}
+
+impl ObservedPullRequest {
+    fn from_summary(pull: PullRequestSummary) -> Self {
+        let (head_ref, head_label) = pull
+            .head
+            .map(|branch| (branch.ref_name, branch.label))
+            .unwrap_or_default();
+        let (base_ref, base_label) = pull
+            .base
+            .map(|branch| (branch.ref_name, branch.label))
+            .unwrap_or_default();
+        Self {
+            number: pull.number,
+            url: pull.url,
+            state: pull.state,
+            merged: pull.merged.unwrap_or(false),
+            merge_commit_sha: pull.merge_commit_sha,
+            author: pull.author,
+            head_ref,
+            head_label,
+            base_ref,
+            base_label,
+            created_at: pull.created_at,
+        }
+    }
+
+    fn matches(&self, reservation: &Reservation) -> bool {
+        let (Some(login), Some(head), Some(base)) = (
+            reservation.forgejo_login.as_deref(),
+            reservation.head.as_deref(),
+            reservation.base.as_deref(),
+        ) else {
+            return false;
+        };
+        let author_matches = self
+            .author
+            .as_deref()
+            .is_some_and(|author| author.eq_ignore_ascii_case(login));
+        let head_matches =
+            self.head_ref.as_deref() == Some(head) || self.head_label.as_deref() == Some(head);
+        let base_matches =
+            self.base_ref.as_deref() == Some(base) || self.base_label.as_deref() == Some(base);
+        author_matches && head_matches && base_matches
+    }
+
+    fn recovered(&self) -> RecoveredPullRequest {
+        RecoveredPullRequest {
+            number: self.number,
+            url: self.url.clone(),
+            state: self.state.clone(),
+            merged: self.merged,
+            merge_commit_sha: self.merge_commit_sha.clone(),
+            author: self.author.clone(),
+            head: self.head_ref.clone().or_else(|| self.head_label.clone()),
+            base: self.base_ref.clone().or_else(|| self.base_label.clone()),
+            created_at: self.created_at.clone(),
+        }
+    }
+}
+
+#[derive(Debug)]
+enum ReconciliationDecision {
+    Completed(Box<ObservedPullRequest>),
+    NotApplied,
+    Retained(&'static str),
+}
+
+const RETAINED_OPERATION_WITHOUT_CREATE_IDENTITY: &str = "operation_without_create_identity";
+const RETAINED_NO_BRANCH_IDENTITY: &str = "no_branch_identity";
+const RETAINED_CONCURRENT_RESERVATION: &str = "ambiguous_concurrent_reservation";
+const RETAINED_MULTIPLE_PULL_REQUESTS: &str = "ambiguous_multiple_matching_pull_requests";
+const RETAINED_UNKNOWN_OUTCOME: &str = "unknown_outcome_without_matching_pull_request";
+const RETAINED_BACKEND_ERROR_WITH_PULL_REQUEST: &str =
+    "definitive_error_with_matching_pull_request";
+
+fn decide_reconciliation(
+    reservation: &Reservation,
+    reservations: &[Reservation],
+    observed: &[ObservedPullRequest],
+) -> ReconciliationDecision {
+    if reservation.operation != "create_pull_request" {
+        // A reopen reservation names one existing pull request instead of a
+        // create identity; that path keeps the reviewed operator procedure.
+        return ReconciliationDecision::Retained(RETAINED_OPERATION_WITHOUT_CREATE_IDENTITY);
+    }
+    if reservation.head.is_none()
+        || reservation.base.is_none()
+        || reservation.forgejo_login.is_none()
+    {
+        return ReconciliationDecision::Retained(RETAINED_NO_BRANCH_IDENTITY);
+    }
+    // One pull request cannot be attributed to two unresolved attempts that
+    // reserved the same head, base and author; keep both and let an operator
+    // resolve the duplicate.
+    let collisions = reservations
+        .iter()
+        .filter(|other| {
+            other.request_id != reservation.request_id && same_identity(reservation, other)
+        })
+        .count();
+    if collisions > 0 {
+        return ReconciliationDecision::Retained(RETAINED_CONCURRENT_RESERVATION);
+    }
+    let matching: Vec<&ObservedPullRequest> = observed
+        .iter()
+        .filter(|pull| pull.matches(reservation))
+        .collect();
+    match (reservation.outcome, matching.len()) {
+        (ReservationOutcome::Unknown, 1) => {
+            ReconciliationDecision::Completed(Box::new(matching[0].clone()))
+        }
+        (ReservationOutcome::Unknown, 0) => {
+            ReconciliationDecision::Retained(RETAINED_UNKNOWN_OUTCOME)
+        }
+        (ReservationOutcome::Unknown, _) => {
+            ReconciliationDecision::Retained(RETAINED_MULTIPLE_PULL_REQUESTS)
+        }
+        (ReservationOutcome::DefinitiveError, 0) => ReconciliationDecision::NotApplied,
+        (ReservationOutcome::DefinitiveError, _) => {
+            ReconciliationDecision::Retained(RETAINED_BACKEND_ERROR_WITH_PULL_REQUEST)
+        }
+    }
+}
+
+fn same_identity(left: &Reservation, right: &Reservation) -> bool {
+    if left.operation != "create_pull_request" || right.operation != left.operation {
+        return false;
+    }
+    let logins_match = match (
+        left.forgejo_login.as_deref(),
+        right.forgejo_login.as_deref(),
+    ) {
+        (Some(left), Some(right)) => left.eq_ignore_ascii_case(right),
+        _ => false,
+    };
+    left.head == right.head && left.base == right.base && logins_match
 }
 
 fn storage(err: impl std::fmt::Display) -> QueueError {
@@ -290,8 +684,50 @@ mod tests {
                 operation: "create_pull_request",
                 target: "owner/repo",
                 payload: r#"{"head":"feature","base":"main"}"#,
+                forgejo_login: Some("review-agent"),
             },
+            None,
         )
+    }
+
+    fn candidate(outcome: ReservationOutcome) -> Reservation {
+        Reservation {
+            request_id: Uuid::now_v7(),
+            issuer: "issuer".into(),
+            subject: "subject".into(),
+            operation: "create_pull_request".into(),
+            target: "owner/repo".into(),
+            payload_sha256: "0".repeat(64),
+            head: Some("feature".into()),
+            base: Some("main".into()),
+            forgejo_login: Some("review-agent".into()),
+            created_at_epoch_ms: 1,
+            outcome,
+        }
+    }
+
+    fn observed(number: u64, head: &str, base: &str, author: &str) -> ObservedPullRequest {
+        ObservedPullRequest {
+            number,
+            url: Some(format!("https://forgejo.example/owner/repo/pulls/{number}")),
+            state: Some("open".into()),
+            merged: false,
+            merge_commit_sha: None,
+            author: Some(author.into()),
+            head_ref: Some(head.into()),
+            head_label: Some(head.into()),
+            base_ref: Some(base.into()),
+            base_label: Some(base.into()),
+            created_at: Some("2026-11-11T19:50:46Z".into()),
+        }
+    }
+
+    fn decision(
+        reservation: &Reservation,
+        reservations: &[Reservation],
+        observed: &[ObservedPullRequest],
+    ) -> ReconciliationDecision {
+        decide_reconciliation(reservation, reservations, observed)
     }
 
     #[test]
@@ -365,6 +801,140 @@ mod tests {
             fixture.store().acquire(&repository()),
             Err(QueueError::Storage(_))
         ));
+    }
+
+    #[test]
+    fn conclusive_completion_requires_one_exact_identity_match() {
+        let reservation = candidate(ReservationOutcome::Unknown);
+        let observed = [observed(695, "feature", "main", "review-agent")];
+        match decision(&reservation, std::slice::from_ref(&reservation), &observed) {
+            ReconciliationDecision::Completed(pull) => assert_eq!(pull.number, 695),
+            other => panic!("expected a completed attempt, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unknown_outcome_without_a_matching_pull_request_stays_unresolved() {
+        let reservation = candidate(ReservationOutcome::Unknown);
+        match decision(&reservation, std::slice::from_ref(&reservation), &[]) {
+            ReconciliationDecision::Retained(reason) => {
+                assert_eq!(reason, RETAINED_UNKNOWN_OUTCOME)
+            }
+            other => panic!("expected a retained attempt, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn definitive_backend_error_without_a_matching_pull_request_is_not_applied() {
+        let reservation = candidate(ReservationOutcome::DefinitiveError);
+        assert!(matches!(
+            decision(&reservation, std::slice::from_ref(&reservation), &[]),
+            ReconciliationDecision::NotApplied
+        ));
+    }
+
+    #[test]
+    fn a_mismatched_head_base_or_author_is_never_bound() {
+        let reservation = candidate(ReservationOutcome::Unknown);
+        for wrong in [
+            observed(695, "other", "main", "review-agent"),
+            observed(695, "feature", "release", "review-agent"),
+            observed(695, "feature", "main", "someone-else"),
+        ] {
+            match decision(&reservation, std::slice::from_ref(&reservation), &[wrong]) {
+                ReconciliationDecision::Retained(reason) => {
+                    assert_eq!(reason, RETAINED_UNKNOWN_OUTCOME)
+                }
+                other => panic!("expected a retained attempt, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_second_unresolved_attempt_for_the_same_identity_blocks_binding() {
+        let reservation = candidate(ReservationOutcome::Unknown);
+        let concurrent = candidate(ReservationOutcome::Unknown);
+        let all = [reservation.clone(), concurrent.clone()];
+        let observed = [observed(695, "feature", "main", "review-agent")];
+        for candidate in &all {
+            match decision(candidate, &all, &observed) {
+                ReconciliationDecision::Retained(reason) => {
+                    assert_eq!(reason, RETAINED_CONCURRENT_RESERVATION)
+                }
+                other => panic!("expected a retained attempt, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_definitive_error_with_a_matching_pull_request_is_ambiguous() {
+        let reservation = candidate(ReservationOutcome::DefinitiveError);
+        let observed = [observed(695, "feature", "main", "review-agent")];
+        match decision(&reservation, std::slice::from_ref(&reservation), &observed) {
+            ReconciliationDecision::Retained(reason) => {
+                assert_eq!(reason, RETAINED_BACKEND_ERROR_WITH_PULL_REQUEST)
+            }
+            other => panic!("expected a retained attempt, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn multiple_matching_pull_requests_are_ambiguous() {
+        let reservation = candidate(ReservationOutcome::Unknown);
+        let observed = [
+            observed(695, "feature", "main", "review-agent"),
+            observed(698, "feature", "main", "review-agent"),
+        ];
+        match decision(&reservation, std::slice::from_ref(&reservation), &observed) {
+            ReconciliationDecision::Retained(reason) => {
+                assert_eq!(reason, RETAINED_MULTIPLE_PULL_REQUESTS)
+            }
+            other => panic!("expected a retained attempt, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_reopen_attempt_keeps_the_operator_procedure() {
+        let mut reservation = candidate(ReservationOutcome::Unknown);
+        reservation.operation = "update_pull_request".into();
+        match decision(&reservation, std::slice::from_ref(&reservation), &[]) {
+            ReconciliationDecision::Retained(reason) => {
+                assert_eq!(reason, RETAINED_OPERATION_WITHOUT_CREATE_IDENTITY)
+            }
+            other => panic!("expected a retained attempt, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_legacy_attempt_without_author_identity_is_retained() {
+        let mut reservation = candidate(ReservationOutcome::Unknown);
+        reservation.forgejo_login = None;
+        let observed = [observed(695, "feature", "main", "review-agent")];
+        match decision(&reservation, std::slice::from_ref(&reservation), &observed) {
+            ReconciliationDecision::Retained(reason) => {
+                assert_eq!(reason, RETAINED_NO_BRANCH_IDENTITY)
+            }
+            other => panic!("expected a retained attempt, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_definitive_backend_error_is_persisted_with_its_reservation() {
+        let fixture = Fixture::new();
+        let mut lease = fixture.store().acquire(&repository()).unwrap().unwrap();
+        reserve(&mut lease, 0).unwrap();
+        lease.record_definitive_error().unwrap();
+        drop(lease);
+        let restarted = fixture.store().acquire(&repository()).unwrap().unwrap();
+        assert_eq!(
+            restarted.reservations[0].outcome,
+            ReservationOutcome::DefinitiveError
+        );
+        assert_eq!(
+            restarted.reservations[0].forgejo_login.as_deref(),
+            Some("review-agent")
+        );
+        assert!(restarted.reservations[0].created_at_epoch_ms > 0);
     }
 
     #[test]

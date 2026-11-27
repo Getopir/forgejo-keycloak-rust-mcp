@@ -34,6 +34,9 @@ pub use collaborator_access::GrantRepositoryCollaboratorAccessOptions;
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 pub const REQUIRED_FORGEJO_VERSION: &str = "16.0.0";
+/// Upper bound for one completeness scan over repository pull requests.
+/// Exceeding it fails closed instead of returning a partial history.
+const MAX_PULL_REQUEST_ENUMERATION_PAGES: usize = 2_000;
 
 #[derive(Debug, Clone)]
 pub struct ForgejoClient {
@@ -3798,6 +3801,99 @@ impl ForgejoClient {
         })
         .await
         .map_err(|_| ForgejoError::Request("PR queue scan timed out".into()))?
+    }
+
+    /// Enumerate every pull request in one upstream state under one bounded
+    /// deadline. Unlike a paginated read, this scan proves completeness: it
+    /// refuses a missing or changing declared total, repeated or sparse
+    /// records and an incomplete final page, so a caller may treat an empty or
+    /// exhausted result as the whole repository history.
+    pub async fn enumerate_pull_requests(
+        &self,
+        token: &str,
+        target: &RepositoryTarget,
+        state: &str,
+    ) -> Result<Vec<PullRequestSummary>, ForgejoError> {
+        tokio::time::timeout(self.request_timeout, async {
+            let mut numbers = std::collections::BTreeSet::new();
+            let mut declared_total = None;
+            let mut pulls = Vec::new();
+            for page in 1..=MAX_PULL_REQUEST_ENUMERATION_PAGES {
+                let url = format!(
+                    "{}/api/v1/repos/{}/{}/pulls",
+                    self.base_url, target.owner, target.repo
+                );
+                let response = self
+                    .http
+                    .get(url)
+                    .header(reqwest::header::AUTHORIZATION, format!("token {token}"))
+                    .query(&[
+                        ("state", state.to_string()),
+                        ("sort", "oldest".into()),
+                        ("limit", "50".into()),
+                        ("page", page.to_string()),
+                    ])
+                    .send()
+                    .await
+                    .map_err(|err| ForgejoError::Request(err.to_string()))?;
+                let status = response.status();
+                let declared = response
+                    .headers()
+                    .get("x-total-count")
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_owned);
+                let body = read_bounded_body(response, Self::MAX_STATUS_RESPONSE_BYTES).await?;
+                if !status.is_success() {
+                    return Err(ForgejoError::Api {
+                        status,
+                        body: bounded_utf8(&body, 4096),
+                    });
+                }
+                let total = declared
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .ok_or_else(|| {
+                        ForgejoError::Request(
+                            "PR enumeration requires a valid declared total".into(),
+                        )
+                    })?;
+                if page == 1 {
+                    declared_total = Some(total);
+                }
+                if declared_total != Some(total) {
+                    return Err(ForgejoError::Request(
+                        "PR enumeration changed during scan".into(),
+                    ));
+                }
+                let records: Vec<ForgejoPullRequest> = serde_json::from_slice(&body)
+                    .map_err(|err| ForgejoError::Request(err.to_string()))?;
+                if records.is_empty() {
+                    if declared_total != Some(numbers.len()) {
+                        return Err(ForgejoError::Request("incomplete PR enumeration".into()));
+                    }
+                    return Ok(pulls);
+                }
+                for record in records {
+                    let number = record.number.ok_or_else(|| {
+                        ForgejoError::Request("sparse PR record during enumeration".into())
+                    })?;
+                    if number == 0 || !numbers.insert(number) {
+                        return Err(ForgejoError::Request(
+                            "invalid or repeated PR record during enumeration".into(),
+                        ));
+                    }
+                    let pull =
+                        PullRequestSummary::from_pull_request(record, target).ok_or_else(|| {
+                            ForgejoError::Request("incomplete PR record during enumeration".into())
+                        })?;
+                    pulls.push(pull);
+                }
+            }
+            Err(ForgejoError::Request(
+                "PR enumeration exceeds page limit".into(),
+            ))
+        })
+        .await
+        .map_err(|_| ForgejoError::Request("PR enumeration timed out".into()))?
     }
 
     pub async fn get_pull_request(
