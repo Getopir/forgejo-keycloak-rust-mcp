@@ -426,9 +426,23 @@ through one locked ledger pass, so post-commit bookkeeping remains bounded as
 the file count grows.
 
 
+When a publication supplies `new_branch`, ambiguous transport results are
+reconciled against that candidate branch, never the base `branch`. The gateway
+never replays an ambiguous write. The whole write plus reconciliation lifecycle
+is bounded by the configured Forgejo request timeout plus a fixed 10-second
+reconciliation allowance; individual requests keep the configured timeout. A
+confirmed reconciliation returns the exact commit and `commit.reconciliation`
+with `outcome`, `phase`, `candidate_branch`, `upstream_status` and a bounded
+upstream `request_id`. An absent candidate branch, an unchanged candidate head, or an
+incomplete readback returns HTTP 504 with `outcome: "pending"`,
+`retry_safe: false` and the same safe diagnostics; branch absence never proves
+rejection, and a commit that completes later remains visible through an ordinary
+branch read. Diagnostic fields never include credentials, staged content,
+request bodies or upstream error bodies.
+
 Mode-aware publication adds `mode` and `expected_prior_mode` to structured file entries; accepted modes are `100644`, `100755`, and `120000`. Annotate every entry in a mode-aware batch: creates require `mode`, updates require both modes, and deletes require `expected_prior_mode`. Symlinks stage their relative target bytes, never the target file. Targets escaping the repository, link chains, writes through symlink ancestors, and submodules are refused. Legacy manifests retain the existing `/contents` path.
 
-Mode-aware batches require `FORGEJO_MCPD_STRICT_DIFFPATCH_CAS=true` and a fresh `X-Forgejo-Diffpatch-CAS: commit-sha-v1` response from `/api/v1/version`, including a second check immediately before writing. Enable this only after a durable deployment canary verifies exact-head and atomic-ref CAS, binary bytes, and Git modes, binding its receipt to the backend image and gateway revision. A Forgejo update without the capability disables modes automatically while ordinary operations remain available. `/capabilities` reports `structured_commit_modes: "commit-sha-v1"` only when available; `tools/list` otherwise omits the mode fields. The caller cannot supply patch text: the gateway constructs Git binary literals from hash-bound staging, uses the reviewed CAS-only `/diffpatch-cas` adapter (ordinary `/diffpatch` is never used for mode writes), and checks the exact single parent, affected paths, blob IDs, and modes before returning `commit.commit_sha` and `commit.tree_sha`. Ambiguous outcomes are inspected without reposting. `FORGEJO_MCPD_MODE_PATCH_BYTES` bounds generated patch and tree-inventory memory (default 100663296 bytes, accepted range 1024 through 536870912); the configured Forgejo request timeout bounds the complete operation.
+Mode-aware batches require `FORGEJO_MCPD_STRICT_DIFFPATCH_CAS=true` and a fresh `X-Forgejo-Diffpatch-CAS: commit-sha-v1` response from `/api/v1/version`, including a second check immediately before writing. Enable this only after a durable deployment canary verifies exact-head and atomic-ref CAS, binary bytes, and Git modes, binding its receipt to the backend image and gateway revision. A Forgejo update without the capability disables modes automatically while ordinary operations remain available. `/capabilities` reports `structured_commit_modes: "commit-sha-v1"` only when available; `tools/list` otherwise omits the mode fields. The caller cannot supply patch text: the gateway constructs Git binary literals from hash-bound staging, uses the reviewed CAS-only `/diffpatch-cas` adapter (ordinary `/diffpatch` is never used for mode writes), and checks the exact single parent, affected paths, blob IDs, and modes before returning `commit.commit_sha` and `commit.tree_sha`. Ambiguous outcomes are inspected without reposting. `FORGEJO_MCPD_MODE_PATCH_BYTES` bounds generated patch and tree-inventory memory (default 100663296 bytes, accepted range 1024 through 536870912); the configured Forgejo request timeout plus a fixed reconciliation allowance bounds the complete operation.
 
 `stage_repository_file_content` accepts `content_encoding: "gzip"` when the base64 `content` contains gzip bytes. Hash binding and `byte_length` describe the decompressed file. Identity and gzip requests both reject decoded content above 8 MiB, so large text files can cross bounded MCP client request limits without weakening the staging ceiling.
 

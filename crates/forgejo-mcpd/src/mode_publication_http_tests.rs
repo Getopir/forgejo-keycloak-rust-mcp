@@ -405,7 +405,7 @@ async fn deadline_after_possible_submission_is_uncertain_and_never_reposts() {
         client
             .change_repository_files("fixture-token", &target, &options, Some(&expected))
             .await,
-        Err(ForgejoError::ChangeFilesReadbackNoMatch { .. })
+        Err(ForgejoError::ChangeFilesOutcomePending { .. })
     ));
     assert_eq!(
         handle
@@ -635,12 +635,13 @@ async fn deletion_success_requires_complete_tree_absence_not_upstream_errors() {
             .await;
         if status == 200 {
             assert!(result.is_ok());
-        } else if status == 0 {
-            assert!(matches!(result, Err(ForgejoError::Request(_))));
         } else {
-            assert!(
-                matches!(result,Err(ForgejoError::Api { status: observed,.. }) if observed.as_u16()==status)
-            );
+            // An incomplete tree readback cannot prove the deletion or reject
+            // it; the commit may still have applied.
+            assert!(matches!(
+                result,
+                Err(ForgejoError::ChangeFilesOutcomePending { .. })
+            ));
         }
         handle.join().unwrap();
     }
