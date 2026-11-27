@@ -3838,7 +3838,7 @@ impl ForgejoClient {
                     .query(&[
                         ("state", state.to_string()),
                         ("sort", "oldest".into()),
-                        ("limit", "50".into()),
+                        ("limit", "20".into()),
                         ("page", page.to_string()),
                     ])
                     .send()

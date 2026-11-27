@@ -36,6 +36,7 @@ struct Upstream {
     all_pulls: Vec<Value>,
     all_changing_total: bool,
     open_body: Option<String>,
+    list_limits: Vec<String>,
 }
 
 struct Fixture {
@@ -103,6 +104,9 @@ async fn list(
         return StatusCode::FORBIDDEN.into_response();
     }
     let page: usize = query["page"].parse().unwrap();
+    if let Some(limit) = query.get("limit") {
+        upstream.list_limits.push(limit.clone());
+    }
     if query["state"] == "all" {
         let start = (page - 1) * 2;
         let pulls: Vec<Value> = upstream
@@ -758,6 +762,7 @@ async fn a_bound_completion_after_merge_releases_capacity_and_records_evidence()
     assert_eq!(fixture.upstream.lock().unwrap().posts, 2);
     let evidence = reconciliation_report(&fixture);
     assert_eq!(evidence["outcome"], "complete");
+    assert_eq!(evidence["scan_complete"], true);
     assert_eq!(evidence["settled_total"], 1);
     assert_eq!(evidence["retained_total"], 0);
     assert_eq!(evidence["settled"][0]["decision"], "completed");
@@ -1151,6 +1156,9 @@ async fn a_page_above_the_old_status_bound_is_scanned() {
         "completed"
     );
     assert_eq!(fixture.upstream.lock().unwrap().posts, 1);
+    let limits = fixture.upstream.lock().unwrap().list_limits.clone();
+    assert!(!limits.is_empty());
+    assert!(limits.iter().all(|limit| limit == "20"), "{limits:?}");
 }
 
 #[tokio::test]
@@ -1190,6 +1198,7 @@ async fn a_page_above_the_enumeration_bound_is_a_named_fail_closed_outcome() {
     assert_eq!(fixture.upstream.lock().unwrap().posts, 0);
     let evidence = reconciliation_report(&fixture);
     assert_eq!(evidence["outcome"], "page_over_limit");
+    assert_eq!(evidence["scan_complete"], false);
     assert_eq!(evidence["scanned_pull_requests"], 0);
     assert_eq!(evidence["retained_total"], 1);
     assert_eq!(

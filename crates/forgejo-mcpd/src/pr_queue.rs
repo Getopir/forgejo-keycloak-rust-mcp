@@ -20,6 +20,10 @@ const MAX_RECONCILIATION_REPORT_BYTES: usize = 256 * 1024;
 /// Bound the evidence list so one report cannot grow without limit. Every
 /// settled reservation is still released; an omitted tail is marked.
 const MAX_RECONCILIATION_ENTRIES: usize = 64;
+/// Bound the settlement journal; one previous generation is kept so a long
+/// history cannot fill the queue directory. Older evidence is archived by the
+/// operator with the audit records.
+const MAX_RECONCILIATION_JOURNAL_BYTES: u64 = 16 * 1024 * 1024;
 /// Retained attempts always need an independent operator, never an expiry.
 const REPAIR_OWNER: &str = "gateway-operator";
 /// Binding accepts a matching pull request created no earlier than the
@@ -145,6 +149,10 @@ impl std::fmt::Display for ReconciliationPassOutcome {
 #[derive(Debug, Default, Serialize)]
 pub struct ReconciliationReport {
     pub outcome: ReconciliationPassOutcome,
+    /// False when the pass stopped on the named per-page bound before the whole
+    /// repository history was parsed; `scanned_pull_requests` then counts only
+    /// the records parsed before that point (zero when the first page tripped).
+    pub scan_complete: bool,
     pub scanned_pull_requests: usize,
     pub settled_total: usize,
     pub retained_total: usize,
@@ -346,6 +354,7 @@ impl QueueLease {
             Err(err) => return Err(QueueError::Forgejo(err)),
         };
         let mut report = ReconciliationReport {
+            scan_complete: true,
             scanned_pull_requests: observed.len(),
             ..ReconciliationReport::default()
         };
@@ -409,7 +418,8 @@ impl QueueLease {
 
     /// Retain every unresolved attempt when one page exceeds the dedicated
     /// scan bound. Nothing is settled, and the durable evidence names the
-    /// `page_over_limit` outcome and the operator who must repair each attempt.
+    /// `page_over_limit` outcome, records the scan as incomplete and names the
+    /// operator who must repair each attempt.
     fn retain_page_over_limit(
         &self,
         triggering_request_id: Uuid,
@@ -572,6 +582,20 @@ impl QueueLease {
 /// is replaced by every later pass, so a pass that settles attempts also keeps
 /// an append-only line that a later pass cannot erase.
 fn append_reconciliation(path: &Path, bytes: &[u8]) -> Result<(), QueueError> {
+    append_reconciliation_with_limit(path, bytes, MAX_RECONCILIATION_JOURNAL_BYTES)
+}
+
+fn append_reconciliation_with_limit(
+    path: &Path,
+    bytes: &[u8],
+    limit: u64,
+) -> Result<(), QueueError> {
+    let needed = (bytes.len() as u64).saturating_add(1);
+    let rotate =
+        std::fs::metadata(path).is_ok_and(|metadata| metadata.len().saturating_add(needed) > limit);
+    if rotate {
+        std::fs::rename(path, path.with_extension("jsonl.1")).map_err(storage)?;
+    }
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
@@ -580,6 +604,11 @@ fn append_reconciliation(path: &Path, bytes: &[u8]) -> Result<(), QueueError> {
     file.write_all(bytes).map_err(storage)?;
     file.write_all(b"\n").map_err(storage)?;
     file.sync_data().map_err(storage)?;
+    #[cfg(unix)]
+    File::open(path.parent().expect("queue directory"))
+        .map_err(storage)?
+        .sync_all()
+        .map_err(storage)?;
     Ok(())
 }
 
@@ -1027,6 +1056,31 @@ mod tests {
             }
             other => panic!("expected a retained attempt, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn the_settlement_journal_rotates_at_its_bound() {
+        let fixture = Fixture::new();
+        std::fs::create_dir_all(&fixture.0).unwrap();
+        let path = fixture.0.join("journal.jsonl");
+        append_reconciliation_with_limit(&path, b"first", 10).unwrap();
+        append_reconciliation_with_limit(&path, b"second", 10).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(path.with_extension("jsonl.1")).unwrap(),
+            "first\n"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "second\n");
+    }
+
+    #[test]
+    fn the_settlement_journal_appends_below_its_bound() {
+        let fixture = Fixture::new();
+        std::fs::create_dir_all(&fixture.0).unwrap();
+        let path = fixture.0.join("journal.jsonl");
+        append_reconciliation_with_limit(&path, b"one", 1024).unwrap();
+        append_reconciliation_with_limit(&path, b"two", 1024).unwrap();
+        assert!(!path.with_extension("jsonl.1").exists());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "one\ntwo\n");
     }
 
     #[test]
