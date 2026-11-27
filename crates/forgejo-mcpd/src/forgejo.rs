@@ -516,9 +516,15 @@ struct ForgejoBranchProtection {
     #[serde(default)]
     push_whitelist_usernames: Vec<String>,
     #[serde(default)]
+    push_whitelist_teams: Vec<String>,
+    #[serde(default)]
+    push_whitelist_deploy_keys: bool,
+    #[serde(default)]
     enable_merge_whitelist: bool,
     #[serde(default)]
     merge_whitelist_usernames: Vec<String>,
+    #[serde(default)]
+    merge_whitelist_teams: Vec<String>,
     #[serde(default)]
     dismiss_stale_approvals: bool,
     #[serde(default)]
@@ -556,8 +562,11 @@ pub struct BranchProtectionSummary {
     pub enable_push: bool,
     pub enable_push_whitelist: bool,
     pub push_whitelist_usernames: Vec<String>,
+    pub push_whitelist_teams: Vec<String>,
+    pub push_whitelist_deploy_keys: bool,
     pub enable_merge_whitelist: bool,
     pub merge_whitelist_usernames: Vec<String>,
+    pub merge_whitelist_teams: Vec<String>,
     pub dismiss_stale_approvals: bool,
     pub block_on_rejected_reviews: bool,
 }
@@ -577,6 +586,10 @@ pub struct BranchProtectionChange {
     pub before: Option<BranchProtectionSettings>,
     pub after: BranchProtectionSettings,
     pub changes: Vec<BranchProtectionFieldChange>,
+    /// Identities that Forgejo's reader projection may omit because they are
+    /// not explicit repository collaborators. A dry-run exposes them so an
+    /// approver does not treat the projected username list as authoritative.
+    pub projection_gap_identities: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2528,10 +2541,51 @@ pub enum ForgejoError {
         "branch protection update would leave the enabled merge whitelist with no merge-authorized identity, locking the repository"
     )]
     BranchProtectionLockoutRisk,
-    #[error("branch protection readback mismatch: expected {expected}, got {actual}")]
-    BranchProtectionReadbackMismatch { expected: i64, actual: i64 },
-    #[error("branch protection readback does not match the approved {0}")]
-    BranchProtectionSettingsMismatch(&'static str),
+    #[error(
+        "branch-protection {list} whitelist identity {login} does not exist on {repository}; refusing the update before writing because Forgejo cannot resolve it"
+    )]
+    BranchProtectionIdentityUnknown {
+        list: &'static str,
+        repository: String,
+        login: String,
+    },
+    #[error(
+        "branch-protection {list} whitelist identity {login} has effective permission {permission} on {repository}; Forgejo requires write access to the code unit and silently drops ineligible identities, so the update is refused before writing"
+    )]
+    BranchProtectionIdentityNotWritable {
+        list: &'static str,
+        repository: String,
+        login: String,
+        permission: String,
+    },
+    #[error(
+        "cannot verify branch-protection {list} whitelist identity {login} on {repository}: {reason}; refusing the update before writing without a verified identity"
+    )]
+    BranchProtectionIdentityUnverifiable {
+        list: &'static str,
+        repository: String,
+        login: String,
+        reason: String,
+    },
+    #[error(
+        "branch-protection update is not verifiable for {identities} on {repository}: the supplied identities are not explicit repository readers, so Forgejo's username projection can hide a stored identity. Apply is refused before PATCH; the dry-run exposes projection_gap_identities. Resolve the reader/projection gap without an automatic grant or role change"
+    )]
+    BranchProtectionProjectionUnverifiable {
+        repository: String,
+        identities: String,
+    },
+    #[error(
+        "the current branch-protection rule on {repository} has unmanaged whitelist settings: {fields}. This operation sets usernames only and cannot set or clear teams or deploy keys, so the requested rule cannot be verified; clear them with a separately reviewed operation before retrying"
+    )]
+    BranchProtectionUnmanagedWhitelistsPresent { repository: String, fields: String },
+    #[error(
+        "Forgejo accepted the branch-protection update but the result is not sufficiently verified: {field} expected {expected}, observed {actual}. The API response projects stored identity ids through GetRepoReaders, so it cannot prove the stored list, and a non-empty team or deploy-key whitelist can grant push independently. Inspect the stored rule with a repo-admin read; this operation does not roll back or retry automatically."
+    )]
+    BranchProtectionReadbackMismatch {
+        field: &'static str,
+        expected: serde_json::Value,
+        actual: serde_json::Value,
+    },
     #[error("the repository default branch cannot be deleted")]
     CannotDeleteDefaultBranch,
     #[error("pull request head, base, and title are required")]
@@ -3361,6 +3415,145 @@ impl ForgejoClient {
         Ok(Some(protection))
     }
 
+    /// Refuse a whitelist identity that Forgejo would silently drop at write
+    /// time or hide from the branch-protection response.
+    ///
+    /// Forgejo 17.0.1 (`models/git/protected_branch.go:updateUserWhitelist`)
+    /// keeps only users whose effective permission grants write to the code
+    /// unit. The API response (`services/convert/convert.go:ToBranchProtection`)
+    /// then projects stored ids through `GetRepoReaders`, which reads the
+    /// explicit access table only. A user who is merely an organization owner or
+    /// team member can therefore be written and then omitted from the readback.
+    /// The effective write check refuses identities Forgejo would drop; the
+    /// explicit-reader check is reported as a projection warning, not used as
+    /// an access requirement or as a reason to change repository rights.
+    async fn preflight_branch_protection_identities(
+        &self,
+        token: &str,
+        target: &BranchTarget,
+        options: &UpdateBranchProtectionOptions,
+    ) -> Result<Vec<String>, ForgejoError> {
+        let mut projection_gap = Vec::new();
+        if let Some(identities) = &options.push_whitelist_usernames {
+            for login in identities {
+                self.preflight_branch_protection_identity(
+                    token,
+                    target,
+                    "push",
+                    login,
+                    &mut projection_gap,
+                )
+                .await?;
+            }
+        }
+        if let Some(identities) = &options.merge_whitelist_usernames {
+            for login in identities {
+                self.preflight_branch_protection_identity(
+                    token,
+                    target,
+                    "merge",
+                    login,
+                    &mut projection_gap,
+                )
+                .await?;
+            }
+        }
+        projection_gap.sort();
+        projection_gap.dedup();
+        Ok(projection_gap)
+    }
+
+    async fn preflight_branch_protection_identity(
+        &self,
+        token: &str,
+        target: &BranchTarget,
+        list: &'static str,
+        login: &str,
+        projection_gap: &mut Vec<String>,
+    ) -> Result<(), ForgejoError> {
+        let repository = target.repository.resource_uri();
+        let explicit = match self
+            .repo_user_is_collaborator(
+                token,
+                &target.repository.owner,
+                &target.repository.repo,
+                login,
+            )
+            .await
+        {
+            Ok(explicit) => explicit,
+            Err(ForgejoError::Api { status, .. }) if status == StatusCode::UNPROCESSABLE_ENTITY => {
+                return Err(ForgejoError::BranchProtectionIdentityUnknown {
+                    list,
+                    repository,
+                    login: login.to_string(),
+                });
+            }
+            Err(ForgejoError::Api { status, .. }) => {
+                return Err(ForgejoError::BranchProtectionIdentityUnverifiable {
+                    list,
+                    repository,
+                    login: login.to_string(),
+                    reason: format!("Forgejo answered {status} for the collaborator check"),
+                });
+            }
+            Err(err) => {
+                return Err(ForgejoError::BranchProtectionIdentityUnverifiable {
+                    list,
+                    repository,
+                    login: login.to_string(),
+                    reason: err.to_string(),
+                });
+            }
+        };
+        if !explicit && !projection_gap.iter().any(|existing| existing == login) {
+            projection_gap.push(login.to_string());
+        }
+        let permission = match self
+            .repo_user_permission(
+                token,
+                &target.repository.owner,
+                &target.repository.repo,
+                login,
+            )
+            .await
+        {
+            Ok(permission) => permission,
+            Err(ForgejoError::Api { status, .. }) if status == StatusCode::NOT_FOUND => {
+                return Err(ForgejoError::BranchProtectionIdentityUnknown {
+                    list,
+                    repository,
+                    login: login.to_string(),
+                });
+            }
+            Err(ForgejoError::Api { status, .. }) => {
+                return Err(ForgejoError::BranchProtectionIdentityUnverifiable {
+                    list,
+                    repository,
+                    login: login.to_string(),
+                    reason: format!("Forgejo answered {status} for the permission check"),
+                });
+            }
+            Err(err) => {
+                return Err(ForgejoError::BranchProtectionIdentityUnverifiable {
+                    list,
+                    repository,
+                    login: login.to_string(),
+                    reason: err.to_string(),
+                });
+            }
+        };
+        if !matches!(permission.as_str(), "write" | "admin" | "owner") {
+            return Err(ForgejoError::BranchProtectionIdentityNotWritable {
+                list,
+                repository,
+                login: login.to_string(),
+                permission,
+            });
+        }
+        Ok(())
+    }
+
     /// Read the current branch protection and return the diff this update would
     /// apply. Nothing is written and no approval is consumed.
     pub async fn preview_branch_protection(
@@ -3371,6 +3564,9 @@ impl ForgejoClient {
     ) -> Result<BranchProtectionChange, ForgejoError> {
         options.validate()?;
         options.validate_target(target)?;
+        let projection_gap = self
+            .preflight_branch_protection_identities(token, target, options)
+            .await?;
         let current = self.read_branch_protection(token, target).await?;
         if current.is_none() && !options.create_if_missing {
             return Err(ForgejoError::Api {
@@ -3381,7 +3577,18 @@ impl ForgejoClient {
                 ),
             });
         }
-        options.change_for(current.as_ref())
+        if let Some(current) = current.as_ref() {
+            let fields = unmanaged_protection_whitelists(current);
+            if !fields.is_empty() {
+                return Err(ForgejoError::BranchProtectionUnmanagedWhitelistsPresent {
+                    repository: target.repository.resource_uri(),
+                    fields: fields.join(", "),
+                });
+            }
+        }
+        let mut change = options.change_for(current.as_ref())?;
+        change.projection_gap_identities = projection_gap;
+        Ok(change)
     }
 
     pub async fn update_branch_protection(
@@ -3392,8 +3599,18 @@ impl ForgejoClient {
     ) -> Result<(BranchProtectionUpdate, u16), ForgejoError> {
         options.validate()?;
         options.validate_target(target)?;
+        let projection_gap = self
+            .preflight_branch_protection_identities(token, target, options)
+            .await?;
+        if !projection_gap.is_empty() {
+            return Err(ForgejoError::BranchProtectionProjectionUnverifiable {
+                repository: target.repository.resource_uri(),
+                identities: projection_gap.join(", "),
+            });
+        }
         let current = self.read_branch_protection(token, target).await?;
-        let proposed_change = options.change_for(current.as_ref())?;
+        let mut proposed_change = options.change_for(current.as_ref())?;
+        proposed_change.projection_gap_identities = projection_gap;
         if current.is_none() && !options.create_if_missing {
             return Err(ForgejoError::Api {
                 status: StatusCode::NOT_FOUND,
@@ -3402,6 +3619,15 @@ impl ForgejoClient {
                     target.branch, target.repository.owner, target.repository.repo
                 ),
             });
+        }
+        if let Some(current) = current.as_ref() {
+            let fields = unmanaged_protection_whitelists(current);
+            if !fields.is_empty() {
+                return Err(ForgejoError::BranchProtectionUnmanagedWhitelistsPresent {
+                    repository: target.repository.resource_uri(),
+                    fields: fields.join(", "),
+                });
+            }
         }
         let url = format!(
             "{}/api/v1/repos/{}/{}/branch_protections/{}",
@@ -3449,14 +3675,21 @@ impl ForgejoClient {
         let readback = self
             .read_branch_protection(token, target)
             .await?
-            .ok_or(ForgejoError::BranchProtectionSettingsMismatch("rule name"))?;
-        if readback
+            .ok_or_else(|| ForgejoError::BranchProtectionReadbackMismatch {
+                field: "rule name",
+                expected: serde_json::json!(target.branch.as_str()),
+                actual: serde_json::Value::Null,
+            })?;
+        let observed_rule_name = readback
             .rule_name
             .as_deref()
-            .unwrap_or(&readback.branch_name)
-            != target.branch
-        {
-            return Err(ForgejoError::BranchProtectionSettingsMismatch("rule name"));
+            .unwrap_or(&readback.branch_name);
+        if observed_rule_name != target.branch {
+            return Err(ForgejoError::BranchProtectionReadbackMismatch {
+                field: "rule name",
+                expected: serde_json::json!(target.branch.as_str()),
+                actual: serde_json::json!(observed_rule_name),
+            });
         }
         verify_branch_protection_readback(&proposed_change.after, &readback)?;
         let after = readback.settings();
@@ -3465,6 +3698,7 @@ impl ForgejoClient {
             before: proposed_change.before,
             after,
             changes,
+            projection_gap_identities: proposed_change.projection_gap_identities,
         };
         Ok((
             BranchProtectionUpdate {
@@ -7868,6 +8102,7 @@ impl UpdateBranchProtectionOptions {
             before,
             after,
             changes,
+            projection_gap_identities: Vec::new(),
         })
     }
 }
@@ -7892,6 +8127,24 @@ fn normalize_protection_identities(identities: &[String]) -> Vec<String> {
 
 fn same_protection_identities(left: &[String], right: &[String]) -> bool {
     normalize_protection_identities(left) == normalize_protection_identities(right)
+}
+
+/// Whitelist surfaces that this operation neither sets nor reads back. Forgejo
+/// can grant direct push or merge through teams and deploy keys, and its
+/// username projection reads only explicit repository readers. A success claim
+/// over such a rule would be unverifiable.
+fn unmanaged_protection_whitelists(readback: &ForgejoBranchProtection) -> Vec<&'static str> {
+    let mut fields = Vec::new();
+    if !readback.push_whitelist_teams.is_empty() {
+        fields.push("push_whitelist_teams");
+    }
+    if readback.push_whitelist_deploy_keys {
+        fields.push("push_whitelist_deploy_keys");
+    }
+    if !readback.merge_whitelist_teams.is_empty() {
+        fields.push("merge_whitelist_teams");
+    }
+    fields
 }
 
 /// A rule that keeps the merge whitelist enabled with no identity on it would
@@ -8014,51 +8267,106 @@ fn verify_branch_protection_readback(
     readback: &ForgejoBranchProtection,
 ) -> Result<(), ForgejoError> {
     let actual = readback.settings();
+    let mismatch = |field: &'static str, expected: serde_json::Value, actual: serde_json::Value| {
+        Err(ForgejoError::BranchProtectionReadbackMismatch {
+            field,
+            expected,
+            actual,
+        })
+    };
     if actual.required_approvals != proposed.required_approvals {
-        return Err(ForgejoError::BranchProtectionReadbackMismatch {
-            expected: proposed.required_approvals,
-            actual: actual.required_approvals,
-        });
+        return mismatch(
+            "required approvals",
+            serde_json::json!(proposed.required_approvals),
+            serde_json::json!(actual.required_approvals),
+        );
     }
-    let mismatch = |field| Err(ForgejoError::BranchProtectionSettingsMismatch(field));
     if actual.enable_status_check != proposed.enable_status_check {
-        return mismatch("status-check enablement");
+        return mismatch(
+            "status-check enablement",
+            serde_json::json!(proposed.enable_status_check),
+            serde_json::json!(actual.enable_status_check),
+        );
     }
     if !same_protection_identities(
         &actual.status_check_contexts,
         &proposed.status_check_contexts,
     ) {
-        return mismatch("status contexts");
+        return mismatch(
+            "status contexts",
+            serde_json::json!(proposed.status_check_contexts),
+            serde_json::json!(actual.status_check_contexts),
+        );
     }
     if actual.apply_to_admins != proposed.apply_to_admins {
-        return mismatch("administrator protection");
+        return mismatch(
+            "administrator protection",
+            serde_json::json!(proposed.apply_to_admins),
+            serde_json::json!(actual.apply_to_admins),
+        );
     }
     if actual.enable_push != proposed.enable_push {
-        return mismatch("direct-push enablement");
+        return mismatch(
+            "direct-push enablement",
+            serde_json::json!(proposed.enable_push),
+            serde_json::json!(actual.enable_push),
+        );
     }
     if actual.enable_push_whitelist != proposed.enable_push_whitelist {
-        return mismatch("push whitelist enablement");
+        return mismatch(
+            "push whitelist enablement",
+            serde_json::json!(proposed.enable_push_whitelist),
+            serde_json::json!(actual.enable_push_whitelist),
+        );
     }
     if !same_protection_identities(
         &actual.push_whitelist_usernames,
         &proposed.push_whitelist_usernames,
     ) {
-        return mismatch("push whitelist identities");
+        return mismatch(
+            "push whitelist identities",
+            serde_json::json!(proposed.push_whitelist_usernames),
+            serde_json::json!(actual.push_whitelist_usernames),
+        );
     }
     if actual.enable_merge_whitelist != proposed.enable_merge_whitelist {
-        return mismatch("merge whitelist enablement");
+        return mismatch(
+            "merge whitelist enablement",
+            serde_json::json!(proposed.enable_merge_whitelist),
+            serde_json::json!(actual.enable_merge_whitelist),
+        );
     }
     if !same_protection_identities(
         &actual.merge_whitelist_usernames,
         &proposed.merge_whitelist_usernames,
     ) {
-        return mismatch("merge whitelist identities");
+        return mismatch(
+            "merge whitelist identities",
+            serde_json::json!(proposed.merge_whitelist_usernames),
+            serde_json::json!(actual.merge_whitelist_usernames),
+        );
     }
     if actual.dismiss_stale_approvals != proposed.dismiss_stale_approvals {
-        return mismatch("stale approval dismissal");
+        return mismatch(
+            "stale approval dismissal",
+            serde_json::json!(proposed.dismiss_stale_approvals),
+            serde_json::json!(actual.dismiss_stale_approvals),
+        );
     }
     if actual.block_on_rejected_reviews != proposed.block_on_rejected_reviews {
-        return mismatch("rejected-review blocking");
+        return mismatch(
+            "rejected-review blocking",
+            serde_json::json!(proposed.block_on_rejected_reviews),
+            serde_json::json!(actual.block_on_rejected_reviews),
+        );
+    }
+    let unmanaged = unmanaged_protection_whitelists(readback);
+    if !unmanaged.is_empty() {
+        return mismatch(
+            "unmanaged whitelists",
+            serde_json::json!([]),
+            serde_json::json!(unmanaged),
+        );
     }
     Ok(())
 }
@@ -8083,8 +8391,11 @@ fn branch_protection_summary(
         enable_push: settings.enable_push,
         enable_push_whitelist: settings.enable_push_whitelist,
         push_whitelist_usernames: settings.push_whitelist_usernames,
+        push_whitelist_teams: readback.push_whitelist_teams.clone(),
+        push_whitelist_deploy_keys: readback.push_whitelist_deploy_keys,
         enable_merge_whitelist: settings.enable_merge_whitelist,
         merge_whitelist_usernames: settings.merge_whitelist_usernames,
+        merge_whitelist_teams: readback.merge_whitelist_teams.clone(),
         dismiss_stale_approvals: settings.dismiss_stale_approvals,
         block_on_rejected_reviews: settings.block_on_rejected_reviews,
     }
@@ -10156,10 +10467,12 @@ mod tests {
         let responses = responses
             .into_iter()
             .map(|(status, body)| (status.to_string(), body))
-            .collect::<Vec<_>>();
+            .collect::<std::collections::VecDeque<_>>();
         let server = std::thread::spawn(move || {
             let mut requests = Vec::new();
-            for (status, body) in responses {
+            let entries = std::collections::HashMap::new();
+            let mut responses = responses;
+            loop {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut request_line = String::new();
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -10171,6 +10484,19 @@ mod tests {
                         break;
                     }
                 }
+                let path = request_line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or_default()
+                    .split('?')
+                    .next()
+                    .unwrap_or_default();
+                if serve_preflight(&mut stream, path, &entries) {
+                    continue;
+                }
+                let Some((status, body)) = responses.pop_front() else {
+                    break;
+                };
                 write!(
                     stream,
                     "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -10178,6 +10504,9 @@ mod tests {
                 )
                 .unwrap();
                 requests.push(request_line);
+                if responses.is_empty() {
+                    break;
+                }
             }
             requests
         });
@@ -11643,6 +11972,70 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Copy)]
+    struct PreflightEntry {
+        explicit: bool,
+        permission: Option<&'static str>,
+    }
+
+    fn preflight_path(path: &str) -> Option<(&str, bool)> {
+        let rest = path.split("/collaborators/").nth(1)?;
+        let login = rest.split('/').next().unwrap_or_default();
+        if login.is_empty() {
+            return None;
+        }
+        Some((login, rest.ends_with("/permission")))
+    }
+
+    fn serve_preflight(
+        stream: &mut std::net::TcpStream,
+        path: &str,
+        entries: &std::collections::HashMap<String, PreflightEntry>,
+    ) -> bool {
+        let Some((login, is_permission)) = preflight_path(path) else {
+            return false;
+        };
+        let entry = entries.get(login).copied().unwrap_or(PreflightEntry {
+            explicit: true,
+            permission: Some("write"),
+        });
+        let Some(permission) = entry.permission else {
+            let body = r#"{"message":"user does not exist"}"#;
+            let status = if is_permission {
+                "404 Not Found"
+            } else {
+                "422 Unprocessable Entity"
+            };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            return true;
+        };
+        if is_permission {
+            let body = format!(r#"{{"permission":"{permission}","user":{{"login":"{login}"}}}}"#);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        } else if entry.explicit {
+            let _ = write!(
+                stream,
+                "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+        } else {
+            let body = r#"{"message":"not found"}"#;
+            let _ = write!(
+                stream,
+                "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+        true
+    }
+
     struct ProtectionFixture {
         address: std::net::SocketAddr,
         stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -11651,6 +12044,13 @@ mod tests {
 
     impl ProtectionFixture {
         fn start(responses: Vec<(&str, serde_json::Value)>) -> Self {
+            Self::start_with_preflight(responses, std::collections::HashMap::new())
+        }
+
+        fn start_with_preflight(
+            responses: Vec<(&str, serde_json::Value)>,
+            entries: std::collections::HashMap<String, PreflightEntry>,
+        ) -> Self {
             use std::io::Read;
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let address = listener.local_addr().unwrap();
@@ -11659,10 +12059,11 @@ mod tests {
             let responses = responses
                 .into_iter()
                 .map(|(status, body)| (status.to_owned(), body.to_string()))
-                .collect::<Vec<_>>();
+                .collect::<std::collections::VecDeque<_>>();
             let task = std::thread::spawn(move || {
                 let mut requests = Vec::new();
-                for (status, body) in responses {
+                let mut responses = responses;
+                loop {
                     let (mut stream, _) = listener.accept().unwrap();
                     if stopped.load(std::sync::atomic::Ordering::SeqCst) {
                         break;
@@ -11688,6 +12089,19 @@ mod tests {
                     }
                     let mut bytes = vec![0; length];
                     reader.read_exact(&mut bytes).unwrap();
+                    let path = method
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or_default()
+                        .split('?')
+                        .next()
+                        .unwrap_or_default();
+                    if serve_preflight(&mut stream, path, &entries) {
+                        continue;
+                    }
+                    let Some((status, body)) = responses.pop_front() else {
+                        break;
+                    };
                     let request_body = if bytes.is_empty() {
                         serde_json::Value::Null
                     } else {
@@ -11695,6 +12109,9 @@ mod tests {
                     };
                     requests.push((method, request_body));
                     write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                    if responses.is_empty() {
+                        break;
+                    }
                 }
                 requests
             });
@@ -11706,6 +12123,8 @@ mod tests {
         }
 
         fn finish(mut self) -> Vec<(String, serde_json::Value)> {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = std::net::TcpStream::connect(self.address);
             self.task.take().unwrap().join().unwrap()
         }
     }
@@ -15922,6 +16341,291 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn branch_protection_refuses_a_read_only_whitelist_identity_before_any_write() {
+        let mut entries = std::collections::HashMap::new();
+        entries.insert(
+            "read-only-agent".to_string(),
+            PreflightEntry {
+                explicit: true,
+                permission: Some("read"),
+            },
+        );
+        let fixture = ProtectionFixture::start_with_preflight(vec![], entries);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{}", fixture.address),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let options = UpdateBranchProtectionOptions::from_body(Some(
+            r#"{"required_approvals":1,"enable_push":true,"enable_push_whitelist":true,
+                "push_whitelist_usernames":["read-only-agent"]}"#,
+        ))
+        .unwrap();
+        let error = client
+            .update_branch_protection(
+                "fixture-token",
+                &BranchTarget::parse("Rawholding/Punch@main").unwrap(),
+                &options,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            ForgejoError::BranchProtectionIdentityNotWritable { ref login, ref permission, .. }
+                if login == "read-only-agent" && permission == "read"
+        ));
+        let requests = fixture.finish();
+        assert!(requests.is_empty(), "{requests:?}");
+    }
+
+    #[tokio::test]
+    async fn branch_protection_refuses_an_unknown_whitelist_identity_before_any_write() {
+        let mut entries = std::collections::HashMap::new();
+        entries.insert(
+            "missing-agent".to_string(),
+            PreflightEntry {
+                explicit: true,
+                permission: None,
+            },
+        );
+        let fixture = ProtectionFixture::start_with_preflight(vec![], entries);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{}", fixture.address),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let options = UpdateBranchProtectionOptions::from_body(Some(
+            r#"{"required_approvals":1,"enable_push":true,"enable_push_whitelist":true,
+                "push_whitelist_usernames":["missing-agent"]}"#,
+        ))
+        .unwrap();
+        let error = client
+            .update_branch_protection(
+                "fixture-token",
+                &BranchTarget::parse("Rawholding/Punch@main").unwrap(),
+                &options,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            ForgejoError::BranchProtectionIdentityUnknown { ref login, .. }
+                if login == "missing-agent"
+        ));
+        let requests = fixture.finish();
+        assert!(requests.is_empty(), "{requests:?}");
+    }
+
+    #[tokio::test]
+    async fn branch_protection_refuses_unmanaged_team_and_deploy_key_whitelists() {
+        let mut current = branch_protection_rule();
+        current["push_whitelist_teams"] = serde_json::json!(["core"]);
+        current["push_whitelist_deploy_keys"] = serde_json::json!(true);
+        let fixture = ProtectionFixture::start(vec![("200 OK", current)]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{}", fixture.address),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let options = UpdateBranchProtectionOptions::from_body(Some(
+            r#"{"required_approvals":1,"enable_push":true,"enable_push_whitelist":true,
+                "push_whitelist_usernames":["punch-ceo-agent"]}"#,
+        ))
+        .unwrap();
+        let error = client
+            .update_branch_protection(
+                "fixture-token",
+                &BranchTarget::parse("Rawholding/Punch@main").unwrap(),
+                &options,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            ForgejoError::BranchProtectionUnmanagedWhitelistsPresent { ref fields, .. }
+                if fields.contains("push_whitelist_teams")
+                    && fields.contains("push_whitelist_deploy_keys")
+        ));
+        let requests = fixture.finish();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].0.starts_with("GET "));
+        assert!(
+            !requests
+                .iter()
+                .any(|(method, _)| method.starts_with("PATCH "))
+        );
+    }
+
+    #[tokio::test]
+    async fn branch_protection_refuses_apply_for_a_known_projection_gap() {
+        let mut entries = std::collections::HashMap::new();
+        entries.insert(
+            "punch-ceo-agent".to_string(),
+            PreflightEntry {
+                explicit: false,
+                permission: Some("owner"),
+            },
+        );
+        let fixture = ProtectionFixture::start_with_preflight(vec![], entries);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{}", fixture.address),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let options = UpdateBranchProtectionOptions::from_body(Some(
+            r#"{"required_approvals":1,"enable_push":true,"enable_push_whitelist":true,
+                "push_whitelist_usernames":["punch-ceo-agent"]}"#,
+        ))
+        .unwrap();
+        let error = client
+            .update_branch_protection(
+                "fixture-token",
+                &BranchTarget::parse("Rawholding/Punch@main").unwrap(),
+                &options,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            ForgejoError::BranchProtectionProjectionUnverifiable { ref identities, .. }
+                if identities.contains("punch-ceo-agent")
+        ));
+        assert!(
+            error.to_string().contains("Apply is refused before PATCH"),
+            "{error}"
+        );
+        let requests = fixture.finish();
+        assert!(requests.is_empty(), "{requests:?}");
+    }
+
+    #[tokio::test]
+    async fn branch_protection_preview_exposes_a_projection_gap_without_patching() {
+        let mut entries = std::collections::HashMap::new();
+        entries.insert(
+            "punch-ceo-agent".to_string(),
+            PreflightEntry {
+                explicit: false,
+                permission: Some("owner"),
+            },
+        );
+        let fixture = ProtectionFixture::start_with_preflight(
+            vec![("200 OK", branch_protection_rule())],
+            entries,
+        );
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{}", fixture.address),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let options = UpdateBranchProtectionOptions::from_body(Some(
+            r#"{"required_approvals":1,"enable_push":true,"enable_push_whitelist":true,
+                "push_whitelist_usernames":["punch-ceo-agent"]}"#,
+        ))
+        .unwrap();
+        let change = client
+            .preview_branch_protection(
+                "fixture-token",
+                &BranchTarget::parse("Rawholding/Punch@main").unwrap(),
+                &options,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            change.projection_gap_identities,
+            vec!["punch-ceo-agent".to_string()]
+        );
+        let requests = fixture.finish();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].0.starts_with("GET "));
+        assert!(
+            !requests
+                .iter()
+                .any(|(method, _)| method.starts_with("PATCH "))
+        );
+    }
+
+    #[tokio::test]
+    async fn branch_protection_updates_a_changed_active_whitelist_with_other_fields() {
+        let current = branch_protection_rule();
+        let mut after = current.clone();
+        after["push_whitelist_usernames"] = serde_json::json!(["sa1", "punch-ceo-agent"]);
+        after["required_approvals"] = serde_json::json!(2);
+        after["status_check_contexts"] = serde_json::json!(["ci / gates (push)", "ci / extra"]);
+        after["enable_merge_whitelist"] = serde_json::json!(true);
+        after["merge_whitelist_usernames"] = serde_json::json!(["kentthoresen"]);
+        after["dismiss_stale_approvals"] = serde_json::json!(true);
+        after["block_on_rejected_reviews"] = serde_json::json!(true);
+        let fixture = ProtectionFixture::start(vec![
+            ("200 OK", current),
+            ("200 OK", after.clone()),
+            ("200 OK", after),
+        ]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{}", fixture.address),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let options = UpdateBranchProtectionOptions::from_body(Some(
+            r#"{"required_approvals":2,"enable_status_check":true,
+                "status_check_contexts":["ci / gates (push)","ci / extra"],
+                "apply_to_admins":true,"enable_push":true,"enable_push_whitelist":true,
+                "push_whitelist_usernames":["sa1","punch-ceo-agent"],
+                "enable_merge_whitelist":true,"merge_whitelist_usernames":["kentthoresen"],
+                "dismiss_stale_approvals":true,"block_on_rejected_reviews":true}"#,
+        ))
+        .unwrap();
+        let (update, status) = client
+            .update_branch_protection(
+                "fixture-token",
+                &BranchTarget::parse("Rawholding/Punch@main").unwrap(),
+                &options,
+            )
+            .await
+            .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(
+            update.change.after.push_whitelist_usernames,
+            vec!["sa1".to_string(), "punch-ceo-agent".to_string()]
+        );
+        assert_eq!(update.change.after.required_approvals, 2);
+        for field in [
+            "push_whitelist_usernames",
+            "required_approvals",
+            "status_check_contexts",
+            "enable_merge_whitelist",
+            "merge_whitelist_usernames",
+            "dismiss_stale_approvals",
+            "block_on_rejected_reviews",
+        ] {
+            assert!(
+                update
+                    .change
+                    .changes
+                    .iter()
+                    .any(|change| change.field == field),
+                "missing {field}"
+            );
+        }
+        let requests = fixture.finish();
+        assert_eq!(
+            requests[1].0,
+            "PATCH /api/v1/repos/Rawholding/Punch/branch_protections/main HTTP/1.1\r\n"
+        );
+        assert_eq!(
+            requests[1].1["push_whitelist_usernames"],
+            serde_json::json!(["sa1", "punch-ceo-agent"])
+        );
+        assert_eq!(requests[1].1["required_approvals"], 2);
+        assert_eq!(requests[1].1["enable_merge_whitelist"], true);
+    }
+
+    #[tokio::test]
     async fn branch_protection_update_payload_pins_direct_push_and_lists() {
         let after = measured_branch_protection_after();
         let fixture = ProtectionFixture::start(vec![
@@ -15983,10 +16687,20 @@ mod tests {
             .update_branch_protection("token", &target, &measured_branch_protection_options())
             .await
             .unwrap_err();
+        let message = error.to_string();
         assert!(matches!(
             error,
-            ForgejoError::BranchProtectionSettingsMismatch("stale approval dismissal")
+            ForgejoError::BranchProtectionReadbackMismatch {
+                field: "stale approval dismissal",
+                ..
+            }
         ));
+        assert!(message.contains("not sufficiently verified"), "{message}");
+        assert!(
+            message.contains("projects stored identity ids"),
+            "{message}"
+        );
+        assert!(message.contains("team or deploy-key"), "{message}");
         assert_eq!(server.join().unwrap().len(), 3);
     }
 
@@ -16015,7 +16729,10 @@ mod tests {
             .unwrap_err();
         assert!(matches!(
             error,
-            ForgejoError::BranchProtectionSettingsMismatch("direct-push enablement")
+            ForgejoError::BranchProtectionReadbackMismatch {
+                field: "direct-push enablement",
+                ..
+            }
         ));
         assert_eq!(fixture.finish().len(), 3);
     }

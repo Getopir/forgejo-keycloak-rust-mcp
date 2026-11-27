@@ -57,7 +57,7 @@ The endpoint validates the token and evaluates policy for these registered opera
 - `update_repository_file`
 - `commit_repository_files`
 - `delete_branch`
-- `update_branch_protection` (required reviews, paired CI/admin enforcement, push/merge whitelists, stale-approval dismissal and rejected-review blocking; dry-run diff, readback, and explicitly approved safe exact-`main` creation)
+- `update_branch_protection` (required reviews, paired CI/admin enforcement, push/merge whitelists, stale-approval dismissal and rejected-review blocking; preflight refusal of unknown or non-writer identities and of unmanaged team/deploy-key whitelists; dry-run diff with projection-gap identities; apply refused before PATCH for a known projection gap or an unmanaged team/deploy-key surface; other post-write readback mismatches reported as not sufficiently verified; explicitly approved safe exact-`main` creation)
 - `update_repository`
 - `create_organization_team`
 - `list_repository_issues`
