@@ -8189,7 +8189,7 @@ async fn webhook_read_response(
                         Some(&access.mapping),
                         &body,
                         AuditDecision::DownstreamFailure,
-                        None,
+                        forgejo_status_from_error(&err),
                     );
                     return webhook_error_response(request_id, "Forgejo webhook list failed", err);
                 }
@@ -8211,7 +8211,7 @@ async fn webhook_read_response(
                         Some(&access.mapping),
                         &body,
                         AuditDecision::DownstreamFailure,
-                        None,
+                        forgejo_status_from_error(&err),
                     );
                     return webhook_error_response(request_id, "Forgejo webhook read failed", err);
                 }
@@ -14466,8 +14466,8 @@ mod tests {
         }
     }
 
-    fn secret_bearing_webhook_fixture() -> String {
-        serde_json::json!([{
+    fn secret_bearing_webhook_object() -> serde_json::Value {
+        serde_json::json!({
             "id": 17,
             "type": "forgejo",
             "events": ["push"],
@@ -14485,8 +14485,11 @@ mod tests {
             "authorization_header": "Bearer top-level-secret-header",
             "metadata": {"token": "metadata-secret-value"},
             "surprise": "unknown-top-level-value"
-        }])
-        .to_string()
+        })
+    }
+
+    fn secret_bearing_webhook_fixture() -> String {
+        serde_json::json!([secret_bearing_webhook_object()]).to_string()
     }
 
     fn webhook_forbidden_values() -> [&'static str; 8] {
@@ -14630,15 +14633,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn webhook_read_failures_keep_the_status_and_hide_the_upstream_body() {
-        let upstream_body = serde_json::json!({
-            "message": "upstream rejected",
-            "config": {"secret": "hook-secret-value"},
-            "authorization_header": "Bearer top-level-secret-header"
-        })
-        .to_string();
+    async fn webhook_get_response_and_audit_record_never_expose_hook_secrets() {
         let (status, bytes, requests, events, audit_text) = ActionDispatcherFixture::with_scope(
-            vec![(403, "application/json", upstream_body)],
+            vec![(
+                200,
+                "application/json",
+                secret_bearing_webhook_object().to_string(),
+            )],
             8192,
             policy::WEBHOOK_READ_SCOPE,
         )
@@ -14651,13 +14652,46 @@ mod tests {
             false,
         )
         .await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(status, StatusCode::OK);
+        let response: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let hook = &response["result"];
+        assert_eq!(hook["id"], 17);
+        assert_eq!(
+            hook["resource_uri"],
+            "forgejo://repository-webhook/Rawholding/example/17"
+        );
+        assert_eq!(hook["type"], "forgejo");
+        assert_eq!(hook["url"], "https://hooks.example.net/forgejo");
+        assert_eq!(hook["content_type"], "json");
+        assert_eq!(hook["events"], serde_json::json!(["push"]));
+        assert_eq!(hook["active"], true);
+        assert_eq!(hook["branch_filter"], "main");
+        assert!(hook.get("config").is_none());
+        assert!(hook.get("authorization_header").is_none());
+        assert!(hook.get("metadata").is_none());
+
         let response_text = String::from_utf8_lossy(&bytes);
-        assert!(!response_text.contains("hook-secret-value"));
-        assert!(!response_text.contains("top-level-secret-header"));
-        assert!(!audit_text.contains("hook-secret-value"));
         assert_eq!(events.len(), 1);
-        assert_eq!(events[0].decision, audit::AuditDecision::DownstreamFailure);
+        assert_eq!(events[0].decision, audit::AuditDecision::Allow);
+        assert_eq!(events[0].forgejo_status, Some(200));
+        assert!(
+            audit_text.contains("\"tool\":\"get_webhook\""),
+            "the audit record is missing: {audit_text}"
+        );
+        assert!(
+            audit_text.contains("\"decision\":\"allow\""),
+            "the audit record is not an allow decision: {audit_text}"
+        );
+        for forbidden in webhook_forbidden_values() {
+            assert!(
+                !response_text.contains(forbidden),
+                "{forbidden:?} leaked into the MCP response"
+            );
+            assert!(
+                !audit_text.contains(forbidden),
+                "{forbidden:?} leaked into the audit record"
+            );
+        }
         assert_eq!(
             requests,
             vec![(
@@ -14665,6 +14699,56 @@ mod tests {
                 true
             )]
         );
+    }
+
+    #[tokio::test]
+    async fn webhook_read_failures_keep_the_status_and_hide_the_upstream_body() {
+        let upstream_body = serde_json::json!({
+            "message": "upstream rejected",
+            "config": {"secret": "hook-secret-value"},
+            "authorization_header": "Bearer top-level-secret-header"
+        })
+        .to_string();
+        for (operation, arguments, expected_request) in [
+            (
+                "list_webhooks",
+                serde_json::json!({
+                    "target": "Rawholding/example",
+                    "limit": 25
+                }),
+                "GET /api/v1/repos/Rawholding/example/hooks?page=1&limit=25 HTTP/1.1",
+            ),
+            (
+                "get_webhook",
+                serde_json::json!({
+                    "target": "Rawholding/example",
+                    "body": {"hook_id": 17}
+                }),
+                "GET /api/v1/repos/Rawholding/example/hooks/17 HTTP/1.1",
+            ),
+        ] {
+            let (status, bytes, requests, events, audit_text) =
+                ActionDispatcherFixture::with_scope(
+                    vec![(403, "application/json", upstream_body.clone())],
+                    8192,
+                    policy::WEBHOOK_READ_SCOPE,
+                )
+                .call_arguments(operation, arguments, false)
+                .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{operation}");
+            let response_text = String::from_utf8_lossy(&bytes);
+            assert!(!response_text.contains("hook-secret-value"));
+            assert!(!response_text.contains("top-level-secret-header"));
+            assert!(!audit_text.contains("hook-secret-value"));
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].decision, audit::AuditDecision::DownstreamFailure);
+            assert_eq!(
+                events[0].forgejo_status,
+                Some(StatusCode::FORBIDDEN.as_u16()),
+                "{operation} must audit the upstream status class"
+            );
+            assert_eq!(requests, vec![(expected_request.to_string(), true)]);
+        }
     }
 
     #[tokio::test]

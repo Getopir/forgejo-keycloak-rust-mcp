@@ -75,6 +75,8 @@ Enabled mapped agents use bounded in-memory token buckets keyed by normalized Ke
 - `list_action_runners`
 - `get_action_runner_registration_token`
 - `delete_action_runner`
+- `list_webhooks`
+- `get_webhook`
 - `create_webhook`
 - `update_webhook`
 - `delete_webhook`
