@@ -341,6 +341,20 @@ impl OperationRegistry {
                 description: "List at most 50 Forgejo logins that can be assigned to issues in one repository.",
             },
             Operation {
+                name: "list_repository_milestones",
+                scope: "forgejo:issue:read",
+                risk: RiskClass::ReadPrivate,
+                approval_required: false,
+                description: "List one bounded page of repository milestone summaries through mapped Forgejo identity.",
+            },
+            Operation {
+                name: "get_repository_milestone",
+                scope: "forgejo:issue:read",
+                risk: RiskClass::ReadPrivate,
+                approval_required: false,
+                description: "Read one repository milestone by its positive Forgejo milestone id through mapped Forgejo identity.",
+            },
+            Operation {
                 name: "list_pull_requests",
                 scope: "forgejo:pr:read",
                 risk: RiskClass::ReadPrivate,
@@ -1053,6 +1067,8 @@ fn semantic_operation(method: &str, path: &str) -> Option<&'static str> {
         ("GET", "/repos/{owner}/{repo}/commits/{ref}/status") => Some("get_branch_status"),
         ("GET", "/repos/{owner}/{repo}/issues") => Some("list_repository_issues"),
         ("GET", "/repos/{owner}/{repo}/assignees") => Some("list_repository_assignees"),
+        ("GET", "/repos/{owner}/{repo}/milestones") => Some("list_repository_milestones"),
+        ("GET", "/repos/{owner}/{repo}/milestones/{id}") => Some("get_repository_milestone"),
         ("POST", "/repos/{owner}/{repo}/issues") => Some("create_issue"),
         ("POST", "/repos/{owner}/{repo}/issues/{index}/comments") => Some("create_issue_comment"),
         ("GET", "/repos/{owner}/{repo}/issues/{index}/comments") => Some("list_issue_comments"),
@@ -1429,6 +1445,47 @@ mod tests {
     }
 
     #[test]
+    fn repository_milestone_reads_are_issue_scoped_semantic_overlays() {
+        let catalog = ForgejoApiCatalog::current().unwrap();
+        for (path, operation) in [
+            (
+                "/repos/{owner}/{repo}/milestones",
+                "list_repository_milestones",
+            ),
+            (
+                "/repos/{owner}/{repo}/milestones/{id}",
+                "get_repository_milestone",
+            ),
+        ] {
+            let endpoint = catalog
+                .endpoints
+                .iter()
+                .find(|endpoint| endpoint.method == "GET" && endpoint.path == path)
+                .unwrap_or_else(|| panic!("{path} must exist in the pinned catalog"));
+            assert_eq!(endpoint.exposure, EndpointExposure::SemanticOverlay);
+            assert_eq!(endpoint.risk, RiskClass::ReadPrivate);
+            assert!(!endpoint.approval_required);
+            assert_eq!(endpoint.semantic_operation.as_deref(), Some(operation));
+        }
+
+        let registry = OperationRegistry::current();
+        let read = BTreeSet::from(["forgejo:issue:read".to_string()]);
+        for operation in ["list_repository_milestones", "get_repository_milestone"] {
+            let registered = registry.operation(operation).expect("registered");
+            assert_eq!(registered.scope, "forgejo:issue:read");
+            assert_eq!(registered.risk, RiskClass::ReadPrivate);
+            assert!(!registered.approval_required);
+            assert!(registry.decide(operation, &read).unwrap().allowed);
+            assert!(
+                !registry
+                    .decide(operation, &BTreeSet::new())
+                    .unwrap()
+                    .allowed
+            );
+        }
+    }
+
+    #[test]
     fn pinned_forgejo_api_catalog_classifies_every_operation() {
         let catalog = ForgejoApiCatalog::current().unwrap();
         assert_eq!(catalog.source_version, "17.0.1");
@@ -1559,7 +1616,9 @@ mod tests {
             .iter()
             .filter(|endpoint| endpoint.exposure == EndpointExposure::SemanticOverlay)
             .count();
-        assert_eq!(semantic, 73);
+        // 72 reviewed overlays after the merged milestone reads, plus the three
+        // milestone write routes added by Milestones B.
+        assert_eq!(semantic, 75);
         assert!(
             catalog
                 .endpoints
@@ -1977,6 +2036,7 @@ mod tests {
             "get_action_runner_registration_token",
             "get_pull_request_diff",
             "get_repository_file",
+            "get_repository_milestone",
             "get_branch_status",
             "get_wiki_page",
             "get_webhook",
@@ -1990,6 +2050,7 @@ mod tests {
             "list_pull_requests",
             "list_releases",
             "list_repository_issues",
+            "list_repository_milestones",
             "list_issue_comments",
             "list_repository_branches",
             "list_repository_assignees",
@@ -2088,8 +2149,11 @@ mod tests {
         }
         // The reviewed webhook reads add the `Hook` schema graph and the
         // reviewed webhook writes add the create and edit option schemas to the
-        // 16.0.0-to-17.0.1 comparison; every referenced field is checked above.
-        assert_eq!(seen.len(), 138);
+        // 16.0.0-to-17.0.1 comparison; the merged repository-milestone reads add
+        // the `Milestone` and `MilestoneList` graphs, and the milestone writes
+        // add `CreateMilestoneOption` and `EditMilestoneOption`. Every
+        // referenced field is checked above.
+        assert_eq!(seen.len(), 139);
         let catalog = ForgejoApiCatalog::current().unwrap();
         let mut added = 0;
         for endpoint in &catalog.endpoints {

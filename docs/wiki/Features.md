@@ -46,6 +46,8 @@ listening and exposes the required and verified versions in `/health`.
 - `list_repository_branches`
 - `create_branch`
 - `list_repository_issues`
+- `list_repository_milestones`
+- `get_repository_milestone`
 - `create_issue_comment`
 - `update_issue_milestone`
 - `create_repository_milestone`

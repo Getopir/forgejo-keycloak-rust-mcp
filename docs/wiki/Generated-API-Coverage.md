@@ -14,11 +14,12 @@ any generated endpoint can become an MCP tool.
 ## Current Coverage
 
 - Total operations: 512
-- Semantic-overlay operations: 72
-- Disabled metadata-only operations: 440
+- Semantic-overlay operations: 75
+- Disabled metadata-only operations: 437
 
 The semantic overlay connects reviewed Forgejo endpoints to named MCP
 operations such as `list_repository_metadata`, `get_branch_status`, `list_repository_issues`,
+`list_repository_milestones`, `get_repository_milestone`,
 `create_issue`, `list_pull_requests`, `create_pull_request`, `list_releases`,
 `create_release`, `list_wiki_pages`, `get_wiki_page`, `create_wiki_page`,
 `update_wiki_page`, `merge_pull_request`, repository content commits,

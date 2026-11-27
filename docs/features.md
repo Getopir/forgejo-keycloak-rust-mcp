@@ -51,6 +51,8 @@ Enabled mapped agents use bounded in-memory token buckets keyed by normalized Ke
 - `list_repository_branches`
 - `create_branch`
 - `list_repository_issues`
+- `list_repository_milestones`
+- `get_repository_milestone`
 - `create_issue`
 - `create_issue_comment`
 - `update_issue_milestone`
@@ -87,6 +89,8 @@ Enabled mapped agents use bounded in-memory token buckets keyed by normalized Ke
 
 List tools use server-capped `limit` and page-token `cursor` values. Summaries return stable `forgejo://...` resource URIs.
 
+`list_repository_milestones` filters by `state=open|closed|all` (default `open`) and returns one bounded page with stable milestone ids and resource URIs. `get_repository_milestone` reads one milestone by `owner/repository@milestone/<id>`; the `milestone/` marker keeps the id from ever being read as an issue number. Both require `forgejo:issue:read`, leave Forgejo's repository ACLs authoritative, and never treat an empty page as proof that no milestone exists.
+
 Pull-request review submission requires `forgejo:pr:review` for `COMMENT`,
 `REQUEST_CHANGES`, and `APPROVED`. The deprecated `forgejo:pr:write` and
 `forgejo:approval:grant` scopes remain accepted for compatibility. The caller
@@ -105,7 +109,7 @@ High-risk operations use file-backed, single-use approval records:
 - executor and approver must be different mapped principals;
 - approvals are consumed before Forgejo mutation calls.
 
-With `FORGEJO_MCPD_REQUIRE_MERGE_RESERVATION`, a merge approval is additionally the pull request's single integration reservation: the ordered open/unmerged, exact-head, independent-approval and required-check answers are recorded on it, a second principal is refused while it is active, an active takeover needs a bounded justification, expiry is explicit, and an already-merged pull request settles without error while revoking the unused record.
+With `FORGEJO_MCPD_REQUIRE_MERGE_RESERVATION`, a merge approval is additionally the pull request's single integration reservation: the ordered open/unmerged, exact-head, independent-approval and required-check answers are recorded on it, a second principal is refused while it is active, an active takeover needs a bounded justification, expiry is explicit, and an already-merged pull request settles without error while revoking the unused record. With `FORGEJO_MCPD_STANDING_MERGE_APPROVAL`, a merge that omits `approval_id` admits that reservation from an official independent `APPROVED` review at the exact head with non-blocking required checks in the same call; the record is attributed to the reviewer (`basis: independent_review`), never to the executor, and a reviewer that is the executor is refused.
 
 Webhook writes are the persistent data-egress surface: `create_webhook`, `update_webhook`, and `delete_webhook` use `forgejo:webhook:write`, `write_mutating`/`destructive` risk, and a different-principal exact-payload approval whose payload is the normalized hook body. `secret_ref` and `authorization_header_ref` are `env:`/`file:` references only; values resolve server-side and never enter a response, audit record, error, or log. The destination must match `FORGEJO_MCPD_WEBHOOK_URL_ALLOWLIST` with no default entries, and `test_webhook` revalidates the stored URL before one rate-limited delivery. Create and update verify a redacted readback; delete proves existence and requires a `404` readback.
 

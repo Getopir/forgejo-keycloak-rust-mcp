@@ -62,6 +62,8 @@ The endpoint validates the token and evaluates policy for these registered opera
 - `create_organization_team`
 - `list_repository_issues`
 - `list_repository_assignees`
+- `list_repository_milestones`
+- `get_repository_milestone`
 - `list_issue_comments`
 - `create_issue`
 - `create_issue_comment`
@@ -143,9 +145,23 @@ calls create commits directly on Forgejo, so there is no separate REST `push`
 step.
 
 
+When a publication supplies `new_branch`, ambiguous transport results are
+reconciled against that candidate branch, never the base `branch`. The gateway
+never replays an ambiguous write. The whole write plus reconciliation lifecycle
+is bounded by the configured Forgejo request timeout plus a fixed 10-second
+reconciliation allowance; individual requests keep the configured timeout. A
+confirmed reconciliation returns the exact commit and `commit.reconciliation`
+with `outcome`, `phase`, `candidate_branch`, `upstream_status` and a bounded
+upstream `request_id`. An absent candidate branch, an unchanged candidate head, or an
+incomplete readback returns HTTP 504 with `outcome: "pending"`,
+`retry_safe: false` and the same safe diagnostics; branch absence never proves
+rejection, and a commit that completes later remains visible through an ordinary
+branch read. Diagnostic fields never include credentials, staged content,
+request bodies or upstream error bodies.
+
 Mode-aware publication adds `mode` and `expected_prior_mode` to structured file entries; accepted modes are `100644`, `100755`, and `120000`. Annotate every entry in a mode-aware batch: creates require `mode`, updates require both modes, and deletes require `expected_prior_mode`. Symlinks stage their relative target bytes, never the target file. Targets escaping the repository, link chains, writes through symlink ancestors, and submodules are refused. Legacy manifests retain the existing `/contents` path.
 
-Mode-aware batches require `FORGEJO_MCPD_STRICT_DIFFPATCH_CAS=true` and a fresh `X-Forgejo-Diffpatch-CAS: commit-sha-v1` response from `/api/v1/version`, including a second check immediately before writing. Enable this only after a durable deployment canary verifies exact-head and atomic-ref CAS, binary bytes, and Git modes, binding its receipt to the backend image and gateway revision. A Forgejo update without the capability disables modes automatically while ordinary operations remain available. `/capabilities` reports `structured_commit_modes: "commit-sha-v1"` only when available; `tools/list` otherwise omits the mode fields. The caller cannot supply patch text: the gateway constructs Git binary literals from hash-bound staging, uses the reviewed CAS-only `/diffpatch-cas` adapter (ordinary `/diffpatch` is never used for mode writes), and checks the exact single parent, affected paths, blob IDs, and modes before returning `commit.commit_sha` and `commit.tree_sha`. Ambiguous outcomes are inspected without reposting. `FORGEJO_MCPD_MODE_PATCH_BYTES` bounds generated patch and tree-inventory memory (default 100663296 bytes, accepted range 1024 through 536870912); the configured Forgejo request timeout bounds the complete operation.
+Mode-aware batches require `FORGEJO_MCPD_STRICT_DIFFPATCH_CAS=true` and a fresh `X-Forgejo-Diffpatch-CAS: commit-sha-v1` response from `/api/v1/version`, including a second check immediately before writing. Enable this only after a durable deployment canary verifies exact-head and atomic-ref CAS, binary bytes, and Git modes, binding its receipt to the backend image and gateway revision. A Forgejo update without the capability disables modes automatically while ordinary operations remain available. `/capabilities` reports `structured_commit_modes: "commit-sha-v1"` only when available; `tools/list` otherwise omits the mode fields. The caller cannot supply patch text: the gateway constructs Git binary literals from hash-bound staging, uses the reviewed CAS-only `/diffpatch-cas` adapter (ordinary `/diffpatch` is never used for mode writes), and checks the exact single parent, affected paths, blob IDs, and modes before returning `commit.commit_sha` and `commit.tree_sha`. Ambiguous outcomes are inspected without reposting. `FORGEJO_MCPD_MODE_PATCH_BYTES` bounds generated patch and tree-inventory memory (default 100663296 bytes, accepted range 1024 through 536870912); the configured Forgejo request timeout plus a fixed reconciliation allowance bounds the complete operation.
 
 The staging body may set `content_encoding` to `gzip`; in that case `content` is the base64 form of gzip bytes, while `content_sha256` and the returned byte length describe the decompressed file. Identity and gzip staging both enforce an 8 MiB decoded limit.
 
@@ -153,6 +169,8 @@ Phase 2 baseline tools:
 
 - `list_repository_issues`: bounded issue summaries for `owner/repository`.
 - `list_repository_assignees`: bounded list of logins assignable to issues in `owner/repository` (max 50).
+- `list_repository_milestones`: one bounded page of repository milestones; `state=open|closed|all` defaults to `open`, and each item carries a stable `forgejo://milestone/{owner}/{repo}/{id}` URI.
+- `get_repository_milestone`: one milestone by `owner/repository@milestone/<id>` (or `forgejo://milestone/owner/repository/<id>`); the `milestone/` marker keeps the id distinct from an issue number. `404`/`403` stay honest, a Forgejo name-fallback result is refused as not found so `id` and URI agree, and an empty list is never guessed into a milestone.
 - `list_issue_comments`: one bounded conversation page for an issue or pull request (`owner/repository#number`), returning author, body, `created_at`, `updated_at`, and an explicit body-truncation marker; `next_cursor` means more comments remain.
 - `create_issue`: additive issue creation for `owner/repository`.
 - `create_issue_comment`: additive issue or pull-request comment for `owner/repository#number` or `owner/repository#pull/<number>`; an issue and a pull request share one index, so both spellings post to the same comment endpoint.
@@ -213,7 +231,7 @@ non-reviewed generated endpoints disabled.
 
 For pull-request merge readiness, the gateway enforces only contexts configured as required on the pull request's base branch. Within that required set, `skipped` Forgejo contexts are terminal and non-blocking; pending, missing, error, and failure contexts remain blocking. Advisory checks do not become an additional merge policy.
 
-With `FORGEJO_MCPD_REQUIRE_MERGE_RESERVATION`, a `merge_pull_request` approval is the pull request's single integration reservation: `create_approval` collects the ordered open/unmerged, exact-head, independent-approval and required-check observations on the record before it acquires the reservation; `skipped` required contexts are non-blocking, a truncated status list is refused, and the reservation is keyed on the parsed pull-request identity so every spelling shares it. A second principal is refused with the holder and expiry; an active reservation needs a bounded `takeover_reason` to take over, and an expired one is revoked and replaced. `merge_pull_request` must present the active reservation's `approval_id`; a moved head or retargeted base is refused, and an already-merged pull request ends with `already_merged: true` and revokes the unused record. Without the flag, no reservation is created or required: each approval record stays independently usable, and a duplicate confirmation does not supersede an earlier record.
+With `FORGEJO_MCPD_REQUIRE_MERGE_RESERVATION`, a `merge_pull_request` approval is the pull request's single integration reservation: `create_approval` collects the ordered open/unmerged, exact-head, official independent-approval and required-check observations on the record before it acquires the reservation; `skipped` required contexts are non-blocking, a truncated status list is refused, and the reservation is keyed on the parsed pull-request identity so every spelling shares it. A second principal is refused with the holder and expiry; an active reservation needs a bounded `takeover_reason` to take over, and an expired one is revoked and replaced. `merge_pull_request` must present the active reservation's `approval_id`; a moved head or retargeted base is refused, and an already-merged pull request ends with `already_merged: true` and revokes the unused record. Without the flag, no reservation is created or required: each approval record stays independently usable, and a duplicate confirmation does not supersede an earlier record. With `FORGEJO_MCPD_STANDING_MERGE_APPROVAL` (requires the reservation and an approval store), a merge that omits `approval_id` admits that reservation from the existing independent approval in the same call; the record is attributed to the reviewer (`basis: independent_review`), the reviewer must be neither author nor executor, and the approver/executor separation still refuses a reviewer that is the executor.
 
 `create_approval` creates a short-lived record for one exact approval-gated operation payload. The gateway binds that record to the requested operation, target, supported state, SHA-256 body hash, and approving principal. A supplied `state` must also exist in the requested operation's executable MCP schema; merge approvals omit `state` and bind the expected head through `head_commit_id` in the exact body. Execution requires a different mapped principal. For operations other than a merge, the approval is consumed before the Forgejo call and replay is denied. A merge claims the record before dispatch and consumes it only after Forgejo confirms the merge; a refusal or an already-merged pull request releases the same record for a retry, an empty Forgejo error body is resolved by reading the pull-request state, and an unresolved outcome allows one retry before a new record is required. Protected-branch merge and destructive repository administration retain this gate. Ordinary feature-branch, pull-request, wiki, and release operations do not. `upload_release_asset` accepts `owner/repository#release-id` plus a filename, staging ID, SHA-256 hash, and optional content type; it consumes staged content after a successful multipart upload.
 
