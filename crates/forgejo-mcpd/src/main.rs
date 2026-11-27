@@ -3010,6 +3010,7 @@ async fn begin_pr_admission(
                 operation: &body.operation,
                 target: body.target.as_deref().unwrap_or_default(),
                 payload: body.body.as_deref().expect("validated PR mutation payload"),
+                forgejo_login: Some(&access.mapping.forgejo_login),
             },
         )
         .await?;
@@ -3018,7 +3019,9 @@ async fn begin_pr_admission(
 
 fn queue_error_response(request_id: Uuid, err: QueueError) -> Response {
     let status = match &err {
-        QueueError::Busy | QueueError::Full { .. } => StatusCode::CONFLICT,
+        QueueError::Busy
+        | QueueError::Full { .. }
+        | QueueError::ReconciliationUnavailable { .. } => StatusCode::CONFLICT,
         QueueError::Forgejo(_) => StatusCode::BAD_GATEWAY,
         _ => StatusCode::SERVICE_UNAVAILABLE,
     };
@@ -3039,6 +3042,28 @@ fn pr_mutation_definitively_rejected(err: &ForgejoError) -> bool {
             err,
             ForgejoError::PullRequestDraftPrefixUnknown | ForgejoError::PullRequestDraftTitleEmpty
         )
+}
+
+/// A complete `500 Internal Server Error` reply means the gateway received a
+/// completed application failure rather than a timeout or disconnect, so a
+/// later complete repository scan may prove non-application. Proxy or upstream
+/// availability statuses (502, 503, 504), timeouts, transport failures and
+/// incomplete readbacks stay unknown because the upstream may still be
+/// processing. A creation that committed before the error is found by the scan
+/// and retained instead of being called non-applied.
+fn pr_mutation_definitive_backend_error(err: &ForgejoError) -> bool {
+    matches!(
+        err,
+        ForgejoError::PullRequestRejected { status, .. }
+            if *status == StatusCode::INTERNAL_SERVER_ERROR
+    )
+}
+
+fn record_pr_admission_definitive_error(lease: &mut Option<QueueLease>) -> Result<(), QueueError> {
+    if let Some(lease) = lease {
+        lease.record_definitive_error()?;
+    }
+    Ok(())
 }
 
 /// A refused close-keyword decision and the HTTP status it reports.
@@ -3221,8 +3246,21 @@ async fn create_pull_request_response(
     {
         Ok(result) => result,
         Err(err) => {
-            if pr_mutation_definitively_rejected(&err)
-                && let Err(error) = settle_pr_admission(&mut queue_lease)
+            if pr_mutation_definitively_rejected(&err) {
+                if let Err(error) = settle_pr_admission(&mut queue_lease) {
+                    audit_decision(
+                        request_id,
+                        &principal,
+                        Some(&access.mapping),
+                        &body,
+                        &decision,
+                        AuditDecision::DownstreamFailure,
+                        None,
+                    );
+                    return queue_error_response(request_id, error);
+                }
+            } else if pr_mutation_definitive_backend_error(&err)
+                && let Err(error) = record_pr_admission_definitive_error(&mut queue_lease)
             {
                 audit_decision(
                     request_id,
@@ -3259,13 +3297,18 @@ async fn create_pull_request_response(
         );
         return queue_error_response(request_id, error);
     }
-    audit_success(
+    let reconciliation_details = queue_admission
+        .as_ref()
+        .and_then(|admission| admission.reconciliation.as_ref())
+        .map(|report| serde_json::json!({"pr_queue_reconciliation": report}));
+    audit_success_with_details(
         request_id,
         &principal,
         &access.mapping,
         &body,
         &decision,
         forgejo_status,
+        reconciliation_details,
     );
     let result = serde_json::json!({
         "approval": approval,
@@ -4260,8 +4303,21 @@ async fn pull_request_mutation_response(
     let (result, forgejo_status, reason) = match mutation_result {
         Ok(result) => result,
         Err(err) => {
-            if pr_mutation_definitively_rejected(&err)
-                && let Err(error) = settle_pr_admission(&mut queue_lease)
+            if pr_mutation_definitively_rejected(&err) {
+                if let Err(error) = settle_pr_admission(&mut queue_lease) {
+                    audit_decision(
+                        request_id,
+                        &principal,
+                        Some(&access.mapping),
+                        &body,
+                        &decision,
+                        AuditDecision::DownstreamFailure,
+                        None,
+                    );
+                    return queue_error_response(request_id, error);
+                }
+            } else if pr_mutation_definitive_backend_error(&err)
+                && let Err(error) = record_pr_admission_definitive_error(&mut queue_lease)
             {
                 audit_decision(
                     request_id,
@@ -4315,13 +4371,18 @@ async fn pull_request_mutation_response(
         );
         return queue_error_response(request_id, error);
     }
-    audit_success(
+    let reconciliation_details = queue_admission
+        .as_ref()
+        .and_then(|admission| admission.reconciliation.as_ref())
+        .map(|report| serde_json::json!({"pr_queue_reconciliation": report}));
+    audit_success_with_details(
         request_id,
         &principal,
         &access.mapping,
         &body,
         &decision,
         forgejo_status,
+        reconciliation_details,
     );
     (
         StatusCode::OK,
@@ -9630,7 +9691,7 @@ enum MergeAdmissionOutcome {
 /// is the mapped Forgejo login that would execute the merge; `None` leaves the
 /// approver/executor separation to the consumption step, which is how the
 /// explicit `create_approval` path behaves.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::result_large_err)]
 async fn observe_merge_admission(
     request_id: Uuid,
     state: &AppState,
@@ -10093,7 +10154,7 @@ enum StandingMergeAdmission {
 /// record names the independent reviewer as its approver, never the executor,
 /// so `approver != executor` still holds and the executor cannot approve its
 /// own merge.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::result_large_err)]
 async fn admit_standing_merge_approval(
     request_id: Uuid,
     state: &AppState,
