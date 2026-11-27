@@ -34,6 +34,11 @@ pub use collaborator_access::GrantRepositoryCollaboratorAccessOptions;
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Extra time reserved for candidate-branch readback after an ambiguous
+/// publication. The whole operation is bounded by the configured request
+/// timeout plus this allowance; every individual request keeps the configured
+/// timeout unchanged.
+const CHANGE_FILES_RECONCILIATION_ALLOWANCE: Duration = Duration::from_secs(10);
 pub const REQUIRED_FORGEJO_VERSION: &str = "16.0.0";
 
 #[derive(Debug, Clone)]
@@ -207,6 +212,54 @@ pub struct ChangeFilesOptions {
     pub files: Vec<ChangeFileOperation>,
 }
 
+/// Safe, bounded diagnostics for one repository publication. It never carries
+/// request bodies, credentials, staged content, or response bodies. `phase` is
+/// `dispatch` while the upstream write is in flight and `reconciliation` while
+/// the candidate branch is inspected after an ambiguous result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ChangeFilesDiagnostic {
+    pub phase: String,
+    /// The branch that was actually inspected. This is `new_branch` whenever
+    /// the manifest requested a new branch, otherwise `branch`.
+    pub candidate_branch: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upstream_status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+}
+
+impl std::fmt::Display for ChangeFilesDiagnostic {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "phase={} candidate_branch={}",
+            self.phase, self.candidate_branch
+        )?;
+        if let Some(status) = self.upstream_status {
+            write!(formatter, " upstream_status={status}")?;
+        }
+        if let Some(request_id) = self.request_id.as_deref() {
+            write!(formatter, " request_id={request_id}")?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeFilesOutcome {
+    /// Forgejo answered the write synchronously with a commit SHA.
+    DirectResponse,
+    /// An ambiguous write result was confirmed against the candidate branch.
+    Reconciled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ChangeFilesReconciliation {
+    pub outcome: ChangeFilesOutcome,
+    pub diagnostic: ChangeFilesDiagnostic,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct RepositoryCommitSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -216,6 +269,8 @@ pub struct RepositoryCommitSummary {
     pub new_branch: Option<String>,
     pub commit_sha: Option<String>,
     pub file_count: usize,
+    /// Safe publication diagnostics. Present for every gateway-issued commit.
+    pub reconciliation: Option<ChangeFilesReconciliation>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -526,6 +581,16 @@ pub struct NumberedTarget {
     pub number: u64,
 }
 
+/// One repository milestone, addressed by its Forgejo milestone id.
+///
+/// The accepted spellings always carry the `milestone/` marker so a milestone
+/// id can never be parsed as an issue number or a pull-request index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MilestoneTarget {
+    pub repository: RepositoryTarget,
+    pub id: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PageRequest {
     pub page: u32,
@@ -718,6 +783,43 @@ pub struct IssueSummary {
     pub updated_at: Option<String>,
     pub assignees: Vec<String>,
     pub is_pull_request: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MilestoneSummary {
+    pub resource_uri: String,
+    pub id: i64,
+    pub title: String,
+    pub description: Option<String>,
+    pub state: Option<String>,
+    pub open_issues: Option<u64>,
+    pub closed_issues: Option<u64>,
+    pub due_on: Option<String>,
+    pub created_at: Option<String>,
+    pub updated_at: Option<String>,
+    pub closed_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ForgejoMilestone {
+    id: i64,
+    title: String,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    open_issues: Option<u64>,
+    #[serde(default)]
+    closed_issues: Option<u64>,
+    #[serde(default)]
+    due_on: Option<String>,
+    #[serde(default)]
+    created_at: Option<String>,
+    #[serde(default)]
+    updated_at: Option<String>,
+    #[serde(default)]
+    closed_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -2072,6 +2174,16 @@ pub enum ForgejoError {
     )]
     InvalidNumberedTarget,
     #[error(
+        "milestone target must be owner/repository@milestone/<id> or forgejo://milestone/owner/repository/<id>; the id is a positive Forgejo milestone id, not an issue number"
+    )]
+    InvalidMilestoneTarget,
+    #[error("milestone state must be open, closed, or all")]
+    InvalidMilestoneState,
+    #[error(
+        "requested milestone id {requested} was not found; Forgejo answered with a different milestone id {actual} (name fallback is not accepted)"
+    )]
+    MilestoneIdMismatch { requested: u64, actual: i64 },
+    #[error(
         "branch target must be owner/repository@branch or forgejo://branch/owner/repository/branch"
     )]
     InvalidBranchTarget,
@@ -2238,12 +2350,22 @@ pub enum ForgejoError {
         candidates: String,
     },
     #[error(
-        "repository file change transport was ambiguous but branch readback did not prove the intended commit for repo={repo} branch={branch}; {reason}"
+        "repository file change transport was ambiguous but branch readback did not prove the intended commit for repo={repo} branch={branch}; {reason}; {diagnostic}"
     )]
     ChangeFilesReadbackNoMatch {
         repo: String,
         branch: String,
         reason: String,
+        diagnostic: Box<ChangeFilesDiagnostic>,
+    },
+    #[error(
+        "repository file change outcome is pending for repo={repo} branch={branch}; the mutation may still complete and was not replayed; {reason}; {diagnostic}"
+    )]
+    ChangeFilesOutcomePending {
+        repo: String,
+        branch: String,
+        reason: String,
+        diagnostic: Box<ChangeFilesDiagnostic>,
     },
     #[error("pull request #{number} is not stale: {reason}")]
     PullRequestNotStale { number: u64, reason: String },
@@ -2323,6 +2445,7 @@ impl ForgejoClient {
     /// allowlist instead of being streamed to a caller.
     pub const MAX_WEBHOOK_RESPONSE_BYTES: usize = 512 * 1024;
     pub const MAX_ASSIGNEES: usize = 50;
+    pub const MAX_MILESTONE_RESPONSE_BYTES: usize = 512 * 1024;
     /// Maximum rolling parse window retained while successful repository-file
     /// write responses are streamed. Forgejo may echo the complete base64 file
     /// before the compact `commit` object, so total response size must not be
@@ -2654,10 +2777,43 @@ impl ForgejoClient {
                 )
                 .await;
         }
+        // One budget bounds the write and every readback the gateway may need
+        // after it. Individual requests also keep their configured timeout.
+        let candidate_branch = change_files_diagnostic_branch(options).unwrap_or_default();
+        let trace = ChangeFilesTrace::default();
+        match tokio::time::timeout(
+            self.request_timeout + CHANGE_FILES_RECONCILIATION_ALLOWANCE,
+            self.change_repository_files_owned(token, target, options, readback, &trace),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) if trace.submitted() => Err(change_files_outcome_pending(
+                target,
+                &candidate_branch,
+                "the single commit-plus-reconciliation deadline elapsed after dispatch",
+                trace.diagnostic(&candidate_branch),
+            )),
+            Err(_) => Err(ForgejoError::Request(
+                "repository commit deadline elapsed before dispatch; no mutation was sent".into(),
+            )),
+        }
+    }
+
+    async fn change_repository_files_owned(
+        &self,
+        token: &str,
+        target: &RepositoryTarget,
+        options: &ChangeFilesOptions,
+        readback: Option<&ChangeFilesReadbackExpectation>,
+        trace: &ChangeFilesTrace,
+    ) -> Result<(RepositoryCommitSummary, u16), ForgejoError> {
+        let candidate_branch = change_files_diagnostic_branch(options).unwrap_or_default();
         let url = format!(
             "{}/api/v1/repos/{}/{}/contents",
             self.base_url, target.owner, target.repo
         );
+        trace.mark_dispatch();
         let response = match self
             .http
             .post(url)
@@ -2666,51 +2822,102 @@ impl ForgejoClient {
             .send()
             .await
         {
-            Ok(response) => response,
+            Ok(response) => {
+                trace.record_response(response.status(), response.headers());
+                response
+            }
             Err(err) if readback.is_some() && transport_error_is_ambiguous(&err) => {
+                trace.mark_reconciliation();
                 return self
-                    .reconcile_change_files_commit(token, target, options, readback.unwrap())
+                    .reconcile_change_files_commit(token, target, options, readback.unwrap(), trace)
                     .await;
             }
             Err(err) => return Err(ForgejoError::Request(err.to_string())),
         };
         let status = response.status();
-        let commit_sha = if status.is_success() {
+        if status.is_success() {
             match extract_commit_sha_from_file_write_response(
                 response,
                 Self::MAX_FILE_WRITE_PARSE_BYTES,
             )
             .await
             {
-                Ok(commit_sha) => commit_sha,
-                Err(ForgejoError::Request(message))
-                    if readback.is_some() && request_message_is_ambiguous_transport(&message) =>
-                {
+                Ok(Some(commit_sha)) => {
+                    return Ok((
+                        RepositoryCommitSummary {
+                            tree_sha: None,
+                            repository_uri: target.resource_uri(),
+                            branch: options.branch.clone(),
+                            new_branch: options.new_branch.clone(),
+                            commit_sha: Some(commit_sha),
+                            file_count: options.files.len(),
+                            reconciliation: Some(ChangeFilesReconciliation {
+                                outcome: ChangeFilesOutcome::DirectResponse,
+                                diagnostic: trace.diagnostic(&candidate_branch),
+                            }),
+                        },
+                        status.as_u16(),
+                    ));
+                }
+                // A successful status without a parseable receipt is not an
+                // authoritative outcome when the manifest is available.
+                Ok(None) if readback.is_none() => {
+                    return Ok((
+                        RepositoryCommitSummary {
+                            tree_sha: None,
+                            repository_uri: target.resource_uri(),
+                            branch: options.branch.clone(),
+                            new_branch: options.new_branch.clone(),
+                            commit_sha: None,
+                            file_count: options.files.len(),
+                            reconciliation: Some(ChangeFilesReconciliation {
+                                outcome: ChangeFilesOutcome::DirectResponse,
+                                diagnostic: trace.diagnostic(&candidate_branch),
+                            }),
+                        },
+                        status.as_u16(),
+                    ));
+                }
+                Ok(None) => {
+                    trace.mark_reconciliation();
                     return self
-                        .reconcile_change_files_commit(token, target, options, readback.unwrap())
+                        .reconcile_change_files_commit(
+                            token,
+                            target,
+                            options,
+                            readback.unwrap(),
+                            trace,
+                        )
+                        .await;
+                }
+                Err(ForgejoError::Request(_)) if readback.is_some() => {
+                    trace.mark_reconciliation();
+                    return self
+                        .reconcile_change_files_commit(
+                            token,
+                            target,
+                            options,
+                            readback.unwrap(),
+                            trace,
+                        )
                         .await;
                 }
                 Err(err) => return Err(err),
             }
-        } else {
-            let response_body =
-                read_bounded_body(response, Self::MAX_STATUS_RESPONSE_BYTES).await?;
-            return Err(ForgejoError::Api {
-                status,
-                body: bounded_utf8(&response_body, 4096),
-            });
-        };
-        Ok((
-            RepositoryCommitSummary {
-                tree_sha: None,
-                repository_uri: target.resource_uri(),
-                branch: options.branch.clone(),
-                new_branch: options.new_branch.clone(),
-                commit_sha,
-                file_count: options.files.len(),
-            },
-            status.as_u16(),
-        ))
+        }
+        let body = read_bounded_body(response, Self::MAX_STATUS_RESPONSE_BYTES).await;
+        let ambiguous_status = status.is_server_error() || status == StatusCode::REQUEST_TIMEOUT;
+        if ambiguous_status && let Some(readback) = readback {
+            trace.mark_reconciliation();
+            return self
+                .reconcile_change_files_commit(token, target, options, readback, trace)
+                .await;
+        }
+        let body = body?;
+        Err(ForgejoError::Api {
+            status,
+            body: bounded_utf8(&body, 4096),
+        })
     }
 
     pub async fn repository_file(
@@ -3168,6 +3375,87 @@ impl ForgejoClient {
             open,
             is_pull_request: issue.pull_request.is_some(),
         }))
+    }
+
+    /// List one bounded page of repository milestones.
+    ///
+    /// `state` is normalized to the documented `open`, `closed`, or `all`
+    /// filter; an unsupported value is rejected before any Forgejo request. An
+    /// empty upstream list is a real empty page, never an invented error.
+    pub async fn list_milestones(
+        &self,
+        token: &str,
+        target: &RepositoryTarget,
+        state: Option<&str>,
+        page: PageRequest,
+    ) -> Result<(Page<MilestoneSummary>, u16), ForgejoError> {
+        let state = normalize_milestone_state(state)?;
+        let url = format!(
+            "{}/api/v1/repos/{}/{}/milestones",
+            self.base_url, target.owner, target.repo
+        );
+        let mut query = page.query();
+        query.push(("state", state.to_string()));
+        let (items, status) = self
+            .get_json_bounded::<Vec<ForgejoMilestone>>(
+                token,
+                url,
+                &query,
+                Self::MAX_MILESTONE_RESPONSE_BYTES,
+            )
+            .await?;
+        Ok((
+            Page::new(
+                items
+                    .into_iter()
+                    .map(|milestone| {
+                        let resource_uri = format!(
+                            "forgejo://milestone/{}/{}/{}",
+                            target.owner, target.repo, milestone.id
+                        );
+                        MilestoneSummary::from_forgejo(milestone, resource_uri)
+                    })
+                    .collect(),
+                page,
+            ),
+            status,
+        ))
+    }
+
+    /// Read one repository milestone by its positive Forgejo milestone id.
+    pub async fn repository_milestone(
+        &self,
+        token: &str,
+        target: &MilestoneTarget,
+    ) -> Result<(MilestoneSummary, u16), ForgejoError> {
+        let url = format!(
+            "{}/api/v1/repos/{}/{}/milestones/{}",
+            self.base_url, target.repository.owner, target.repository.repo, target.id
+        );
+        let (milestone, status) = self
+            .get_json_bounded::<ForgejoMilestone>(
+                token,
+                url,
+                &[],
+                Self::MAX_MILESTONE_RESPONSE_BYTES,
+            )
+            .await?;
+        // Forgejo's `GET /milestones/{id}` first tries the numeric id and then
+        // falls back to an exact milestone-name lookup. This operation is
+        // documented as an id lookup, so a name-fallback result must not be
+        // reported as the requested milestone: the returned id and the stable
+        // resource URI must agree with the target.
+        let actual = u64::try_from(milestone.id).unwrap_or(0);
+        if actual != target.id {
+            return Err(ForgejoError::MilestoneIdMismatch {
+                requested: target.id,
+                actual: milestone.id,
+            });
+        }
+        Ok((
+            MilestoneSummary::from_forgejo(milestone, target.resource_uri()),
+            status,
+        ))
     }
 
     /// List users with write access that Forgejo accepts as issue assignees.
@@ -5601,38 +5889,59 @@ impl ForgejoClient {
         target: &RepositoryTarget,
         options: &ChangeFilesOptions,
         expectation: &ChangeFilesReadbackExpectation,
+        trace: &ChangeFilesTrace,
     ) -> Result<(RepositoryCommitSummary, u16), ForgejoError> {
-        let branch = options
-            .branch
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .ok_or(ForgejoError::InvalidCommitManifest)?;
+        // The write response was ambiguous. Only the branch Forgejo was asked
+        // to publish to can prove this exact commit; `branch` alone is the
+        // base branch whenever `new_branch` is present.
+        let candidate_branch = change_files_candidate_branch(options)?;
+        trace.mark_reconciliation();
         let branch_target = BranchTarget {
             repository: RepositoryTarget {
                 owner: target.owner.clone(),
                 repo: target.repo.clone(),
             },
-            branch: branch.to_string(),
+            branch: candidate_branch.clone(),
         };
-        let (branch_status, _) = self.branch_status(token, &branch_target).await?;
-        let head_sha = branch_status
+        let branch_status = match self.branch_status(token, &branch_target).await {
+            Ok((status, _)) => status,
+            Err(ForgejoError::Api { status, .. }) if status == StatusCode::NOT_FOUND => {
+                return Err(change_files_outcome_pending(
+                    target,
+                    &candidate_branch,
+                    "candidate branch readback returned 404; branch absence does not prove the mutation was rejected",
+                    trace.diagnostic(&candidate_branch),
+                ));
+            }
+            Err(err) => {
+                return Err(change_files_pending_readback_error(
+                    target,
+                    &candidate_branch,
+                    "candidate branch readback",
+                    &err,
+                    trace,
+                ));
+            }
+        };
+        let Some(head_sha) = branch_status
             .commit_sha
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty())
-            .ok_or_else(|| {
-                change_files_readback_no_match(
-                    target,
-                    branch,
-                    "branch readback did not include a commit SHA",
-                )
-            })?;
-        if head_sha == expectation.base_sha.trim() {
-            return Err(change_files_readback_no_match(
+        else {
+            return Err(change_files_outcome_pending(
                 target,
-                branch,
-                "branch head still matches the intended base SHA",
+                &candidate_branch,
+                "candidate branch readback did not include a commit SHA; the commit may still complete",
+                trace.diagnostic(&candidate_branch),
+            ));
+        };
+        if head_sha == expectation.base_sha.trim() {
+            return Err(change_files_outcome_pending(
+                target,
+                &candidate_branch,
+                "candidate branch head still matches the intended base SHA; the commit may still complete",
+                trace.diagnostic(&candidate_branch),
             ));
         }
         let url = format!(
@@ -5647,7 +5956,7 @@ impl ForgejoClient {
             ("verification", "false".to_string()),
             ("files", "true".to_string()),
         ];
-        let (commit, _) = self
+        let commit = match self
             .get_json_bounded::<ForgejoGitCommitReadback>(
                 token,
                 url,
@@ -5662,20 +5971,35 @@ impl ForgejoClient {
                     Self::MAX_STATUS_RESPONSE_BYTES
                 },
             )
-            .await?;
+            .await
+        {
+            Ok((commit, _)) => commit,
+            Err(err) => {
+                return Err(change_files_pending_readback_error(
+                    target,
+                    &candidate_branch,
+                    "commit readback",
+                    &err,
+                    trace,
+                ));
+            }
+        };
+        let diagnostic = trace.diagnostic(&candidate_branch);
         if !commit_message_matches(&expectation.message, &commit.commit.message) {
             return Err(change_files_readback_no_match(
                 target,
-                branch,
+                &candidate_branch,
                 "commit message does not match the intended manifest message",
+                diagnostic,
             ));
         }
         let base_sha = expectation.base_sha.trim();
         if commit.parents.len() != 1 || commit.parents[0].sha.trim() != base_sha {
             return Err(change_files_readback_no_match(
                 target,
-                branch,
+                &candidate_branch,
                 "commit parents do not include the intended base SHA",
+                diagnostic,
             ));
         }
         let mut expected_paths = expectation.paths.clone();
@@ -5689,24 +6013,29 @@ impl ForgejoClient {
         if expected_paths != actual_paths {
             return Err(change_files_readback_no_match(
                 target,
-                branch,
+                &candidate_branch,
                 "commit affected files do not match the intended manifest paths",
+                diagnostic,
             ));
         }
-        let tree_sha = commit
+        let tree_sha = match commit
             .commit
             .tree
             .as_ref()
             .map(|tree| tree.sha.trim())
             .filter(|value| !value.is_empty())
             .map(str::to_string)
-            .ok_or_else(|| {
-                change_files_readback_no_match(
+        {
+            Some(tree_sha) => tree_sha,
+            None => {
+                return Err(change_files_readback_no_match(
                     target,
-                    branch,
+                    &candidate_branch,
                     "commit readback did not include a tree SHA",
-                )
-            })?;
+                    diagnostic,
+                ));
+            }
+        };
         let mode_aware = options
             .files
             .iter()
@@ -5716,16 +6045,29 @@ impl ForgejoClient {
             if !mode_aware {
                 cache = mode_publication::TreeCache::default();
             }
-            let entry = self
+            let entry = match self
                 .mode_entry(token, target, &tree_sha, &blob.path, &mut cache)
-                .await?
-                .ok_or_else(|| {
-                    change_files_readback_no_match(
+                .await
+            {
+                Ok(entry) => entry,
+                Err(err) => {
+                    return Err(change_files_pending_readback_error(
                         target,
-                        branch,
-                        "committed blob is absent from complete tree",
-                    )
-                })?;
+                        &candidate_branch,
+                        "commit tree readback",
+                        &err,
+                        trace,
+                    ));
+                }
+            };
+            let Some(entry) = entry else {
+                return Err(change_files_readback_no_match(
+                    target,
+                    &candidate_branch,
+                    "committed blob is absent from complete tree",
+                    diagnostic,
+                ));
+            };
             if entry.sha.trim() != blob.blob_sha.trim()
                 || blob
                     .mode
@@ -5734,11 +6076,12 @@ impl ForgejoClient {
             {
                 return Err(change_files_readback_no_match(
                     target,
-                    branch,
+                    &candidate_branch,
                     &format!(
                         "committed blob for {} does not match staged content",
                         blob.path
                     ),
+                    diagnostic,
                 ));
             }
         }
@@ -5746,15 +6089,27 @@ impl ForgejoClient {
             if !mode_aware {
                 cache = mode_publication::TreeCache::default();
             }
-            if self
+            let entry = match self
                 .mode_entry(token, target, &tree_sha, path, &mut cache)
-                .await?
-                .is_some()
+                .await
             {
+                Ok(entry) => entry,
+                Err(err) => {
+                    return Err(change_files_pending_readback_error(
+                        target,
+                        &candidate_branch,
+                        "commit tree readback",
+                        &err,
+                        trace,
+                    ));
+                }
+            };
+            if entry.is_some() {
                 return Err(change_files_readback_no_match(
                     target,
-                    branch,
+                    &candidate_branch,
                     &format!("deleted path {} is still present in the commit tree", path),
+                    diagnostic,
                 ));
             }
         }
@@ -5766,6 +6121,10 @@ impl ForgejoClient {
                 new_branch: options.new_branch.clone(),
                 commit_sha: Some(bounded_string(commit.sha, 128)),
                 file_count: options.files.len(),
+                reconciliation: Some(ChangeFilesReconciliation {
+                    outcome: ChangeFilesOutcome::Reconciled,
+                    diagnostic: trace.diagnostic(&candidate_branch),
+                }),
             },
             StatusCode::CREATED.as_u16(),
         ))
@@ -7137,6 +7496,60 @@ impl NumberedTarget {
     }
 }
 
+impl MilestoneTarget {
+    pub fn parse(value: &str) -> Result<Self, ForgejoError> {
+        let value = value.trim();
+        if let Some(rest) = value.strip_prefix("forgejo://milestone/") {
+            let mut parts = rest.split('/');
+            let owner = parts.next().unwrap_or_default().trim();
+            let repo = parts.next().unwrap_or_default().trim();
+            let id = parts.next().unwrap_or_default().trim();
+            if owner.is_empty() || repo.is_empty() || id.is_empty() || parts.next().is_some() {
+                return Err(ForgejoError::InvalidMilestoneTarget);
+            }
+            return Ok(Self {
+                repository: RepositoryTarget::parse(&format!("{owner}/{repo}"))?,
+                id: parse_positive_milestone_id(id)?,
+            });
+        }
+        let Some((repository, milestone)) = value.rsplit_once('@') else {
+            return Err(ForgejoError::InvalidMilestoneTarget);
+        };
+        let Some(id) = milestone.strip_prefix("milestone/") else {
+            return Err(ForgejoError::InvalidMilestoneTarget);
+        };
+        Ok(Self {
+            repository: RepositoryTarget::parse(repository)?,
+            id: parse_positive_milestone_id(id)?,
+        })
+    }
+
+    pub fn resource_uri(&self) -> String {
+        format!(
+            "forgejo://milestone/{}/{}/{}",
+            self.repository.owner, self.repository.repo, self.id
+        )
+    }
+}
+
+impl MilestoneSummary {
+    fn from_forgejo(value: ForgejoMilestone, resource_uri: String) -> Self {
+        Self {
+            resource_uri,
+            id: value.id,
+            title: value.title,
+            description: value.description.filter(|text| !text.trim().is_empty()),
+            state: value.state,
+            open_issues: value.open_issues,
+            closed_issues: value.closed_issues,
+            due_on: value.due_on,
+            created_at: value.created_at,
+            updated_at: value.updated_at,
+            closed_at: value.closed_at,
+        }
+    }
+}
+
 impl PageRequest {
     pub fn from_cursor(
         cursor: Option<&str>,
@@ -7722,6 +8135,29 @@ fn parse_positive_number(value: &str) -> Result<u64, ForgejoError> {
     Ok(number)
 }
 
+fn parse_positive_milestone_id(value: &str) -> Result<u64, ForgejoError> {
+    let id = value
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| ForgejoError::InvalidMilestoneTarget)?;
+    if id == 0 {
+        return Err(ForgejoError::InvalidMilestoneTarget);
+    }
+    Ok(id)
+}
+
+fn normalize_milestone_state(state: Option<&str>) -> Result<&'static str, ForgejoError> {
+    let Some(state) = state else {
+        return Ok("open");
+    };
+    match state.trim().to_ascii_lowercase().as_str() {
+        "open" => Ok("open"),
+        "closed" => Ok("closed"),
+        "all" => Ok("all"),
+        _ => Err(ForgejoError::InvalidMilestoneState),
+    }
+}
+
 fn parse_positive_page(value: &str) -> Result<u32, ForgejoError> {
     let page = value
         .trim()
@@ -7898,7 +8334,16 @@ fn bounded_string(value: String, max_bytes: usize) -> String {
 }
 
 fn transport_error_is_ambiguous(err: &reqwest::Error) -> bool {
-    err.is_timeout() || err.is_connect()
+    // A write is ambiguous once it may have reached Forgejo. Connection setup
+    // failures stay conservative because a proxy can forward a request even
+    // when the client observes a connect error. Builder and URL errors never
+    // reach the upstream and remain definitive.
+    err.is_timeout()
+        || err.is_connect()
+        || err.is_request()
+        || err.is_body()
+        || err.is_decode()
+        || err.is_redirect()
 }
 
 fn git_blob_oid(content: &[u8]) -> String {
@@ -7910,9 +8355,28 @@ fn git_blob_oid(content: &[u8]) -> String {
     lower_hex(hasher.finalize())
 }
 
-fn request_message_is_ambiguous_transport(message: &str) -> bool {
-    let lower = message.to_ascii_lowercase();
-    lower.contains("timeout") || lower.contains("timed out")
+/// The branch whose head must prove this publication. `new_branch` wins
+/// whenever it is supplied; `branch` is only the base branch in that case.
+fn change_files_candidate_branch(options: &ChangeFilesOptions) -> Result<String, ForgejoError> {
+    change_files_diagnostic_branch(options).ok_or(ForgejoError::InvalidCommitManifest)
+}
+
+/// Best-effort branch name for diagnostics, without rejecting a direct write
+/// that Forgejo itself may still validate.
+fn change_files_diagnostic_branch(options: &ChangeFilesOptions) -> Option<String> {
+    options
+        .new_branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            options
+                .branch
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        })
+        .map(str::to_string)
 }
 
 fn commit_message_matches(expected: &str, actual: &str) -> bool {
@@ -7921,16 +8385,146 @@ fn commit_message_matches(expected: &str, actual: &str) -> bool {
     actual == expected || actual.starts_with(expected)
 }
 
+const CHANGE_FILES_PHASE_DISPATCH: u8 = 1;
+const CHANGE_FILES_PHASE_RECONCILIATION: u8 = 2;
+
+#[derive(Debug, Clone, Default)]
+struct UpstreamResponseMeta {
+    status: Option<u16>,
+    request_id: Option<String>,
+}
+
+/// Bookkeeping shared by the write and its bounded readback. The mutex only
+/// holds one small, already-sanitized record and is never held across an await.
+#[derive(Debug, Default)]
+struct ChangeFilesTrace {
+    phase: std::sync::atomic::AtomicU8,
+    response: std::sync::Mutex<Option<UpstreamResponseMeta>>,
+}
+
+impl ChangeFilesTrace {
+    fn mark_dispatch(&self) {
+        self.phase.store(
+            CHANGE_FILES_PHASE_DISPATCH,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    fn mark_reconciliation(&self) {
+        self.phase.store(
+            CHANGE_FILES_PHASE_RECONCILIATION,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    fn submitted(&self) -> bool {
+        self.phase.load(std::sync::atomic::Ordering::Relaxed) >= CHANGE_FILES_PHASE_DISPATCH
+    }
+
+    fn record_response(&self, status: StatusCode, headers: &reqwest::header::HeaderMap) {
+        let meta = UpstreamResponseMeta {
+            status: Some(status.as_u16()),
+            request_id: safe_request_id(headers),
+        };
+        let mut response = self
+            .response
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *response = Some(meta);
+    }
+
+    fn diagnostic(&self, candidate_branch: &str) -> ChangeFilesDiagnostic {
+        let phase = match self.phase.load(std::sync::atomic::Ordering::Relaxed) {
+            CHANGE_FILES_PHASE_DISPATCH => "dispatch",
+            CHANGE_FILES_PHASE_RECONCILIATION => "reconciliation",
+            _ => "prepared",
+        };
+        let response = self
+            .response
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .unwrap_or_default();
+        ChangeFilesDiagnostic {
+            phase: phase.to_string(),
+            candidate_branch: bounded_string(candidate_branch.trim().to_string(), 255),
+            upstream_status: response.status,
+            request_id: response.request_id,
+        }
+    }
+}
+
+/// Keep only bounded printable identifier characters from a response header.
+fn safe_request_id(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    for name in [
+        "x-request-id",
+        "x-forgejo-request-id",
+        "x-gitea-request-id",
+        "x-correlation-id",
+    ] {
+        let Some(value) = headers.get(name) else {
+            continue;
+        };
+        let Ok(value) = value.to_str() else {
+            continue;
+        };
+        let cleaned = value
+            .chars()
+            .filter(char::is_ascii_graphic)
+            .take(128)
+            .collect::<String>();
+        if !cleaned.is_empty() {
+            return Some(cleaned);
+        }
+    }
+    None
+}
+
 fn change_files_readback_no_match(
     target: &RepositoryTarget,
     branch: &str,
     reason: &str,
+    diagnostic: ChangeFilesDiagnostic,
 ) -> ForgejoError {
     ForgejoError::ChangeFilesReadbackNoMatch {
         repo: target.full_name(),
-        branch: branch.to_string(),
+        branch: bounded_string(branch.to_string(), 255),
         reason: reason.to_string(),
+        diagnostic: Box::new(diagnostic),
     }
+}
+
+fn change_files_outcome_pending(
+    target: &RepositoryTarget,
+    branch: &str,
+    reason: &str,
+    diagnostic: ChangeFilesDiagnostic,
+) -> ForgejoError {
+    ForgejoError::ChangeFilesOutcomePending {
+        repo: target.full_name(),
+        branch: bounded_string(branch.to_string(), 255),
+        reason: reason.to_string(),
+        diagnostic: Box::new(diagnostic),
+    }
+}
+
+fn change_files_pending_readback_error(
+    target: &RepositoryTarget,
+    branch: &str,
+    stage: &str,
+    error: &ForgejoError,
+    trace: &ChangeFilesTrace,
+) -> ForgejoError {
+    // Never copy an upstream error body into a diagnostic: it is unrelated to
+    // the typed outcome and may contain deployment-specific text.
+    let reason = match error {
+        ForgejoError::Api { status, .. } => {
+            format!("{stage} returned upstream status {}", status.as_u16())
+        }
+        ForgejoError::Request(_) => format!("{stage} transport failed"),
+        _ => format!("{stage} could not be read"),
+    };
+    change_files_outcome_pending(target, branch, &reason, trace.diagnostic(branch))
 }
 
 async fn extract_commit_sha_from_file_write_response(
@@ -8128,6 +8722,79 @@ impl IssueCommentSummary {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn milestone_targets_use_a_marker_and_never_an_issue_number() {
+        let target = MilestoneTarget::parse("Rawholding/example@milestone/7").unwrap();
+        assert_eq!(target.repository.owner, "Rawholding");
+        assert_eq!(target.repository.repo, "example");
+        assert_eq!(target.id, 7);
+        assert_eq!(
+            target.resource_uri(),
+            "forgejo://milestone/Rawholding/example/7"
+        );
+
+        let uri = MilestoneTarget::parse("forgejo://milestone/Rawholding/example/7").unwrap();
+        assert_eq!(uri, target);
+
+        for invalid in [
+            "Rawholding/example#7",
+            "Rawholding/example",
+            "Rawholding/example@7",
+            "Rawholding/example@milestone/0",
+            "Rawholding/example@milestone/seven",
+            "Rawholding/example@milestone/7/8",
+            "forgejo://milestone/Rawholding/example",
+            "forgejo://milestone//example/7",
+        ] {
+            assert!(
+                MilestoneTarget::parse(invalid).is_err(),
+                "{invalid} must not parse as a milestone target"
+            );
+        }
+    }
+
+    #[test]
+    fn milestone_state_defaults_open_and_rejects_unknown_values() {
+        assert_eq!(normalize_milestone_state(None).unwrap(), "open");
+        assert_eq!(normalize_milestone_state(Some("OPEN")).unwrap(), "open");
+        assert_eq!(normalize_milestone_state(Some("closed")).unwrap(), "closed");
+        assert_eq!(normalize_milestone_state(Some("all")).unwrap(), "all");
+        for invalid in ["", "opened", "open,closed", "0"] {
+            assert!(
+                normalize_milestone_state(Some(invalid)).is_err(),
+                "{invalid} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn milestone_summary_returns_stable_identity_and_optional_fields() {
+        let target = MilestoneTarget::parse("Rawholding/example@milestone/7").unwrap();
+        let summary = MilestoneSummary::from_forgejo(
+            ForgejoMilestone {
+                id: 7,
+                title: "Research ↔ Plan".to_string(),
+                description: Some("   ".to_string()),
+                state: Some("open".to_string()),
+                open_issues: Some(3),
+                closed_issues: Some(1),
+                due_on: Some("2027-01-14T00:00:00Z".to_string()),
+                created_at: Some("2026-11-21T10:00:00Z".to_string()),
+                updated_at: Some("2026-11-21T10:00:00Z".to_string()),
+                closed_at: None,
+            },
+            target.resource_uri(),
+        );
+        assert_eq!(summary.id, 7);
+        assert_eq!(summary.state.as_deref(), Some("open"));
+        assert_eq!(summary.description, None);
+        assert_eq!(summary.closed_at, None);
+        assert_eq!(
+            summary.resource_uri,
+            "forgejo://milestone/Rawholding/example/7"
+        );
+    }
 
     #[test]
     fn runner_targets_distinguish_repository_organization_and_admin() {
@@ -10218,6 +10885,102 @@ mod tests {
         (address, server)
     }
 
+    fn spawn_post_reset_then_sequence(
+        responses: Vec<(&str, String)>,
+    ) -> (std::net::SocketAddr, std::thread::JoinHandle<Vec<String>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let responses = responses
+            .into_iter()
+            .map(|(status, body)| (status.to_string(), body))
+            .collect::<Vec<_>>();
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            let (mut stream, _) = listener.accept().unwrap();
+            requests.push(read_http_request(&mut stream).0);
+            // Close after a request that may have been applied. The client
+            // must treat the missing response as ambiguous, not as a refusal.
+            drop(stream);
+            for (status, body) in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                requests.push(read_http_request(&mut stream).0);
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+            requests
+        });
+        (address, server)
+    }
+
+    fn change_files_options(branch: &str, new_branch: Option<&str>) -> ChangeFilesOptions {
+        ChangeFilesOptions {
+            branch: Some(branch.to_string()),
+            new_branch: new_branch.map(str::to_string),
+            message: Some("bulk update".to_string()),
+            signoff: None,
+            files: vec![ChangeFileOperation {
+                expected_prior_mode: None,
+                mode: None,
+                operation: "create".to_string(),
+                path: "docs/a.md".to_string(),
+                content: Some("aGVsbG8=".to_string()),
+                from_path: None,
+                sha: None,
+            }],
+        }
+    }
+
+    fn change_files_branch_head(branch: &str, sha: &str) -> String {
+        serde_json::json!({
+            "name": branch,
+            "commit": {"id": sha, "message": "bulk update"}
+        })
+        .to_string()
+    }
+
+    fn change_files_commit_status(sha: &str) -> String {
+        serde_json::json!({"sha": sha, "state": "success", "total_count": 0}).to_string()
+    }
+
+    fn change_files_commit_body(sha: &str, base: &str) -> String {
+        serde_json::json!({
+            "sha": sha,
+            "parents": [{"sha": base}],
+            "files": [{"filename": "docs/a.md", "status": "added"}],
+            "commit": {
+                "message": "bulk update",
+                "tree": {"sha": "1111111111111111111111111111111111111111"}
+            }
+        })
+        .to_string()
+    }
+
+    fn change_files_root_tree() -> String {
+        serde_json::json!({
+            "sha": "1111111111111111111111111111111111111111",
+            "page": 1, "total_count": 1, "truncated": false,
+            "tree": [
+                {"path": "docs", "sha": "2222222222222222222222222222222222222222", "type": "tree", "size": 0}
+            ]
+        })
+        .to_string()
+    }
+
+    fn change_files_docs_tree(blob_sha: &str) -> String {
+        serde_json::json!({
+            "sha": "2222222222222222222222222222222222222222",
+            "page": 1, "total_count": 1, "truncated": false,
+            "tree": [
+                {"path": "a.md", "sha": blob_sha, "type": "blob", "size": 5}
+            ]
+        })
+        .to_string()
+    }
+
     #[tokio::test]
     async fn change_files_timeout_reconciles_when_branch_readback_matches_manifest() {
         let branch_body = serde_json::json!({
@@ -10258,7 +11021,7 @@ mod tests {
         })
         .to_string();
         let (address, server) = spawn_post_timeout_then_sequence(
-            200,
+            3000,
             vec![
                 ("200 OK", branch_body),
                 ("200 OK", status_body),
@@ -10272,7 +11035,7 @@ mod tests {
         let client = ForgejoClient::with_timeouts(
             format!("http://{address}"),
             Duration::from_secs(1),
-            Duration::from_millis(50),
+            Duration::from_secs(1),
         )
         .unwrap();
         let repository = RepositoryTarget::parse("rawholding/example").unwrap();
@@ -10330,40 +11093,303 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn change_files_timeout_preserves_staging_when_branch_readback_still_at_base() {
-        let branch_body = serde_json::json!({
-            "name": "main",
-            "commit": {"id": "base123", "message": "previous"}
-        })
-        .to_string();
-        let status_body =
-            serde_json::json!({"sha": "base123", "state": "success", "total_count": 0}).to_string();
+    async fn change_files_timeout_unchanged_candidate_head_is_pending() {
+        let branch = "repair/candidate";
         let (address, server) = spawn_post_timeout_then_sequence(
-            200,
-            vec![("200 OK", branch_body), ("200 OK", status_body)],
+            3000,
+            vec![
+                ("200 OK", change_files_branch_head(branch, "base123")),
+                ("200 OK", change_files_commit_status("base123")),
+            ],
         );
         let client = ForgejoClient::with_timeouts(
             format!("http://{address}"),
             Duration::from_secs(1),
-            Duration::from_millis(50),
+            Duration::from_secs(1),
         )
         .unwrap();
         let repository = RepositoryTarget::parse("rawholding/example").unwrap();
-        let options = ChangeFilesOptions {
-            branch: Some("main".to_string()),
-            new_branch: None,
-            message: Some("bulk update".to_string()),
-            signoff: None,
-            files: vec![ChangeFileOperation {
-                expected_prior_mode: None,
-                mode: None,
-                operation: "create".to_string(),
-                path: "docs/a.md".to_string(),
-                content: Some("aGVsbG8=".to_string()),
-                from_path: None,
-                sha: None,
-            }],
-        };
+        let options = change_files_options("main", Some(branch));
+        let readback = ChangeFilesReadbackExpectation::from_options(
+            "base123".to_string(),
+            "bulk update".to_string(),
+            &options,
+        )
+        .unwrap();
+        let error = client
+            .change_repository_files("token", &repository, &options, Some(&readback))
+            .await
+            .unwrap_err();
+        match error {
+            ForgejoError::ChangeFilesOutcomePending {
+                branch: pending_branch,
+                reason,
+                diagnostic,
+                ..
+            } => {
+                assert_eq!(pending_branch, branch);
+                assert_eq!(diagnostic.phase, "reconciliation");
+                assert_eq!(diagnostic.candidate_branch, branch);
+                assert!(reason.contains("base SHA"), "{reason}");
+            }
+            other => panic!("expected a pending outcome, got {other:?}"),
+        }
+        let requests = server.join().unwrap();
+        assert!(requests.iter().any(|request| request
+            == "GET /api/v1/repos/rawholding/example/branches/repair%2Fcandidate HTTP/1.1\r\n"));
+        assert!(
+            !requests
+                .iter()
+                .any(|request| request.contains("/branches/main"))
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.starts_with("POST "))
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn change_files_new_branch_timeout_reconciles_against_candidate_branch() {
+        let branch = "repair/candidate";
+        let (address, server) = spawn_post_timeout_then_sequence(
+            3000,
+            vec![
+                ("200 OK", change_files_branch_head(branch, "newcommit")),
+                ("200 OK", change_files_commit_status("newcommit")),
+                ("200 OK", change_files_commit_body("newcommit", "base123")),
+                ("200 OK", change_files_root_tree()),
+                (
+                    "200 OK",
+                    change_files_docs_tree("b6fc4c620b67d95f953a5c1c1230aaab5db5a1b0"),
+                ),
+            ],
+        );
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let repository = RepositoryTarget::parse("rawholding/example").unwrap();
+        let options = change_files_options("main", Some(branch));
+        let readback = ChangeFilesReadbackExpectation::from_options(
+            "base123".to_string(),
+            "bulk update".to_string(),
+            &options,
+        )
+        .unwrap();
+        let (summary, status) = client
+            .change_repository_files("token", &repository, &options, Some(&readback))
+            .await
+            .unwrap();
+        assert_eq!(status, 201);
+        assert_eq!(summary.commit_sha.as_deref(), Some("newcommit"));
+        assert_eq!(summary.branch.as_deref(), Some("main"));
+        assert_eq!(summary.new_branch.as_deref(), Some(branch));
+        let reconciliation = summary
+            .reconciliation
+            .expect("a reconciled publication carries diagnostics");
+        assert_eq!(reconciliation.outcome, ChangeFilesOutcome::Reconciled);
+        assert_eq!(reconciliation.diagnostic.phase, "reconciliation");
+        assert_eq!(reconciliation.diagnostic.candidate_branch, branch);
+        let requests = server.join().unwrap();
+        assert!(requests.iter().any(|request| request
+            == "GET /api/v1/repos/rawholding/example/branches/repair%2Fcandidate HTTP/1.1\r\n"));
+        assert!(
+            !requests
+                .iter()
+                .any(|request| request.contains("/branches/main")),
+            "reconciliation must not read the base branch when new_branch is set: {requests:?}"
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.starts_with("POST "))
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn change_files_new_branch_absent_is_pending_without_replay() {
+        let branch = "repair/candidate";
+        let (address, server) = spawn_post_timeout_then_sequence(
+            3000,
+            vec![(
+                "404 Not Found",
+                r#"{"message":"branch not found"}"#.to_string(),
+            )],
+        );
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let repository = RepositoryTarget::parse("rawholding/example").unwrap();
+        let options = change_files_options("main", Some(branch));
+        let readback = ChangeFilesReadbackExpectation::from_options(
+            "base123".to_string(),
+            "bulk update".to_string(),
+            &options,
+        )
+        .unwrap();
+        let error = client
+            .change_repository_files("token", &repository, &options, Some(&readback))
+            .await
+            .unwrap_err();
+        match error {
+            ForgejoError::ChangeFilesOutcomePending {
+                branch: pending_branch,
+                reason,
+                diagnostic,
+                ..
+            } => {
+                assert_eq!(pending_branch, branch);
+                assert_eq!(diagnostic.phase, "reconciliation");
+                assert_eq!(diagnostic.candidate_branch, branch);
+                assert!(reason.contains("404"), "{reason}");
+            }
+            other => panic!("expected a pending outcome, got {other:?}"),
+        }
+        let requests = server.join().unwrap();
+        assert!(requests.iter().any(|request| request
+            == "GET /api/v1/repos/rawholding/example/branches/repair%2Fcandidate HTTP/1.1\r\n"));
+        assert!(
+            !requests
+                .iter()
+                .any(|request| request.contains("/branches/main"))
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.starts_with("POST "))
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn change_files_proxy_timeout_status_is_reconciled() {
+        let branch = "repair/candidate";
+        let (address, server) = spawn_json_sequence(vec![
+            ("504 Gateway Timeout", "proxy timeout".to_string()),
+            ("200 OK", change_files_branch_head(branch, "newcommit")),
+            ("200 OK", change_files_commit_status("newcommit")),
+            ("200 OK", change_files_commit_body("newcommit", "base123")),
+            ("200 OK", change_files_root_tree()),
+            (
+                "200 OK",
+                change_files_docs_tree("b6fc4c620b67d95f953a5c1c1230aaab5db5a1b0"),
+            ),
+        ]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let repository = RepositoryTarget::parse("rawholding/example").unwrap();
+        let options = change_files_options("main", Some(branch));
+        let readback = ChangeFilesReadbackExpectation::from_options(
+            "base123".to_string(),
+            "bulk update".to_string(),
+            &options,
+        )
+        .unwrap();
+        let (summary, status) = client
+            .change_repository_files("token", &repository, &options, Some(&readback))
+            .await
+            .unwrap();
+        assert_eq!(status, 201);
+        let reconciliation = summary.reconciliation.expect("diagnostics");
+        assert_eq!(reconciliation.outcome, ChangeFilesOutcome::Reconciled);
+        assert_eq!(reconciliation.diagnostic.upstream_status, Some(504));
+        assert_eq!(reconciliation.diagnostic.candidate_branch, branch);
+        let requests = server.join().unwrap();
+        assert!(requests[0].starts_with("POST "));
+        assert!(requests.iter().any(|request| request
+            == "GET /api/v1/repos/rawholding/example/branches/repair%2Fcandidate HTTP/1.1\r\n"));
+        assert!(
+            !requests
+                .iter()
+                .any(|request| request.contains("/branches/main"))
+        );
+    }
+
+    #[tokio::test]
+    async fn change_files_lost_response_reconciles_against_candidate_branch() {
+        let branch = "repair/candidate";
+        let (address, server) = spawn_post_reset_then_sequence(vec![
+            ("200 OK", change_files_branch_head(branch, "newcommit")),
+            ("200 OK", change_files_commit_status("newcommit")),
+            ("200 OK", change_files_commit_body("newcommit", "base123")),
+            ("200 OK", change_files_root_tree()),
+            (
+                "200 OK",
+                change_files_docs_tree("b6fc4c620b67d95f953a5c1c1230aaab5db5a1b0"),
+            ),
+        ]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let repository = RepositoryTarget::parse("rawholding/example").unwrap();
+        let options = change_files_options("main", Some(branch));
+        let readback = ChangeFilesReadbackExpectation::from_options(
+            "base123".to_string(),
+            "bulk update".to_string(),
+            &options,
+        )
+        .unwrap();
+        let (summary, status) = client
+            .change_repository_files("token", &repository, &options, Some(&readback))
+            .await
+            .unwrap();
+        assert_eq!(status, 201);
+        assert_eq!(summary.commit_sha.as_deref(), Some("newcommit"));
+        let reconciliation = summary.reconciliation.expect("diagnostics");
+        assert_eq!(reconciliation.outcome, ChangeFilesOutcome::Reconciled);
+        assert_eq!(reconciliation.diagnostic.candidate_branch, branch);
+        let requests = server.join().unwrap();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.starts_with("POST "))
+                .count(),
+            1
+        );
+        assert!(requests.iter().any(|request| request
+            == "GET /api/v1/repos/rawholding/example/branches/repair%2Fcandidate HTTP/1.1\r\n"));
+    }
+
+    #[tokio::test]
+    async fn change_files_late_completion_is_pending_and_later_readback_confirms() {
+        let branch = "repair/candidate";
+        let (address, server) = spawn_post_timeout_then_sequence(
+            3000,
+            vec![
+                (
+                    "404 Not Found",
+                    r#"{"message":"branch not found"}"#.to_string(),
+                ),
+                ("200 OK", change_files_branch_head(branch, "newcommit")),
+                ("200 OK", change_files_commit_status("newcommit")),
+            ],
+        );
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let repository = RepositoryTarget::parse("rawholding/example").unwrap();
+        let options = change_files_options("main", Some(branch));
         let readback = ChangeFilesReadbackExpectation::from_options(
             "base123".to_string(),
             "bulk update".to_string(),
@@ -10376,16 +11402,48 @@ mod tests {
             .unwrap_err();
         assert!(matches!(
             error,
-            ForgejoError::ChangeFilesReadbackNoMatch { .. }
+            ForgejoError::ChangeFilesOutcomePending { .. }
         ));
+        // The operation completed after the gateway's bounded lifecycle. A
+        // later authoritative read must observe it, and the gateway must not
+        // have replayed the write.
+        let branch_target = BranchTarget {
+            repository: repository.clone(),
+            branch: branch.to_string(),
+        };
+        let (late, _) = client.branch_status("token", &branch_target).await.unwrap();
+        assert_eq!(late.commit_sha.as_deref(), Some("newcommit"));
+        let requests = server.join().unwrap();
         assert_eq!(
-            server.join().unwrap(),
-            vec![
-                "GET /api/v1/repos/rawholding/example/branches/main HTTP/1.1\r\n",
-                "GET /api/v1/repos/rawholding/example/commits/base123/status HTTP/1.1\r\n",
-                "POST /api/v1/repos/rawholding/example/contents HTTP/1.1\r\n",
-            ]
+            requests
+                .iter()
+                .filter(|request| request.starts_with("POST "))
+                .count(),
+            1
         );
+    }
+
+    #[test]
+    fn safe_request_id_keeps_only_a_bounded_printable_identifier() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            "x-request-id",
+            reqwest::header::HeaderValue::from_static("proxy-request-7"),
+        );
+        assert_eq!(
+            safe_request_id(&headers).as_deref(),
+            Some("proxy-request-7")
+        );
+        headers.insert(
+            "x-request-id",
+            reqwest::header::HeaderValue::from_static("unsafe value"),
+        );
+        assert_eq!(safe_request_id(&headers).as_deref(), Some("unsafevalue"));
+        headers.insert(
+            "x-request-id",
+            reqwest::header::HeaderValue::from_static("   "),
+        );
+        assert_eq!(safe_request_id(&headers), None);
     }
 
     #[test]
@@ -10397,7 +11455,7 @@ mod tests {
     }
 
     #[test]
-    fn transport_error_is_ambiguous_only_covers_timeout_and_connect() {
+    fn transport_error_is_ambiguous_covers_a_connect_failure() {
         let client = reqwest::Client::builder().build().unwrap();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let err =
@@ -10514,72 +11572,28 @@ mod tests {
 
     #[tokio::test]
     async fn change_files_wrong_blob_rejects_readback_with_matching_metadata() {
-        let branch_body = serde_json::json!({
-            "name": "main",
-            "commit": {"id": "newcommit", "message": "bulk update"}
-        })
-        .to_string();
-        let status_body =
-            serde_json::json!({"sha": "newcommit", "state": "success", "total_count": 0})
-                .to_string();
-        let commit_body = serde_json::json!({
-            "sha": "newcommit",
-            "parents": [{"sha": "base123"}],
-            "files": [{"filename": "docs/a.md", "status": "added"}],
-            "commit": {
-                "message": "bulk update",
-                "tree": {"sha": "1111111111111111111111111111111111111111"}
-            }
-        })
-        .to_string();
-        let root_tree = serde_json::json!({
-            "sha": "1111111111111111111111111111111111111111",
-            "page": 1, "total_count": 1, "truncated": false,
-            "tree": [
-                {"path": "docs", "sha": "2222222222222222222222222222222222222222", "type": "tree", "size": 0}
-            ]
-        })
-        .to_string();
-        let docs_tree = serde_json::json!({
-            "sha": "2222222222222222222222222222222222222222",
-            "page": 1, "total_count": 1, "truncated": false,
-            "tree": [
-                {"path": "a.md", "sha": "wrongblob00000000000000000000000000000000", "type": "blob", "size": 5}
-            ]
-        })
-        .to_string();
+        let branch = "repair/candidate";
         let (address, server) = spawn_post_timeout_then_sequence(
-            200,
+            3000,
             vec![
-                ("200 OK", branch_body),
-                ("200 OK", status_body),
-                ("200 OK", commit_body),
-                ("200 OK", root_tree),
-                ("200 OK", docs_tree),
+                ("200 OK", change_files_branch_head(branch, "newcommit")),
+                ("200 OK", change_files_commit_status("newcommit")),
+                ("200 OK", change_files_commit_body("newcommit", "base123")),
+                ("200 OK", change_files_root_tree()),
+                (
+                    "200 OK",
+                    change_files_docs_tree("wrongblob00000000000000000000000000000000"),
+                ),
             ],
         );
         let client = ForgejoClient::with_timeouts(
             format!("http://{address}"),
             Duration::from_secs(1),
-            Duration::from_millis(50),
+            Duration::from_secs(1),
         )
         .unwrap();
         let repository = RepositoryTarget::parse("rawholding/example").unwrap();
-        let options = ChangeFilesOptions {
-            branch: Some("main".to_string()),
-            new_branch: None,
-            message: Some("bulk update".to_string()),
-            signoff: None,
-            files: vec![ChangeFileOperation {
-                expected_prior_mode: None,
-                mode: None,
-                operation: "create".to_string(),
-                path: "docs/a.md".to_string(),
-                content: Some("aGVsbG8=".to_string()),
-                from_path: None,
-                sha: None,
-            }],
-        };
+        let options = change_files_options("main", Some(branch));
         let readback = ChangeFilesReadbackExpectation::from_options(
             "base123".to_string(),
             "bulk update".to_string(),
@@ -10590,20 +11604,31 @@ mod tests {
             .change_repository_files("token", &repository, &options, Some(&readback))
             .await
             .unwrap_err();
-        assert!(matches!(
-            error,
-            ForgejoError::ChangeFilesReadbackNoMatch { .. }
-        ));
+        match error {
+            ForgejoError::ChangeFilesReadbackNoMatch {
+                branch: actual_branch,
+                diagnostic,
+                ..
+            } => {
+                assert_eq!(actual_branch, branch);
+                assert_eq!(diagnostic.candidate_branch, branch);
+            }
+            other => panic!("expected a readback mismatch, got {other:?}"),
+        }
+        let requests = server.join().unwrap();
+        assert!(requests.iter().any(|request| request
+            == "GET /api/v1/repos/rawholding/example/branches/repair%2Fcandidate HTTP/1.1\r\n"));
+        assert!(
+            !requests
+                .iter()
+                .any(|request| request.contains("/branches/main"))
+        );
         assert_eq!(
-            server.join().unwrap(),
-            vec![
-                "GET /api/v1/repos/rawholding/example/branches/main HTTP/1.1\r\n",
-                "GET /api/v1/repos/rawholding/example/commits/newcommit/status HTTP/1.1\r\n",
-                "GET /api/v1/repos/rawholding/example/git/commits/newcommit?stat=false&verification=false&files=true HTTP/1.1\r\n",
-                "GET /api/v1/repos/rawholding/example/git/trees/1111111111111111111111111111111111111111?page=1&per_page=100 HTTP/1.1\r\n",
-                "GET /api/v1/repos/rawholding/example/git/trees/2222222222222222222222222222222222222222?page=1&per_page=100 HTTP/1.1\r\n",
-                "POST /api/v1/repos/rawholding/example/contents HTTP/1.1\r\n",
-            ]
+            requests
+                .iter()
+                .filter(|request| request.starts_with("POST "))
+                .count(),
+            1
         );
     }
 
@@ -10623,7 +11648,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn change_files_non_ambiguous_request_error_does_not_reconcile() {
+    async fn change_files_lost_response_is_pending_without_replay() {
         let (address, server) = spawn_post_reset_connection();
         let client = ForgejoClient::with_timeouts(
             format!("http://{address}"),
@@ -10657,7 +11682,16 @@ mod tests {
             .change_repository_files("token", &repository, &options, Some(&readback))
             .await
             .unwrap_err();
-        assert!(matches!(error, ForgejoError::Request(_)));
+        match error {
+            ForgejoError::ChangeFilesOutcomePending {
+                branch, diagnostic, ..
+            } => {
+                assert_eq!(branch, "main");
+                assert_eq!(diagnostic.phase, "reconciliation");
+                assert_eq!(diagnostic.candidate_branch, "main");
+            }
+            other => panic!("expected a pending outcome, got {other:?}"),
+        }
         assert_eq!(
             server.join().unwrap(),
             vec!["POST /api/v1/repos/rawholding/example/contents HTTP/1.1\r\n"]
@@ -10665,9 +11699,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn change_files_non_ambiguous_post_failure_does_not_reconcile() {
+    async fn change_files_client_refusal_does_not_reconcile() {
         let (address, server) =
-            spawn_json_sequence(vec![("502 Bad Gateway", "upstream failure".to_string())]);
+            spawn_json_sequence(vec![("422 Unprocessable Entity", "stale base".to_string())]);
         let client = ForgejoClient::with_timeouts(
             format!("http://{address}"),
             Duration::from_secs(1),
@@ -10700,7 +11734,10 @@ mod tests {
             .change_repository_files("token", &repository, &options, Some(&readback))
             .await
             .unwrap_err();
-        assert!(matches!(error, ForgejoError::Api { .. }));
+        assert!(
+            matches!(error, ForgejoError::Api { status, .. } if status.as_u16() == 422),
+            "{error:?}"
+        );
         assert_eq!(
             server.join().unwrap(),
             vec!["POST /api/v1/repos/rawholding/example/contents HTTP/1.1\r\n"]

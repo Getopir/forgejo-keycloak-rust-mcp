@@ -430,25 +430,21 @@ impl ForgejoClient {
         options: &ChangeFilesOptions,
         expectation: &ChangeFilesReadbackExpectation,
     ) -> Result<(RepositoryCommitSummary, u16), ForgejoError> {
-        let submitted = std::sync::atomic::AtomicBool::new(false);
+        let candidate_branch = change_files_diagnostic_branch(options).unwrap_or_default();
+        let trace = ChangeFilesTrace::default();
         match tokio::time::timeout(
-            self.request_timeout,
-            self.change_repository_modes_owned(token, target, options, expectation, &submitted),
+            self.request_timeout + CHANGE_FILES_RECONCILIATION_ALLOWANCE,
+            self.change_repository_modes_owned(token, target, options, expectation, &trace),
         )
         .await
         {
             Ok(result) => result,
-            Err(_) if submitted.load(std::sync::atomic::Ordering::Relaxed) => {
-                Err(change_files_readback_no_match(
-                    target,
-                    options
-                        .new_branch
-                        .as_deref()
-                        .or(options.branch.as_deref())
-                        .unwrap_or(""),
-                    "mode publication deadline elapsed after possible submission; inspect the candidate without replaying the POST",
-                ))
-            }
+            Err(_) if trace.submitted() => Err(change_files_outcome_pending(
+                target,
+                &candidate_branch,
+                "the single mode-publication deadline elapsed after possible submission; the commit may still complete",
+                trace.diagnostic(&candidate_branch),
+            )),
             Err(_) => Err(ForgejoError::ModePublicationUnavailable {
                 reason: "mode validation deadline elapsed before submission",
             }),
@@ -461,7 +457,7 @@ impl ForgejoClient {
         target: &RepositoryTarget,
         options: &ChangeFilesOptions,
         expectation: &ChangeFilesReadbackExpectation,
-        submitted: &std::sync::atomic::AtomicBool,
+        trace: &ChangeFilesTrace,
     ) -> Result<(RepositoryCommitSummary, u16), ForgejoError> {
         self.verify_mode_backend().await?;
         let base = &expectation.base_sha;
@@ -546,15 +542,26 @@ impl ForgejoClient {
             "{}/api/v1/repos/{}/{}/diffpatch-cas",
             self.base_url, target.owner, target.repo
         );
-        submitted.store(true, std::sync::atomic::Ordering::Relaxed);
-        let response = self
+        trace.mark_dispatch();
+        let response = match self
             .http
             .post(url)
             .header(reqwest::header::AUTHORIZATION, format!("token {token}"))
             .json(&body)
             .send()
-            .await;
-        let mut read_options = ChangeFilesOptions {
+            .await
+        {
+            Ok(response) => {
+                trace.record_response(response.status(), response.headers());
+                Some(response)
+            }
+            Err(error) if transport_error_is_ambiguous(&error) => {
+                trace.mark_reconciliation();
+                None
+            }
+            Err(error) => return Err(ForgejoError::Request(error.to_string())),
+        };
+        let read_options = ChangeFilesOptions {
             branch: options.branch.clone(),
             new_branch: options.new_branch.clone(),
             message: options.message.clone(),
@@ -573,11 +580,8 @@ impl ForgejoClient {
                 })
                 .collect(),
         };
-        if let Some(branch) = options.new_branch.as_ref() {
-            read_options.branch = Some(branch.clone());
-        }
         let returned_commit = match response {
-            Ok(response) if response.status().is_success() => {
+            Some(response) if response.status().is_success() => {
                 // Read the bounded response before independent exact tree reconciliation.
                 match extract_commit_sha_from_file_write_response(
                     response,
@@ -586,39 +590,46 @@ impl ForgejoClient {
                 .await
                 {
                     Ok(commit) => commit,
-                    Err(ForgejoError::Request(message))
-                        if request_message_is_ambiguous_transport(&message) =>
-                    {
+                    // Any read failure after a 2xx may hide a completed write.
+                    Err(ForgejoError::Request(_)) => {
+                        trace.mark_reconciliation();
                         None
                     }
                     Err(error) => return Err(error),
                 }
             }
-            Ok(response) => {
+            Some(response) => {
                 let status = response.status();
-                let bytes = read_bounded_body(response, Self::MAX_STATUS_RESPONSE_BYTES).await?;
-                return Err(ForgejoError::Api {
-                    status,
-                    body: bounded_utf8(&bytes, 4096),
-                });
+                let bytes = read_bounded_body(response, Self::MAX_STATUS_RESPONSE_BYTES).await;
+                if status.is_server_error() || status == reqwest::StatusCode::REQUEST_TIMEOUT {
+                    trace.mark_reconciliation();
+                    None
+                } else {
+                    let bytes = bytes?;
+                    return Err(ForgejoError::Api {
+                        status,
+                        body: bounded_utf8(&bytes, 4096),
+                    });
+                }
             }
-            Err(error) if transport_error_is_ambiguous(&error) => None,
-            Err(error) => return Err(ForgejoError::Request(error.to_string())),
+            None => None,
         };
-        let mut verified = self
-            .reconcile_change_files_commit(token, target, &read_options, expectation)
+        trace.mark_reconciliation();
+        let verified = self
+            .reconcile_change_files_commit(token, target, &read_options, expectation, trace)
             .await?;
         if returned_commit
             .as_ref()
             .is_some_and(|commit| Some(commit) != verified.0.commit_sha.as_ref())
         {
+            let candidate_branch = change_files_candidate_branch(options)?;
             return Err(change_files_readback_no_match(
                 target,
-                read_options.branch.as_deref().unwrap_or(""),
-                "branch advanced after the mode commit response",
+                &candidate_branch,
+                "candidate branch advanced after the mode commit response",
+                trace.diagnostic(&candidate_branch),
             ));
         }
-        verified.0.branch = options.branch.clone();
         Ok(verified)
     }
 }

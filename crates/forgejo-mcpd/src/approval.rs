@@ -30,6 +30,16 @@ pub struct ApprovalCheck {
     pub observed_at_epoch: u64,
 }
 
+/// The identity a merge approval is attributed to when the gateway derives it
+/// from an independent review instead of a separate approver mint.
+#[derive(Debug, Clone)]
+pub struct MergeApprover {
+    pub issuer: String,
+    pub subject: String,
+    pub forgejo_login: String,
+    pub forgejo_user_id: Option<i64>,
+}
+
 /// The ordered pre-merge checks and the exact revision a merge reservation is
 /// bound to. `checks` is recorded on the approval record itself so the grant
 /// cannot be read as if the preconditions had not been observed.
@@ -43,6 +53,23 @@ pub struct MergeReservationContext {
     pub base: Option<String>,
     pub checks: Vec<ApprovalCheck>,
     pub takeover_reason: Option<String>,
+    /// Set only by the standing merge-approval path. The record then names the
+    /// independent reviewer as its approver instead of the calling executor, so
+    /// the approver/executor separation survives an automatically admitted
+    /// merge.
+    pub approver: Option<MergeApprover>,
+}
+
+/// How an approval record's approver identity was established.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalBasis {
+    /// The approver principal minted the record through `create_approval`.
+    #[default]
+    Direct,
+    /// The gateway derived the record from an independent `APPROVED` review
+    /// pinned to the exact head; the reviewer is the approver.
+    IndependentReview,
 }
 
 #[derive(Debug, Clone)]
@@ -116,6 +143,10 @@ pub struct ApprovalRecord {
     pub revoked_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub checks: Vec<ApprovalCheck>,
+    /// How the approver identity was established. Legacy records default to a
+    /// direct mint by the approver principal.
+    #[serde(default)]
+    pub basis: ApprovalBasis,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -138,6 +169,16 @@ pub struct ApprovalGrant {
 pub struct ApprovalValidation {
     pub approval_id: Uuid,
     pub expires_at_epoch: u64,
+    /// The mapped Forgejo identity that approved the record. It is the
+    /// independent reviewer for a standing-admitted merge and the minting
+    /// principal otherwise.
+    pub forgejo_login: String,
+    #[serde(default)]
+    pub basis: ApprovalBasis,
+    /// The ordered observations the admission recorded, so the one merge
+    /// response carries the same evidence as the durable record.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<ApprovalCheck>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -258,6 +299,35 @@ impl ApprovalStore {
         let now = now_epoch();
         let mut takeover_of = None;
         let mut takeover_reason = None;
+        let standing_approver = context.and_then(|context| context.approver.clone());
+        if let Some(approver) = standing_approver.as_ref()
+            && ((approver.issuer == principal.issuer && approver.subject == principal.subject)
+                || approver.forgejo_login == mapping.forgejo_login)
+        {
+            // The standing path derives the approver from an independent review.
+            // If that review belongs to the caller, the caller would approve its
+            // own merge, which the separation forbids.
+            return Err(ApprovalError::ApproverExecutorSame);
+        }
+        let (issuer, subject, oauth_client, forgejo_login, forgejo_user_id, basis) =
+            match standing_approver {
+                Some(approver) => (
+                    approver.issuer,
+                    approver.subject,
+                    None,
+                    approver.forgejo_login,
+                    approver.forgejo_user_id,
+                    ApprovalBasis::IndependentReview,
+                ),
+                None => (
+                    principal.issuer.clone(),
+                    principal.subject.clone(),
+                    principal.oauth_client.clone(),
+                    mapping.forgejo_login.clone(),
+                    mapping.forgejo_user_id,
+                    ApprovalBasis::Direct,
+                ),
+            };
         if let Some(context) = context {
             let reason = normalize_takeover_reason(context.takeover_reason.as_deref())?;
             let active = self.active_merge_record_locked(
@@ -266,8 +336,11 @@ impl ApprovalStore {
                 now,
             )?;
             if let Some(existing) = active {
-                let same_owner =
-                    existing.issuer == principal.issuer && existing.subject == principal.subject;
+                // A retry by the same approver principal repeats the record. The
+                // standing path is retried by the executor while the approver is
+                // the independent reviewer, so the incoming approver identity is
+                // the one that must match the existing reservation.
+                let same_owner = existing.issuer == issuer && existing.subject == subject;
                 if same_owner && existing.body_sha256 == request_body_hash(request) {
                     return Ok(ApprovalGrant {
                         approval_id: existing.approval_id,
@@ -307,11 +380,11 @@ impl ApprovalStore {
             target: request.target.clone(),
             state: request.state.clone(),
             body_sha256: request_body_hash(request),
-            issuer: principal.issuer.clone(),
-            subject: principal.subject.clone(),
-            oauth_client: principal.oauth_client.clone(),
-            forgejo_login: mapping.forgejo_login.clone(),
-            forgejo_user_id: mapping.forgejo_user_id,
+            issuer,
+            subject,
+            oauth_client,
+            forgejo_login,
+            forgejo_user_id,
             created_at_epoch: now,
             expires_at_epoch: now.saturating_add(self.ttl_seconds),
             status: ApprovalStatus::Approved,
@@ -332,6 +405,7 @@ impl ApprovalStore {
             checks: context
                 .map(|context| normalized_checks(&context.checks))
                 .unwrap_or_default(),
+            basis,
         };
         self.append(&record)?;
         Ok(ApprovalGrant {
@@ -484,10 +558,7 @@ impl ApprovalStore {
         mapping: &PrincipalMapping,
     ) -> Result<ApprovalValidation, ApprovalError> {
         let record = self.validated_record(request, principal, mapping)?;
-        Ok(ApprovalValidation {
-            approval_id: record.approval_id,
-            expires_at_epoch: record.expires_at_epoch,
-        })
+        Ok(validation_of(&record))
     }
 
     pub fn consume(
@@ -513,25 +584,56 @@ impl ApprovalStore {
         record.consumed_by_forgejo_login = Some(mapping.forgejo_login.clone());
         record.consumed_at_epoch = Some(now_epoch());
         self.append(&record)?;
-        Ok(ApprovalValidation {
-            approval_id: record.approval_id,
-            expires_at_epoch: record.expires_at_epoch,
-        })
+        Ok(validation_of(&record))
     }
 
     /// Atomically claim a validated record for one dispatched operation. A
     /// concurrent executor cannot claim it, and an unresolved attempt can be
     /// claimed for exactly one retry with the same bound payload.
+    ///
+    /// A `merge_pull_request` record must still hold the pull request's single
+    /// reservation. Use [`Self::begin_attempt_without_merge_reservation`] when
+    /// the gateway runs without `FORGEJO_MCPD_REQUIRE_MERGE_RESERVATION`, where
+    /// `create_approval` mints legacy records that declare no reservation.
     pub fn begin_attempt(
         &self,
         request: &McpProbeRequest,
         principal: &Principal,
         mapping: &PrincipalMapping,
     ) -> Result<ApprovalValidation, ApprovalError> {
+        self.begin_attempt_inner(request, principal, mapping, true)
+    }
+
+    /// Claim a validated record without requiring it to be the pull request's
+    /// current merge reservation.
+    ///
+    /// Without `FORGEJO_MCPD_REQUIRE_MERGE_RESERVATION` the create path keeps
+    /// the pre-reservation approval flow: every `create_approval` mints a legacy
+    /// record with no reservation, so minting the same approval twice yields two
+    /// independently usable records. The consume path must accept either one;
+    /// enforcing the reservation here would let a duplicate confirmation
+    /// silently supersede the earlier record and refuse every later merge that
+    /// presents it, which is the create/consume asymmetry this method closes.
+    pub fn begin_attempt_without_merge_reservation(
+        &self,
+        request: &McpProbeRequest,
+        principal: &Principal,
+        mapping: &PrincipalMapping,
+    ) -> Result<ApprovalValidation, ApprovalError> {
+        self.begin_attempt_inner(request, principal, mapping, false)
+    }
+
+    fn begin_attempt_inner(
+        &self,
+        request: &McpProbeRequest,
+        principal: &Principal,
+        mapping: &PrincipalMapping,
+        require_merge_reservation: bool,
+    ) -> Result<ApprovalValidation, ApprovalError> {
         let _process_guard = self.consumer_guard()?;
         let _file_guard = self.lock_consumption()?;
         let mut record = self.validated_record(request, principal, mapping)?;
-        if record.operation == "merge_pull_request" {
+        if require_merge_reservation && record.operation == "merge_pull_request" {
             // A merge may only proceed while this exact record still holds the
             // pull request's single reservation. A takeover revokes the old
             // record, and this check names the loss instead of letting an
@@ -561,10 +663,7 @@ impl ApprovalStore {
         record.attempting_since_epoch = Some(now_epoch());
         record.attempted_at_epoch = None;
         self.append(&record)?;
-        Ok(ApprovalValidation {
-            approval_id: record.approval_id,
-            expires_at_epoch: record.expires_at_epoch,
-        })
+        Ok(validation_of(&record))
     }
 
     /// Finish a claimed attempt after the bound operation is authoritative and
@@ -589,10 +688,7 @@ impl ApprovalStore {
         record.consumed_by_forgejo_login = Some(mapping.forgejo_login.clone());
         record.consumed_at_epoch = Some(now_epoch());
         self.append(&record)?;
-        Ok(ApprovalValidation {
-            approval_id: record.approval_id,
-            expires_at_epoch: record.expires_at_epoch,
-        })
+        Ok(validation_of(&record))
     }
 
     /// Return a claimed attempt to the issued state when the target refused the
@@ -612,10 +708,7 @@ impl ApprovalStore {
         record.status = ApprovalStatus::Approved;
         record.attempting_since_epoch = None;
         self.append(&record)?;
-        Ok(ApprovalValidation {
-            approval_id: record.approval_id,
-            expires_at_epoch: record.expires_at_epoch,
-        })
+        Ok(validation_of(&record))
     }
 
     /// Mark a claimed attempt as unresolved. The record is not consumed and may
@@ -636,10 +729,7 @@ impl ApprovalStore {
         record.attempting_since_epoch = None;
         record.attempted_at_epoch = Some(now_epoch());
         self.append(&record)?;
-        Ok(ApprovalValidation {
-            approval_id: record.approval_id,
-            expires_at_epoch: record.expires_at_epoch,
-        })
+        Ok(validation_of(&record))
     }
 
     fn consumer_guard(&self) -> Result<std::sync::MutexGuard<'_, ()>, ApprovalError> {
@@ -826,7 +916,17 @@ fn bounded(value: &str, limit: usize) -> String {
     bounded
 }
 
-pub fn request_body_hash(request: &McpProbeRequest) -> String {
+pub fn validation_of(record: &ApprovalRecord) -> ApprovalValidation {
+    ApprovalValidation {
+        approval_id: record.approval_id,
+        expires_at_epoch: record.expires_at_epoch,
+        forgejo_login: record.forgejo_login.clone(),
+        basis: record.basis,
+        checks: record.checks.clone(),
+    }
+}
+
+fn request_body_hash(request: &McpProbeRequest) -> String {
     let body = canonical_approval_body(request);
     let value = serde_json::to_vec(&BodyFingerprint { body: &body })
         .expect("body fingerprint serialization should not fail");
@@ -1673,6 +1773,7 @@ mod merge_reservation_tests {
                 observed_at_epoch: 1,
             }],
             takeover_reason: None,
+            approver: None,
         }
     }
 
@@ -1731,6 +1832,88 @@ mod merge_reservation_tests {
         assert_eq!(active.head.as_deref(), Some(HEAD_A));
         assert_eq!(active.base.as_deref(), Some("main"));
         assert_eq!(active.checks.len(), 1);
+    }
+
+    fn standing_context(reviewer_login: &str, reviewer_subject: &str) -> MergeReservationContext {
+        let mut context = reservation(HEAD_A);
+        context.approver = Some(MergeApprover {
+            issuer: "https://sso.example/realms/main".to_string(),
+            subject: reviewer_subject.to_string(),
+            forgejo_login: reviewer_login.to_string(),
+            forgejo_user_id: Some(77),
+        });
+        context
+    }
+
+    #[test]
+    fn a_standing_approval_records_the_reviewer_and_the_executor_can_consume_it() {
+        let (store, _) = temp_store(60);
+        let executor = principal("merge-executor");
+        let executor_mapping = mapping("merge-executor");
+        let grant = store
+            .create_with_reservation(
+                "merge_pull_request",
+                &merge_request(HEAD_A),
+                &executor,
+                &executor_mapping,
+                &standing_context("independent-reviewer", "reviewer-subject"),
+            )
+            .unwrap();
+        let record = store.find_latest(grant.approval_id).unwrap().unwrap();
+        assert_eq!(record.basis, ApprovalBasis::IndependentReview);
+        assert_eq!(record.forgejo_login, "independent-reviewer");
+        assert_eq!(record.subject, "reviewer-subject");
+        let mut request = merge_request(HEAD_A);
+        request.approval_id = Some(grant.approval_id.to_string());
+        assert!(
+            store
+                .begin_attempt(&request, &executor, &executor_mapping)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_standing_approval_that_belongs_to_the_executor_is_refused() {
+        let (store, _) = temp_store(60);
+        let executor = principal("merge-executor");
+        let executor_mapping = mapping("merge-executor");
+        let error = store
+            .create_with_reservation(
+                "merge_pull_request",
+                &merge_request(HEAD_A),
+                &executor,
+                &executor_mapping,
+                &standing_context("merge-executor", "reviewer-subject"),
+            )
+            .unwrap_err();
+        assert!(matches!(error, ApprovalError::ApproverExecutorSame));
+    }
+
+    #[test]
+    fn a_standing_reservation_is_repeated_for_the_same_reviewer() {
+        let (store, _) = temp_store(60);
+        let executor = principal("merge-executor");
+        let executor_mapping = mapping("merge-executor");
+        let first = store
+            .create_with_reservation(
+                "merge_pull_request",
+                &merge_request(HEAD_A),
+                &executor,
+                &executor_mapping,
+                &standing_context("independent-reviewer", "reviewer-subject"),
+            )
+            .unwrap();
+        let second = store
+            .create_with_reservation(
+                "merge_pull_request",
+                &merge_request(HEAD_A),
+                &executor,
+                &executor_mapping,
+                &standing_context("independent-reviewer", "reviewer-subject"),
+            )
+            .unwrap();
+        assert!(second.repeated);
+        assert_eq!(second.approval_id, first.approval_id);
     }
 
     #[test]
