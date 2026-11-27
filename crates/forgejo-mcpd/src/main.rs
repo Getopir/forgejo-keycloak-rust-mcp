@@ -2,7 +2,7 @@
 
 use anyhow::{Context, ensure};
 use approval::{ApprovalCheck, ApprovalError, ApprovalStore, ApprovalValidation};
-use audit::{AuditDecision, AuditEvent, JsonlAuditSink, PrincipalType};
+use audit::{AuditDecision, AuditEvent, JsonlAuditSink, PrincipalType, now_epoch_ms};
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::extract::{DefaultBodyLimit, Path, State};
@@ -16,13 +16,13 @@ use forgejo::{
     ActionLogError, ActionLogLimits, ActionLogRequest, ActionRunJobsRequest, BranchTarget,
     CreateBranchOptions, CreateIssueOptions, CreateOrganizationTeamOptions,
     CreatePullRequestOptions, CreateReleaseOptions, DeleteActionRunnerOptions, ForgejoClient,
-    ForgejoError, MergePullRequestOptions, NumberedTarget, PageRequest, PullRequestReadback,
-    REQUIRED_FORGEJO_VERSION, REVIEWER_SELECTION_RULE, RepositoryFileTarget,
-    RepositoryFileWriteOptions, RepositoryMetadata, RepositoryTarget, RequestReviewersOptions,
-    RunnerScopeTarget, UpdateBranchProtectionOptions, UpdateIssueStateOptions,
-    UpdatePullRequestBranchOptions, UpdatePullRequestOptions, UpdateRepositoryOptions,
-    UploadReleaseAssetOptions, WebhookHookOptions, WebhookTarget, WikiPageOptions,
-    blocking_required_contexts_for_checks,
+    ForgejoError, GrantRepositoryCollaboratorAccessOptions, MergePullRequestOptions,
+    NumberedTarget, PageRequest, PullRequestReadback, REQUIRED_FORGEJO_VERSION,
+    REVIEWER_SELECTION_RULE, RepositoryFileTarget, RepositoryFileWriteOptions, RepositoryMetadata,
+    RepositoryTarget, RequestReviewersOptions, RunnerScopeTarget, UpdateBranchProtectionOptions,
+    UpdateIssueStateOptions, UpdatePullRequestBranchOptions, UpdatePullRequestOptions,
+    UpdateRepositoryOptions, UploadReleaseAssetOptions, WebhookHookOptions, WebhookTarget,
+    WikiPageOptions, blocking_required_contexts_for_checks,
 };
 use identity::JwtValidator;
 use lifecycle::{ServiceLifecycle, ShutdownOutcome, serve_gateway};
@@ -1701,6 +1701,14 @@ fn structured_body_schema(operation: &str) -> Option<serde_json::Value> {
             }),
             &["branch", "sha", "message", "files"],
         )),
+        "grant_repository_collaborator_access" => Some(body_object_schema(
+            serde_json::json!({
+                "username": {"type": "string", "minLength": 1, "maxLength": 40,
+                    "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9])?$"},
+                "permission": {"type": "string", "enum": ["read", "write"]}
+            }),
+            &["username", "permission"],
+        )),
         "create_organization_team" => Some(body_object_schema(
             serde_json::json!({
                 "name": {"type": "string", "minLength": 1, "maxLength": 100},
@@ -1722,6 +1730,17 @@ fn structured_body_schema(operation: &str) -> Option<serde_json::Value> {
                     "description": "Exact check names, each at most 255 UTF-8 bytes without surrounding whitespace or control characters; supply enable_status_check=true together.",
                     "items": {"type": "string", "minLength": 1, "maxLength": 255}},
                 "apply_to_admins": {"type": "boolean", "const": true},
+                "enable_push": {"type": "boolean", "const": true, "description": "Pin direct pushes on while the push whitelist is governed; disabling direct pushes is not exposed. Supply with either push whitelist field."},
+                "enable_push_whitelist": {"type": "boolean", "description": "Enable the direct-push whitelist; supply push_whitelist_usernames together. An enabled empty list removes direct pushes from every identity outside the whitelist, subject to Forgejo ACL evaluation."},
+                "push_whitelist_usernames": {"type": "array", "maxItems": 50, "uniqueItems": true,
+                    "description": "Forgejo logins allowed to push directly, each at most 100 UTF-8 bytes without surrounding whitespace or control characters; supply enable_push_whitelist together. May be empty only when the whitelist is enabled.",
+                    "items": {"type": "string", "minLength": 1, "maxLength": 100}},
+                "enable_merge_whitelist": {"type": "boolean", "description": "Restrict merging to merge_whitelist_usernames; supply merge_whitelist_usernames together. The update is refused when this would leave no merge-authorized identity."},
+                "merge_whitelist_usernames": {"type": "array", "maxItems": 50, "uniqueItems": true,
+                    "description": "Forgejo logins allowed to merge, each at most 100 UTF-8 bytes without surrounding whitespace or control characters; nonempty when enable_merge_whitelist=true and empty when it is false.",
+                    "items": {"type": "string", "minLength": 1, "maxLength": 100}},
+                "dismiss_stale_approvals": {"type": "boolean", "description": "A newer push invalidates an earlier approval."},
+                "block_on_rejected_reviews": {"type": "boolean", "description": "A standing REQUEST_CHANGES review blocks merging."},
                 "create_if_missing": {"type": "boolean", "description": "Create an absent exact main rule only with at least one approval, enabled nonempty status contexts and apply_to_admins=true."}
             }),
             &["required_approvals"],
@@ -1770,6 +1789,7 @@ fn mcp_operation_input_schema(operation: &str) -> serde_json::Value {
         properties.insert(name.to_string(), value);
     };
     let target_operations = [
+        "grant_repository_collaborator_access",
         "dispatch_workflow",
         "rerun_action_run",
         "rerun_failed_action_job",
@@ -2007,6 +2027,7 @@ fn mcp_operation_input_schema(operation: &str) -> serde_json::Value {
     // tool arguments after real broker admission; the gateway accepts it in the
     // request struct but never presents it as a model-controlled field.
     let approval_operations = [
+        "grant_repository_collaborator_access",
         "update_repository",
         "update_branch_protection",
         "delete_repository",
@@ -2027,6 +2048,7 @@ fn mcp_operation_input_schema(operation: &str) -> serde_json::Value {
         );
     }
     let dry_run_operations = [
+        "grant_repository_collaborator_access",
         "dispatch_workflow",
         "rerun_action_run",
         "rerun_failed_action_job",
@@ -2450,6 +2472,7 @@ async fn download_action_artifact(
     let audit = ArtifactTerminalAudit::new(
         AuditEvent {
             request_id,
+            timestamp_epoch_ms: now_epoch_ms(),
             issuer: principal.issuer,
             subject: principal.subject,
             oauth_client: principal.oauth_client,
@@ -2466,6 +2489,7 @@ async fn download_action_artifact(
             forgejo_status: Some(forgejo_status),
             duration_ms: 0,
             response_bytes: 0,
+            details: None,
         },
         Arc::new(record_audit),
     );
@@ -2699,6 +2723,7 @@ async fn execute_mcp_operation_for_principal(
             | "update_branch_protection"
             | "update_repository"
             | "delete_repository"
+            | "grant_repository_collaborator_access"
             | "create_organization_team"
             | "delete_action_runner" => {
                 return repository_mutation_response(request_id, state, principal, body, decision)
@@ -2858,6 +2883,7 @@ async fn execute_mcp_operation_for_principal(
     // Raw bearer tokens and downstream service credentials must never be logged.
     let event = AuditEvent {
         request_id,
+        timestamp_epoch_ms: now_epoch_ms(),
         issuer: principal.issuer.clone(),
         subject: principal.subject.clone(),
         oauth_client: principal.oauth_client.clone(),
@@ -2883,6 +2909,7 @@ async fn execute_mcp_operation_for_principal(
         forgejo_status: None,
         duration_ms: 0,
         response_bytes: 0,
+        details: None,
     };
     record_audit(&event);
     (
@@ -3193,6 +3220,7 @@ enum RepositoryMutation {
     DeleteBranch(BranchTarget),
     UpdateBranchProtection(BranchTarget, UpdateBranchProtectionOptions),
     UpdateRepository(RepositoryTarget, UpdateRepositoryOptions),
+    GrantCollaboratorAccess(RepositoryTarget, GrantRepositoryCollaboratorAccessOptions),
     DeleteRepository(RepositoryTarget),
     CreateOrganizationTeam(String, CreateOrganizationTeamOptions),
     DeleteActionRunner(RunnerScopeTarget, DeleteActionRunnerOptions),
@@ -3467,6 +3495,18 @@ async fn repository_mutation_response(
                 }
             }
         }
+        "grant_repository_collaborator_access" => {
+            let target = match parse_repository_target(&body, request_id) {
+                Ok(target) => target,
+                Err(response) => return response,
+            };
+            match GrantRepositoryCollaboratorAccessOptions::from_body(body.body.as_deref()) {
+                Ok(options) => RepositoryMutation::GrantCollaboratorAccess(target, options),
+                Err(err) => {
+                    return error_response(StatusCode::BAD_REQUEST, request_id, &err.to_string());
+                }
+            }
+        }
         "create_organization_team" => {
             let Some(target) = body.target.as_deref() else {
                 return error_response(
@@ -3520,7 +3560,13 @@ async fn repository_mutation_response(
         }
         _ => unreachable!("only registered repository mutations call this handler"),
     };
-    if body.dry_run {
+    if body.dry_run && body.operation != "grant_repository_collaborator_access" {
+        if let RepositoryMutation::UpdateBranchProtection(target, options) = &mutation {
+            return branch_protection_preview_response(
+                request_id, &state, &principal, &body, &decision, target, options,
+            )
+            .await;
+        }
         let mapping = state
             .principal_mapper
             .as_ref()
@@ -3573,26 +3619,30 @@ async fn repository_mutation_response(
         Ok(access) => access,
         Err(response) => return response,
     };
-    let approval = match consume_approval_when_required(
-        request_id,
-        &state,
-        &principal,
-        &access.mapping,
-        &body,
-        &decision,
-    ) {
-        Ok(approval) => approval,
-        Err(response) => {
-            audit_decision(
-                request_id,
-                &principal,
-                Some(&access.mapping),
-                &body,
-                &decision,
-                AuditDecision::Deny,
-                None,
-            );
-            return response;
+    let approval = if body.dry_run && body.operation == "grant_repository_collaborator_access" {
+        None
+    } else {
+        match consume_approval_when_required(
+            request_id,
+            &state,
+            &principal,
+            &access.mapping,
+            &body,
+            &decision,
+        ) {
+            Ok(approval) => approval,
+            Err(response) => {
+                audit_decision(
+                    request_id,
+                    &principal,
+                    Some(&access.mapping),
+                    &body,
+                    &decision,
+                    AuditDecision::Deny,
+                    None,
+                );
+                return response;
+            }
         }
     };
     let mutation = match resolve_repository_mutation_staging(&state, &mutation, &body) {
@@ -3728,14 +3778,31 @@ async fn repository_mutation_response(
             .forgejo
             .update_branch_protection(&access.token, &target, &options)
             .await
-            .map(|(protection, status)| {
-                (serde_json::json!({"branch_protection": protection}), status)
+            .map(|(update, status)| {
+                (
+                    serde_json::json!({
+                        "branch_protection": update.protection,
+                        "branch_protection_change": update.change,
+                    }),
+                    status,
+                )
             }),
         RepositoryMutation::UpdateRepository(target, options) => access
             .forgejo
             .update_repository(&access.token, &target, &options)
             .await
             .map(|(repository, status)| (serde_json::json!({"repository": repository}), status)),
+        RepositoryMutation::GrantCollaboratorAccess(target, options) => {
+            access
+                .forgejo
+                .grant_repository_collaborator_access(
+                    &access.token,
+                    &target,
+                    &options,
+                    body.dry_run,
+                )
+                .await
+        }
         RepositoryMutation::CreateOrganizationTeam(organization, options) => access
             .forgejo
             .create_organization_team(&access.token, organization.as_str(), &options)
@@ -3767,13 +3834,15 @@ async fn repository_mutation_response(
             return forgejo_error_response(request_id, "Forgejo repository mutation failed", err);
         }
     };
-    audit_success(
+    let audit_details = branch_protection_audit_details(&body, &result);
+    audit_success_with_details(
         request_id,
         &principal,
         &access.mapping,
         &body,
         &decision,
         forgejo_status,
+        audit_details,
     );
     (
         StatusCode::OK,
@@ -3787,13 +3856,107 @@ async fn repository_mutation_response(
             trusted_delegation_headers: state.trusted_headers.delegated_headers(&access.mapping),
             operation: body.operation,
             allowed: true,
-            reason: "required scope present and governed Forgejo repository mutation completed"
-                .to_string(),
+            reason: if body.dry_run {
+                "mapped Forgejo permission preview completed; no mutation executed"
+            } else {
+                "required scope present and governed Forgejo repository mutation completed"
+            }
+            .to_string(),
             required_scope: decision.required_scope.to_string(),
             approval_required: decision.approval_required,
             target: body.target,
             repository: None,
             result: Some(serde_json::json!({"approval": approval, "result": result})),
+            limit: None,
+            next_cursor: None,
+        }),
+    )
+        .into_response()
+}
+
+/// Dry-run preview for a branch-protection update. It reads the current rule
+/// and returns the diff, but never writes to Forgejo and never consumes an
+/// approval.
+#[allow(clippy::too_many_arguments)]
+async fn branch_protection_preview_response(
+    request_id: Uuid,
+    state: &AppState,
+    principal: &identity::Principal,
+    body: &McpProbeRequest,
+    decision: &policy::PolicyDecision,
+    target: &BranchTarget,
+    options: &UpdateBranchProtectionOptions,
+) -> axum::response::Response {
+    let access = match forgejo_access(state, principal, request_id) {
+        Ok(access) => access,
+        Err(response) => return response,
+    };
+    let change = match access
+        .forgejo
+        .preview_branch_protection(&access.token, target, options)
+        .await
+    {
+        Ok(change) => change,
+        Err(err) => {
+            audit_decision_with_details(
+                request_id,
+                principal,
+                Some(&access.mapping),
+                body,
+                decision,
+                AuditDecision::DownstreamFailure,
+                forgejo_status_from_error(&err),
+                None,
+            );
+            return forgejo_error_response(
+                request_id,
+                "Forgejo branch-protection preview failed",
+                err,
+            );
+        }
+    };
+    let preview = serde_json::json!({
+        "dry_run": true,
+        "would_execute": false,
+        "operation": body.operation,
+        "resource_uri": format!(
+            "forgejo://branch-protection/{}/{}/{}",
+            target.repository.owner, target.repository.repo, target.branch
+        ),
+        "before": change.before,
+        "proposed": change.after,
+        "changes": change.changes,
+        "approval_required": decision.approval_required,
+        "approval_store_configured": state.approval_store.is_some(),
+    });
+    audit_decision_with_details(
+        request_id,
+        principal,
+        Some(&access.mapping),
+        body,
+        decision,
+        AuditDecision::Allow,
+        None,
+        Some(preview.clone()),
+    );
+    (
+        StatusCode::OK,
+        Json(McpResponse {
+            request_id,
+            subject: principal.subject.clone(),
+            oauth_client: principal.oauth_client.clone(),
+            preferred_username: principal.preferred_username.clone(),
+            forgejo_login: Some(access.mapping.forgejo_login.clone()),
+            forgejo_user_id: access.mapping.forgejo_user_id,
+            trusted_delegation_headers: state.trusted_headers.delegated_headers(&access.mapping),
+            operation: body.operation.clone(),
+            allowed: true,
+            reason: "dry-run preview only; no Forgejo mutation executed".to_string(),
+            required_scope: decision.required_scope.to_string(),
+            approval_required: decision.approval_required,
+            target: body.target.clone(),
+            repository: None,
+            result: Some(preview),
             limit: None,
             next_cursor: None,
         }),
@@ -4452,7 +4615,16 @@ async fn merge_pull_request_response(
             }
         }
     }
-    if let Err(err) = store.begin_attempt(&body, &principal, &access.mapping) {
+    // Without the reservation flag `create_approval` mints a legacy record that
+    // declares no reservation, so the claim must not require the record to be
+    // the newest one for the pull request; that refusal is what made a duplicate
+    // confirmation wedge every merge presenting the earlier record.
+    let claimed = if state.require_merge_reservation {
+        store.begin_attempt(&body, &principal, &access.mapping)
+    } else {
+        store.begin_attempt_without_merge_reservation(&body, &principal, &access.mapping)
+    };
+    if let Err(err) = claimed {
         audit_decision(
             request_id,
             &principal,
@@ -6605,6 +6777,7 @@ async fn repository_metadata_response(
     };
     let event = AuditEvent {
         request_id,
+        timestamp_epoch_ms: now_epoch_ms(),
         issuer: principal.issuer.clone(),
         subject: principal.subject.clone(),
         oauth_client: principal.oauth_client.clone(),
@@ -6621,6 +6794,7 @@ async fn repository_metadata_response(
         forgejo_status: Some(forgejo_status),
         duration_ms: 0,
         response_bytes: 0,
+        details: None,
     };
     record_audit(&event);
     (
@@ -6945,6 +7119,7 @@ async fn branch_status_response(
     }
     let event = AuditEvent {
         request_id,
+        timestamp_epoch_ms: now_epoch_ms(),
         issuer: principal.issuer.clone(),
         subject: principal.subject.clone(),
         oauth_client: principal.oauth_client.clone(),
@@ -6961,6 +7136,7 @@ async fn branch_status_response(
         forgejo_status: Some(forgejo_status),
         duration_ms: 0,
         response_bytes,
+        details: None,
     };
     record_audit(&event);
     (
@@ -7841,7 +8017,7 @@ async fn webhook_read_response(
     let record_decision =
         |mapping: Option<&PrincipalMapping>, body: &McpProbeRequest, verdict, upstream| {
             (state.action_audit_recorder)(&decision_audit_event(
-                request_id, &principal, mapping, body, &decision, verdict, upstream,
+                request_id, &principal, mapping, body, &decision, verdict, upstream, None,
             ));
         };
     if let Some(message) = webhook_read_request_error(&body) {
@@ -7991,7 +8167,7 @@ async fn action_diagnostic_response(
     let record_decision =
         |mapping: Option<&PrincipalMapping>, audit_body: &McpProbeRequest, verdict, upstream| {
             (state.action_audit_recorder)(&decision_audit_event(
-                request_id, &principal, mapping, audit_body, &decision, verdict, upstream,
+                request_id, &principal, mapping, audit_body, &decision, verdict, upstream, None,
             ));
         };
     let parsed = (|| {
@@ -8822,6 +8998,7 @@ fn approval_required_response(
         .map(|validation| serde_json::to_value(validation).unwrap_or_default());
     let event = AuditEvent {
         request_id,
+        timestamp_epoch_ms: now_epoch_ms(),
         issuer: principal.issuer.clone(),
         subject: principal.subject.clone(),
         oauth_client: principal.oauth_client.clone(),
@@ -8840,6 +9017,7 @@ fn approval_required_response(
         forgejo_status: None,
         duration_ms: 0,
         response_bytes: 0,
+        details: None,
     };
     record_audit(&event);
     (
@@ -8934,6 +9112,7 @@ async fn create_approval_response(
     };
     let event = AuditEvent {
         request_id,
+        timestamp_epoch_ms: now_epoch_ms(),
         issuer: principal.issuer.clone(),
         subject: principal.subject.clone(),
         oauth_client: principal.oauth_client.clone(),
@@ -8950,6 +9129,7 @@ async fn create_approval_response(
         forgejo_status: None,
         duration_ms: 0,
         response_bytes: 0,
+        details: None,
     };
     record_audit(&event);
     (
@@ -9660,6 +9840,7 @@ async fn governed_merge_approval_response(
     }
     let event = AuditEvent {
         request_id,
+        timestamp_epoch_ms: now_epoch_ms(),
         issuer: principal.issuer.clone(),
         subject: principal.subject.clone(),
         oauth_client: principal.oauth_client.clone(),
@@ -9676,6 +9857,7 @@ async fn governed_merge_approval_response(
         forgejo_status: None,
         duration_ms: 0,
         response_bytes: 0,
+        details: None,
     };
     record_audit(&event);
     (
@@ -9856,6 +10038,7 @@ async fn admit_standing_merge_approval(
     };
     let event = AuditEvent {
         request_id,
+        timestamp_epoch_ms: now_epoch_ms(),
         issuer: principal.issuer.clone(),
         subject: principal.subject.clone(),
         oauth_client: principal.oauth_client.clone(),
@@ -9872,6 +10055,7 @@ async fn admit_standing_merge_approval(
         forgejo_status: None,
         duration_ms: 0,
         response_bytes: 0,
+        details: None,
     };
     record_audit(&event);
     Ok(StandingMergeAdmission::Admitted(grant.approval_id))
@@ -10015,7 +10199,8 @@ fn forgejo_error_response(
             error_response(status, request_id, &format!("{prefix}: {body}"))
         }
         err @ (ForgejoError::PullRequestDraftPrefixUnknown
-        | ForgejoError::PullRequestDraftTitleEmpty) => error_response(
+        | ForgejoError::PullRequestDraftTitleEmpty
+        | ForgejoError::BranchProtectionLockoutRisk) => error_response(
             StatusCode::UNPROCESSABLE_ENTITY,
             request_id,
             &format!("{prefix}: {err}"),
@@ -10031,6 +10216,22 @@ fn reviewer_selection_denied_message(mapped_login: &str, repository: &str) -> St
     )
 }
 
+fn branch_protection_audit_details(
+    body: &McpProbeRequest,
+    result: &serde_json::Value,
+) -> Option<serde_json::Value> {
+    if body.operation != "update_branch_protection" {
+        return None;
+    }
+    let change = result.get("branch_protection_change")?;
+    Some(serde_json::json!({
+        "before": change.get("before").cloned().unwrap_or(serde_json::Value::Null),
+        "after": change.get("after").cloned().unwrap_or(serde_json::Value::Null),
+        "changes": change.get("changes").cloned().unwrap_or(serde_json::Value::Null),
+        "approval_id": body.approval_id,
+    }))
+}
+
 fn audit_success(
     request_id: Uuid,
     principal: &identity::Principal,
@@ -10039,8 +10240,49 @@ fn audit_success(
     decision: &policy::PolicyDecision,
     forgejo_status: u16,
 ) {
-    let event = AuditEvent {
+    audit_success_with_details(
         request_id,
+        principal,
+        mapping,
+        body,
+        decision,
+        forgejo_status,
+        None,
+    );
+}
+
+fn audit_success_with_details(
+    request_id: Uuid,
+    principal: &identity::Principal,
+    mapping: &PrincipalMapping,
+    body: &McpProbeRequest,
+    decision: &policy::PolicyDecision,
+    forgejo_status: u16,
+    details: Option<serde_json::Value>,
+) {
+    record_audit(&success_audit_event(
+        request_id,
+        principal,
+        mapping,
+        body,
+        decision,
+        forgejo_status,
+        details,
+    ));
+}
+
+fn success_audit_event(
+    request_id: Uuid,
+    principal: &identity::Principal,
+    mapping: &PrincipalMapping,
+    body: &McpProbeRequest,
+    decision: &policy::PolicyDecision,
+    forgejo_status: u16,
+    details: Option<serde_json::Value>,
+) -> AuditEvent {
+    AuditEvent {
+        request_id,
+        timestamp_epoch_ms: now_epoch_ms(),
         issuer: principal.issuer.clone(),
         subject: principal.subject.clone(),
         oauth_client: principal.oauth_client.clone(),
@@ -10057,8 +10299,8 @@ fn audit_success(
         forgejo_status: Some(forgejo_status),
         duration_ms: 0,
         response_bytes: 0,
-    };
-    record_audit(&event);
+        details,
+    }
 }
 
 fn audit_decision(
@@ -10070,6 +10312,29 @@ fn audit_decision(
     audit_decision: AuditDecision,
     forgejo_status: Option<u16>,
 ) {
+    audit_decision_with_details(
+        request_id,
+        principal,
+        mapping,
+        body,
+        decision,
+        audit_decision,
+        forgejo_status,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn audit_decision_with_details(
+    request_id: Uuid,
+    principal: &identity::Principal,
+    mapping: Option<&PrincipalMapping>,
+    body: &McpProbeRequest,
+    decision: &policy::PolicyDecision,
+    audit_decision: AuditDecision,
+    forgejo_status: Option<u16>,
+    details: Option<serde_json::Value>,
+) {
     record_audit(&decision_audit_event(
         request_id,
         principal,
@@ -10078,9 +10343,11 @@ fn audit_decision(
         decision,
         audit_decision,
         forgejo_status,
+        details,
     ));
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decision_audit_event(
     request_id: Uuid,
     principal: &identity::Principal,
@@ -10089,9 +10356,11 @@ fn decision_audit_event(
     decision: &policy::PolicyDecision,
     audit_decision: AuditDecision,
     forgejo_status: Option<u16>,
+    details: Option<serde_json::Value>,
 ) -> AuditEvent {
     AuditEvent {
         request_id,
+        timestamp_epoch_ms: now_epoch_ms(),
         issuer: principal.issuer.clone(),
         subject: principal.subject.clone(),
         oauth_client: principal.oauth_client.clone(),
@@ -10110,6 +10379,7 @@ fn decision_audit_event(
         forgejo_status,
         duration_ms: 0,
         response_bytes: 0,
+        details,
     }
 }
 
@@ -10139,8 +10409,8 @@ mod tests {
         RepositoryMutation, ToolsCallParams, accept_includes_media_type, artifact_download_target,
         bounded_artifact_body, branch_status_request_error, create_approval_response,
         download_action_artifact, execute_mcp_operation_for_principal, is_modern_request,
-        json_rpc_handler_for_principal, mcp_operation_from_tool_call, mcp_tool_descriptors,
-        policy_decision_for_request, resolve_repository_mutation_staging,
+        json_rpc_handler, json_rpc_handler_for_principal, mcp_operation_from_tool_call,
+        mcp_tool_descriptors, policy_decision_for_request, resolve_repository_mutation_staging,
         select_independent_review, validate_artifact_config, validate_forgejo_timeout_config,
         validate_modern_http_request, validate_origin, validate_rate_limit_config,
         validate_tls_urls,
@@ -11260,6 +11530,207 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn collaborator_scope_and_approval_refusals_do_not_contact_forgejo() {
+        for scope in ["forgejo:repo:read", "forgejo:org:admin"] {
+            let boundary = RecordingForgejoBoundary::bind();
+            let request = serde_json::from_value::<McpProbeRequest>(serde_json::json!({
+                "operation":"grant_repository_collaborator_access", "target":"example/repo",
+                "body":"{\"username\":\"worker\",\"permission\":\"write\"}"
+            }))
+            .unwrap();
+            let principal = Principal {
+                issuer: TEST_ISSUER.into(),
+                subject: TEST_SUBJECT.into(),
+                oauth_client: Some("test".into()),
+                scopes: BTreeSet::from([scope.into()]),
+                preferred_username: None,
+            };
+            let response = execute_mcp_operation_for_principal(
+                Uuid::now_v7(),
+                review_test_state(&boundary),
+                principal,
+                request,
+            )
+            .await;
+            assert!(!response.status().is_success());
+            assert_eq!(boundary.recorded_request_count(), 0);
+        }
+    }
+
+    fn collaborator_http_responses() -> Vec<(&'static str, String)> {
+        vec![("200 OK",r#"{"name":"repo","full_name":"example/repo","owner":{"login":"example"},"private":true,"permissions":{"admin":true}}"#.into()),
+            ("200 OK",r#"{"login":"worker"}"#.into()),
+            ("200 OK",r#"{"permission":"none","user":{"login":"worker"}}"#.into())]
+    }
+
+    fn collaborator_principal(subject: &str) -> Principal {
+        Principal {
+            issuer: TEST_ISSUER.into(),
+            subject: subject.into(),
+            oauth_client: Some("test".into()),
+            scopes: BTreeSet::from(["forgejo:org:admin".into()]),
+            preferred_username: None,
+        }
+    }
+
+    fn collaborator_request(dry_run: bool) -> McpProbeRequest {
+        serde_json::from_value(
+            serde_json::json!({"operation":"grant_repository_collaborator_access",
+            "target":"example/repo","dry_run":dry_run,
+            "body":"{\"username\":\"worker\",\"permission\":\"write\"}"}),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn collaborator_preview_reads_permission_without_an_approval_store() {
+        let fixture = IssueStateForgejo::start(collaborator_http_responses());
+        let mut state = review_test_state(&RecordingForgejoBoundary::bind());
+        state.forgejo = Some(fixture.client());
+        assert!(state.approval_store.is_none());
+        let response = execute_mcp_operation_for_principal(
+            Uuid::now_v7(),
+            state,
+            collaborator_principal(TEST_SUBJECT),
+            collaborator_request(true),
+        )
+        .await;
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 65536).await.unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let requests = fixture.finish();
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["result"]["approval"], serde_json::Value::Null);
+        assert_eq!(value["result"]["result"]["would_change"], true);
+        assert!(requests.iter().all(|(line, _)| line.starts_with("GET ")));
+    }
+
+    #[tokio::test]
+    async fn collaborator_exact_independent_approval_dispatches_one_bound_grant() {
+        let mut responses = collaborator_http_responses();
+        responses.extend([
+            ("204 No Content", String::new()),
+            (
+                "200 OK",
+                r#"{"permission":"write","user":{"login":"worker"}}"#.into(),
+            ),
+        ]);
+        let fixture = IssueStateForgejo::start(responses);
+        let (state, path) = issue_state_state(&fixture);
+        let principal = collaborator_principal(TEST_SUBJECT);
+        let approver = collaborator_principal("approver-two");
+        let mapper = state.principal_mapper.as_ref().unwrap();
+        let mut request = collaborator_request(false);
+        let grant = state
+            .approval_store
+            .as_ref()
+            .unwrap()
+            .create(
+                &request.operation,
+                &request,
+                &approver,
+                mapper.resolve(&approver).unwrap(),
+            )
+            .unwrap();
+        request.approval_id = Some(grant.approval_id.to_string());
+        let response = execute_mcp_operation_for_principal(
+            Uuid::now_v7(),
+            state.clone(),
+            principal.clone(),
+            request.clone(),
+        )
+        .await;
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 65536).await.unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let requests = fixture.finish();
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(requests.len(), 5);
+        assert_eq!(
+            requests[3].0,
+            "PUT /api/v1/repos/example/repo/collaborators/worker HTTP/1.1"
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&requests[3].1).unwrap(),
+            serde_json::json!({"permission":"write"})
+        );
+        assert!(
+            state
+                .approval_store
+                .as_ref()
+                .unwrap()
+                .validate(&request, &principal, mapper.resolve(&principal).unwrap())
+                .is_err()
+        );
+        std::fs::remove_file(&path).unwrap();
+        let mut lock = path.as_os_str().to_os_string();
+        lock.push(".lock");
+        if std::path::Path::new(&lock).exists() {
+            std::fs::remove_file(lock).unwrap();
+        }
+    }
+
+    #[test]
+    fn collaborator_schema_exposes_bounded_grant_and_reconciliation_inputs() {
+        let schema = super::mcp_operation_input_schema("grant_repository_collaborator_access");
+        assert_eq!(
+            schema["properties"]["body"]["properties"]["permission"]["enum"],
+            serde_json::json!(["read", "write"])
+        );
+        assert!(schema["properties"].get("approval_id").is_some());
+        assert!(schema["properties"].get("dry_run").is_some());
+    }
+
+    fn install_signed_identity(state: &mut AppState, subject: &str, scope: &str) -> HeaderMap {
+        use base64::Engine;
+        use ring::signature::KeyPair;
+        let random = ring::rand::SystemRandom::new();
+        let document = ring::signature::EcdsaKeyPair::generate_pkcs8(
+            &ring::signature::ECDSA_P256_SHA256_ASN1_SIGNING,
+            &random,
+        )
+        .unwrap();
+        let key = ring::signature::EcdsaKeyPair::from_pkcs8(
+            &ring::signature::ECDSA_P256_SHA256_ASN1_SIGNING,
+            document.as_ref(),
+            &random,
+        )
+        .unwrap();
+        let public = key.public_key().as_ref();
+        state.validator = Arc::new(identity::JwtValidator::from_jwks(
+            TEST_ISSUER,
+            "forgejo-mcp",
+            serde_json::from_value(serde_json::json!({"keys":[{
+                "kty":"EC","kid":"branch-protection-rpc","alg":"ES256","use":"sig","crv":"P-256",
+                "x":base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&public[1..33]),
+                "y":base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&public[33..65])
+            }]}))
+            .unwrap(),
+        ));
+        let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256);
+        header.kid = Some("branch-protection-rpc".to_string());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let token = jsonwebtoken::encode(
+            &header,
+            &serde_json::json!({
+                "iss": TEST_ISSUER, "sub": subject, "aud": "forgejo-mcp",
+                "exp": now + 300, "iat": now, "scope": scope, "preferred_username": subject
+            }),
+            &jsonwebtoken::EncodingKey::from_ec_der(document.as_ref()),
+        )
+        .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        headers
+    }
+
     async fn call_review_preview(
         scope: &str,
         review_state: &str,
@@ -11372,16 +11843,186 @@ mod tests {
         (status, payload, boundary)
     }
 
+    fn branch_protection_mock_state() -> serde_json::Value {
+        serde_json::json!({
+            "branch_name": "main",
+            "rule_name": "main",
+            "required_approvals": 1,
+            "enable_status_check": true,
+            "status_check_contexts": ["ci / gates (push)"],
+            "apply_to_admins": true,
+            "enable_push": true,
+            "enable_push_whitelist": true,
+            "push_whitelist_usernames": ["sa1", "sa2", "sa3", "sa4", "sa5", "sa6", "sa7"],
+            "enable_merge_whitelist": false,
+            "merge_whitelist_usernames": [],
+            "dismiss_stale_approvals": false,
+            "block_on_rejected_reviews": false
+        })
+    }
+
+    fn measured_branch_protection_body() -> serde_json::Value {
+        serde_json::json!({
+            "required_approvals": 1,
+            "enable_push": true,
+            "enable_push_whitelist": true,
+            "push_whitelist_usernames": [],
+            "enable_merge_whitelist": true,
+            "merge_whitelist_usernames": ["punch-ceo-agent", "kentthoresen"],
+            "dismiss_stale_approvals": true,
+            "block_on_rejected_reviews": true
+        })
+    }
+
+    struct BranchProtectionMock {
+        address: std::net::SocketAddr,
+        stop: Arc<AtomicBool>,
+        current: Arc<Mutex<Option<serde_json::Value>>>,
+        requests: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl BranchProtectionMock {
+        fn spawn(current: serde_json::Value) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let address = listener.local_addr().unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let current = Arc::new(Mutex::new(Some(current)));
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let thread_stop = Arc::clone(&stop);
+            let thread_current = Arc::clone(&current);
+            let thread_requests = Arc::clone(&requests);
+            std::thread::spawn(move || {
+                while !thread_stop.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = handle_branch_protection_mock(
+                                &mut stream,
+                                &thread_current,
+                                &thread_requests,
+                            );
+                        }
+                        Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                address,
+                stop,
+                current,
+                requests,
+            }
+        }
+
+        fn client(&self) -> ForgejoClient {
+            ForgejoClient::with_timeouts(
+                format!("http://{}", self.address),
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+            )
+            .unwrap()
+        }
+
+        fn requests(&self) -> Vec<String> {
+            self.requests.lock().unwrap().clone()
+        }
+
+        fn current(&self) -> serde_json::Value {
+            self.current.lock().unwrap().clone().unwrap()
+        }
+    }
+
+    impl Drop for BranchProtectionMock {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            let _ = std::net::TcpStream::connect(self.address);
+        }
+    }
+
+    fn handle_branch_protection_mock(
+        stream: &mut std::net::TcpStream,
+        current: &Mutex<Option<serde_json::Value>>,
+        requests: &Mutex<Vec<String>>,
+    ) -> std::io::Result<()> {
+        stream.set_nonblocking(false)?;
+        stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+        let mut reader = BufReader::new(stream.try_clone()?);
+        let mut request_line = String::new();
+        reader.read_line(&mut request_line)?;
+        let mut content_length = 0usize;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line)?;
+            if line == "\r\n" || line.is_empty() {
+                break;
+            }
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                content_length = value.trim().parse().unwrap_or(0);
+            }
+        }
+        let mut bytes = vec![0u8; content_length];
+        if content_length > 0 {
+            reader.read_exact(&mut bytes)?;
+        }
+        let request_line = request_line.trim().to_string();
+        requests.lock().unwrap().push(request_line.clone());
+        let mut parts = request_line.split_whitespace();
+        let method = parts.next().unwrap_or_default();
+        let path = parts
+            .next()
+            .unwrap_or_default()
+            .split('?')
+            .next()
+            .unwrap_or_default();
+        let rule = "/api/v1/repos/Rawholding/Punch/branch_protections/main";
+        let collection = "/api/v1/repos/Rawholding/Punch/branch_protections";
+        let (status, body) = if method == "GET" && path == rule {
+            match current.lock().unwrap().clone() {
+                Some(value) => ("200 OK", value),
+                None => ("404 Not Found", serde_json::json!({"message": "not found"})),
+            }
+        } else if method == "PATCH" && path == rule {
+            let update: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+            let mut guard = current.lock().unwrap();
+            let mut merged = guard.clone().unwrap_or_else(|| serde_json::json!({}));
+            if let (Some(merged), Some(update)) = (merged.as_object_mut(), update.as_object()) {
+                for (key, value) in update {
+                    merged.insert(key.clone(), value.clone());
+                }
+            }
+            *guard = Some(merged.clone());
+            ("200 OK", merged)
+        } else if method == "POST" && path == collection {
+            let created: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+            *current.lock().unwrap() = Some(created.clone());
+            ("201 Created", created)
+        } else {
+            (
+                "404 Not Found",
+                serde_json::json!({"message": "unexpected request"}),
+            )
+        };
+        let body = body.to_string();
+        write!(
+            stream,
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )?;
+        stream.flush()
+    }
+
     async fn call_branch_protection_preview()
-    -> (StatusCode, serde_json::Value, RecordingForgejoBoundary) {
-        let boundary = RecordingForgejoBoundary::bind();
+    -> (StatusCode, serde_json::Value, BranchProtectionMock) {
+        let mock = BranchProtectionMock::spawn(branch_protection_mock_state());
         let request = mcp_operation_from_tool_call(
             serde_json::from_value::<ToolsCallParams>(serde_json::json!({
                 "name": "update_branch_protection",
                 "arguments": {
                     "target": "Rawholding/Punch@main",
-                    "body": {"required_approvals":1,"enable_status_check":true,
-                        "status_check_contexts":["ci / gates (push)"],"apply_to_admins":true,"create_if_missing":true},
+                    "body": measured_branch_protection_body(),
                     "dry_run": true
                 }
             }))
@@ -11395,17 +12036,14 @@ mod tests {
             scopes: BTreeSet::from(["forgejo:org:admin".to_string()]),
             preferred_username: Some("review-agent".to_string()),
         };
-        let response = execute_mcp_operation_for_principal(
-            Uuid::now_v7(),
-            review_test_state(&boundary),
-            principal,
-            request,
-        )
-        .await;
+        let mut state = review_test_state(&RecordingForgejoBoundary::bind());
+        state.forgejo = Some(mock.client());
+        let response =
+            execute_mcp_operation_for_principal(Uuid::now_v7(), state, principal, request).await;
         let status = response.status();
         let bytes = to_bytes(response.into_body(), 1_048_576).await.unwrap();
         let payload = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap();
-        (status, payload, boundary)
+        (status, payload, mock)
     }
 
     #[test]
@@ -12607,16 +13245,550 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn branch_protection_dry_run_never_reaches_forgejo() {
+    async fn branch_protection_dry_run_returns_the_diff_without_writing() {
         let (status, response, forgejo) = call_branch_protection_preview().await;
 
         assert_eq!(status, StatusCode::OK);
         assert_eq!(response["allowed"], true);
         assert_eq!(response["required_scope"], "forgejo:org:admin");
         assert_eq!(response["approval_required"], true);
+        assert_eq!(response["result"]["dry_run"], true);
         assert_eq!(response["result"]["would_execute"], false);
         assert_eq!(response["result"]["operation"], "update_branch_protection");
-        assert_eq!(forgejo.recorded_request_count(), 0);
+        assert_eq!(
+            response["result"]["before"]["push_whitelist_usernames"],
+            serde_json::json!(["sa1", "sa2", "sa3", "sa4", "sa5", "sa6", "sa7"])
+        );
+        assert_eq!(
+            response["result"]["proposed"]["push_whitelist_usernames"],
+            serde_json::json!([])
+        );
+        assert_eq!(
+            response["result"]["proposed"]["merge_whitelist_usernames"],
+            serde_json::json!(["punch-ceo-agent", "kentthoresen"])
+        );
+        assert_eq!(
+            response["result"]["proposed"]["dismiss_stale_approvals"],
+            true
+        );
+        assert_eq!(
+            response["result"]["proposed"]["block_on_rejected_reviews"],
+            true
+        );
+        assert!(
+            response["result"]["changes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|change| {
+                    change["field"] == "push_whitelist_usernames"
+                        && change["before"].as_array().unwrap().len() == 7
+                })
+        );
+        assert_eq!(
+            forgejo.requests(),
+            vec!["GET /api/v1/repos/Rawholding/Punch/branch_protections/main HTTP/1.1"]
+        );
+        // The observed state was not changed by the preview.
+        assert_eq!(
+            forgejo.current()["push_whitelist_usernames"]
+                .as_array()
+                .unwrap()
+                .len(),
+            7
+        );
+    }
+
+    #[tokio::test]
+    async fn branch_protection_dry_run_reaches_the_json_rpc_mcp_channel() {
+        let mock = BranchProtectionMock::spawn(branch_protection_mock_state());
+        let mut state = review_test_state(&RecordingForgejoBoundary::bind());
+        state.forgejo = Some(mock.client());
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "update_branch_protection",
+                "arguments": {
+                    "target": "Rawholding/Punch@main",
+                    "body": measured_branch_protection_body(),
+                    "dry_run": true
+                }
+            }
+        });
+        let headers = install_signed_identity(&mut state, TEST_SUBJECT, "forgejo:org:admin");
+        let response = json_rpc_handler(state, headers, body).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 1_048_576).await.unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(payload["id"], 7);
+        assert_eq!(payload["result"]["isError"], false);
+        let structured = &payload["result"]["structuredContent"];
+        assert_eq!(structured["result"]["dry_run"], true);
+        assert_eq!(
+            structured["result"]["proposed"]["push_whitelist_usernames"],
+            serde_json::json!([])
+        );
+        assert_eq!(
+            structured["result"]["proposed"]["merge_whitelist_usernames"],
+            serde_json::json!(["punch-ceo-agent", "kentthoresen"])
+        );
+        assert_eq!(mock.requests().len(), 1);
+        assert!(mock.requests()[0].starts_with("GET "));
+    }
+
+    #[tokio::test]
+    async fn branch_protection_update_with_approval_reaches_the_json_rpc_mcp_channel() {
+        let mock = BranchProtectionMock::spawn(branch_protection_mock_state());
+        let approval_path =
+            std::env::temp_dir().join(format!("branch-protection-rpc-{}.jsonl", Uuid::now_v7()));
+        let mut state = review_test_state(&RecordingForgejoBoundary::bind());
+        state.forgejo = Some(mock.client());
+        state.approval_store = Some(ApprovalStore::new(approval_path.clone(), 900));
+        let arguments = serde_json::json!({
+            "target": "Rawholding/Punch@main",
+            "body": measured_branch_protection_body()
+        });
+        let approval_request = mcp_operation_from_tool_call(
+            serde_json::from_value::<ToolsCallParams>(serde_json::json!({
+                "name": "update_branch_protection",
+                "arguments": arguments
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let approver = Principal {
+            issuer: TEST_ISSUER.to_string(),
+            subject: TEST_SUBJECT.to_string(),
+            oauth_client: Some("branch-protection-rpc-approver".to_string()),
+            scopes: BTreeSet::from(["forgejo:org:admin".to_string()]),
+            preferred_username: Some("review-agent".to_string()),
+        };
+        let approver_mapping = state
+            .principal_mapper
+            .as_ref()
+            .unwrap()
+            .resolve(&approver)
+            .unwrap()
+            .clone();
+        let grant = state
+            .approval_store
+            .as_ref()
+            .unwrap()
+            .create(
+                "update_branch_protection",
+                &approval_request,
+                &approver,
+                &approver_mapping,
+            )
+            .unwrap();
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": {
+                "name": "update_branch_protection",
+                "arguments": {
+                    "target": "Rawholding/Punch@main",
+                    "body": measured_branch_protection_body(),
+                    "approval_id": grant.approval_id.to_string()
+                }
+            }
+        });
+        let headers = install_signed_identity(&mut state, "merge-executor", "forgejo:org:admin");
+        let response = json_rpc_handler(state, headers, body).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 1_048_576).await.unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(payload["id"], 8);
+        assert_eq!(payload["result"]["isError"], false);
+        let structured = &payload["result"]["structuredContent"];
+        assert_eq!(
+            structured["result"]["result"]["branch_protection"]["push_whitelist_usernames"],
+            serde_json::json!([])
+        );
+        assert_eq!(
+            structured["result"]["result"]["branch_protection_change"]["after"]["block_on_rejected_reviews"],
+            true
+        );
+        assert_eq!(
+            structured["result"]["approval"]["approval_id"],
+            grant.approval_id.to_string()
+        );
+        assert_eq!(mock.requests().len(), 3);
+        assert!(mock.requests()[1].starts_with("PATCH "));
+        let _ = std::fs::remove_file(&approval_path);
+        let mut lock_path = approval_path.as_os_str().to_os_string();
+        lock_path.push(".lock");
+        let _ = std::fs::remove_file(lock_path);
+    }
+
+    #[tokio::test]
+    async fn branch_protection_unapproved_update_is_refused_through_json_rpc() {
+        let mock = BranchProtectionMock::spawn(branch_protection_mock_state());
+        let approval_path = std::env::temp_dir().join(format!(
+            "branch-protection-rpc-refused-{}.jsonl",
+            Uuid::now_v7()
+        ));
+        let mut state = review_test_state(&RecordingForgejoBoundary::bind());
+        state.forgejo = Some(mock.client());
+        state.approval_store = Some(ApprovalStore::new(approval_path.clone(), 900));
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": {
+                "name": "update_branch_protection",
+                "arguments": {
+                    "target": "Rawholding/Punch@main",
+                    "body": measured_branch_protection_body()
+                }
+            }
+        });
+        let headers = install_signed_identity(&mut state, "merge-executor", "forgejo:org:admin");
+        let response = json_rpc_handler(state, headers, body).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 1_048_576).await.unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(payload["result"]["isError"], true);
+        assert!(
+            payload["result"]["structuredContent"]["error"]
+                .as_str()
+                .unwrap()
+                .contains("approval_id")
+        );
+        assert!(mock.requests().is_empty());
+        assert_eq!(
+            mock.current()["push_whitelist_usernames"]
+                .as_array()
+                .unwrap()
+                .len(),
+            7
+        );
+        let _ = std::fs::remove_file(&approval_path);
+        let mut lock_path = approval_path.as_os_str().to_os_string();
+        lock_path.push(".lock");
+        let _ = std::fs::remove_file(lock_path);
+    }
+
+    #[tokio::test]
+    async fn branch_protection_lockout_is_refused_through_json_rpc() {
+        let mock = BranchProtectionMock::spawn(branch_protection_mock_state());
+        let mut state = review_test_state(&RecordingForgejoBoundary::bind());
+        state.forgejo = Some(mock.client());
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "update_branch_protection",
+                "arguments": {
+                    "target": "Rawholding/Punch@main",
+                    "body": {
+                        "required_approvals": 1,
+                        "enable_merge_whitelist": true,
+                        "merge_whitelist_usernames": []
+                    }
+                }
+            }
+        });
+        let headers = install_signed_identity(&mut state, TEST_SUBJECT, "forgejo:org:admin");
+        let response = json_rpc_handler(state, headers, body).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 1_048_576).await.unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(payload["result"]["isError"], true);
+        assert!(mock.requests().is_empty());
+        assert_eq!(mock.current()["enable_merge_whitelist"], false);
+    }
+
+    #[tokio::test]
+    async fn branch_protection_update_requires_an_independent_approval_and_reads_back() {
+        let mock = BranchProtectionMock::spawn(branch_protection_mock_state());
+        let approval_path = std::env::temp_dir().join(format!(
+            "branch-protection-approval-{}.jsonl",
+            Uuid::now_v7()
+        ));
+        let mut state = review_test_state(&RecordingForgejoBoundary::bind());
+        state.forgejo = Some(mock.client());
+        state.approval_store = Some(ApprovalStore::new(approval_path.clone(), 900));
+        let request = mcp_operation_from_tool_call(
+            serde_json::from_value::<ToolsCallParams>(serde_json::json!({
+                "name": "update_branch_protection",
+                "arguments": {
+                    "target": "Rawholding/Punch@main",
+                    "body": measured_branch_protection_body()
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let approver = Principal {
+            issuer: TEST_ISSUER.to_string(),
+            subject: TEST_SUBJECT.to_string(),
+            oauth_client: Some("branch-protection-approver".to_string()),
+            scopes: BTreeSet::from(["forgejo:org:admin".to_string()]),
+            preferred_username: Some("review-agent".to_string()),
+        };
+        let approver_mapping = state
+            .principal_mapper
+            .as_ref()
+            .unwrap()
+            .resolve(&approver)
+            .unwrap()
+            .clone();
+        let grant = state
+            .approval_store
+            .as_ref()
+            .unwrap()
+            .create(
+                "update_branch_protection",
+                &request,
+                &approver,
+                &approver_mapping,
+            )
+            .unwrap();
+        let mut request = request;
+        request.approval_id = Some(grant.approval_id.to_string());
+        let executor = Principal {
+            issuer: TEST_ISSUER.to_string(),
+            subject: "merge-executor".to_string(),
+            oauth_client: Some("branch-protection-executor".to_string()),
+            scopes: BTreeSet::from(["forgejo:org:admin".to_string()]),
+            preferred_username: Some("merge-executor".to_string()),
+        };
+        let response =
+            execute_mcp_operation_for_principal(Uuid::now_v7(), state, executor, request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 1_048_576).await.unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            payload["result"]["result"]["branch_protection"]["push_whitelist_usernames"],
+            serde_json::json!([])
+        );
+        assert_eq!(
+            payload["result"]["result"]["branch_protection"]["merge_whitelist_usernames"],
+            serde_json::json!(["punch-ceo-agent", "kentthoresen"])
+        );
+        assert_eq!(
+            payload["result"]["result"]["branch_protection_change"]
+                ["before"]["push_whitelist_usernames"]
+                .as_array()
+                .unwrap()
+                .len(),
+            7
+        );
+        assert_eq!(
+            payload["result"]["result"]["branch_protection_change"]["after"]["dismiss_stale_approvals"],
+            true
+        );
+        assert_eq!(
+            payload["result"]["approval"]["approval_id"],
+            grant.approval_id.to_string()
+        );
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 3);
+        assert!(requests[0].starts_with("GET "));
+        assert!(requests[1].starts_with("PATCH "));
+        assert!(requests[2].starts_with("GET "));
+        assert_eq!(
+            mock.current()["push_whitelist_usernames"],
+            serde_json::json!([])
+        );
+        assert_eq!(mock.current()["block_on_rejected_reviews"], true);
+        let _ = std::fs::remove_file(&approval_path);
+        let mut lock_path = approval_path.as_os_str().to_os_string();
+        lock_path.push(".lock");
+        let _ = std::fs::remove_file(lock_path);
+    }
+
+    #[tokio::test]
+    async fn branch_protection_update_without_approval_is_refused_and_unchanged() {
+        let mock = BranchProtectionMock::spawn(branch_protection_mock_state());
+        let approval_path = std::env::temp_dir().join(format!(
+            "branch-protection-refused-{}.jsonl",
+            Uuid::now_v7()
+        ));
+        let mut state = review_test_state(&RecordingForgejoBoundary::bind());
+        state.forgejo = Some(mock.client());
+        state.approval_store = Some(ApprovalStore::new(approval_path.clone(), 900));
+        let request = mcp_operation_from_tool_call(
+            serde_json::from_value::<ToolsCallParams>(serde_json::json!({
+                "name": "update_branch_protection",
+                "arguments": {
+                    "target": "Rawholding/Punch@main",
+                    "body": measured_branch_protection_body()
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let executor = Principal {
+            issuer: TEST_ISSUER.to_string(),
+            subject: "merge-executor".to_string(),
+            oauth_client: Some("branch-protection-executor".to_string()),
+            scopes: BTreeSet::from(["forgejo:org:admin".to_string()]),
+            preferred_username: Some("merge-executor".to_string()),
+        };
+        let response =
+            execute_mcp_operation_for_principal(Uuid::now_v7(), state, executor, request).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(mock.requests().is_empty());
+        assert_eq!(
+            mock.current()["push_whitelist_usernames"]
+                .as_array()
+                .unwrap()
+                .len(),
+            7
+        );
+        let _ = std::fs::remove_file(&approval_path);
+        let mut lock_path = approval_path.as_os_str().to_os_string();
+        lock_path.push(".lock");
+        let _ = std::fs::remove_file(lock_path);
+    }
+
+    #[tokio::test]
+    async fn branch_protection_update_refuses_a_merge_identity_lockout_without_a_write() {
+        let mock = BranchProtectionMock::spawn(branch_protection_mock_state());
+        let mut state = review_test_state(&RecordingForgejoBoundary::bind());
+        state.forgejo = Some(mock.client());
+        let request = mcp_operation_from_tool_call(
+            serde_json::from_value::<ToolsCallParams>(serde_json::json!({
+                "name": "update_branch_protection",
+                "arguments": {
+                    "target": "Rawholding/Punch@main",
+                    "body": {
+                        "required_approvals": 1,
+                        "enable_merge_whitelist": true,
+                        "merge_whitelist_usernames": []
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let principal = Principal {
+            issuer: TEST_ISSUER.to_string(),
+            subject: TEST_SUBJECT.to_string(),
+            oauth_client: Some("branch-protection-lockout".to_string()),
+            scopes: BTreeSet::from(["forgejo:org:admin".to_string()]),
+            preferred_username: Some("review-agent".to_string()),
+        };
+        let response =
+            execute_mcp_operation_for_principal(Uuid::now_v7(), state, principal, request).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(mock.requests().is_empty());
+        assert_eq!(mock.current()["enable_merge_whitelist"], false);
+    }
+
+    #[test]
+    fn branch_protection_success_audit_event_names_identity_time_and_fields() {
+        let principal = Principal {
+            issuer: TEST_ISSUER.to_string(),
+            subject: TEST_SUBJECT.to_string(),
+            oauth_client: Some("branch-protection-audit".to_string()),
+            scopes: BTreeSet::from(["forgejo:org:admin".to_string()]),
+            preferred_username: Some("review-agent".to_string()),
+        };
+        let state = review_test_state(&RecordingForgejoBoundary::bind());
+        let mapping = state
+            .principal_mapper
+            .as_ref()
+            .unwrap()
+            .resolve(&principal)
+            .unwrap()
+            .clone();
+        let body = McpProbeRequest {
+            operation: "update_branch_protection".to_string(),
+            requested_operation: None,
+            target: Some("Rawholding/Punch@main".to_string()),
+            query: None,
+            limit: None,
+            cursor: None,
+            state: None,
+            commit_id: None,
+            body: None,
+            approval_id: Some("01910000-0000-7000-8000-000000000001".to_string()),
+            operation_lease: None,
+            takeover_reason: None,
+            dry_run: false,
+            unknown_fields: Default::default(),
+        };
+        let decision = policy::PolicyDecision {
+            allowed: true,
+            reason: "test".to_string(),
+            required_scope: "forgejo:org:admin",
+            risk: policy::RiskClass::WriteMutating,
+            approval_required: true,
+        };
+        let details = serde_json::json!({
+            "before": {"enable_push": true, "push_whitelist_usernames": ["sa1"]},
+            "after": {"enable_push": true, "push_whitelist_usernames": []},
+            "changes": [{"field": "push_whitelist_usernames", "before": ["sa1"], "after": []}],
+            "approval_id": "01910000-0000-7000-8000-000000000001"
+        });
+        let event = super::success_audit_event(
+            Uuid::now_v7(),
+            &principal,
+            &mapping,
+            &body,
+            &decision,
+            200,
+            Some(details),
+        );
+        assert!(event.timestamp_epoch_ms > 0);
+        assert_eq!(event.forgejo_login.as_deref(), Some("review-agent"));
+        assert_eq!(event.tool, "update_branch_protection");
+        assert_eq!(
+            event.approval_id.as_deref(),
+            Some("01910000-0000-7000-8000-000000000001")
+        );
+        assert_eq!(
+            event.details.unwrap()["changes"][0]["field"],
+            "push_whitelist_usernames"
+        );
+    }
+
+    #[test]
+    fn branch_protection_change_details_name_before_after_and_approval() {
+        let body = McpProbeRequest {
+            operation: "update_branch_protection".to_string(),
+            requested_operation: None,
+            target: Some("Rawholding/Punch@main".to_string()),
+            query: None,
+            limit: None,
+            cursor: None,
+            state: None,
+            commit_id: None,
+            body: None,
+            approval_id: Some("01910000-0000-7000-8000-000000000001".to_string()),
+            operation_lease: None,
+            takeover_reason: None,
+            dry_run: false,
+            unknown_fields: Default::default(),
+        };
+        let result = serde_json::json!({
+            "branch_protection_change": {
+                "before": {"required_approvals": 1, "push_whitelist_usernames": ["sa1"]},
+                "after": {"required_approvals": 1, "push_whitelist_usernames": []},
+                "changes": [{"field": "push_whitelist_usernames", "before": ["sa1"], "after": []}]
+            }
+        });
+        let details = super::branch_protection_audit_details(&body, &result).unwrap();
+        assert_eq!(
+            details["before"]["push_whitelist_usernames"],
+            serde_json::json!(["sa1"])
+        );
+        assert_eq!(
+            details["after"]["push_whitelist_usernames"],
+            serde_json::json!([])
+        );
+        assert_eq!(details["changes"][0]["field"], "push_whitelist_usernames");
+        assert_eq!(
+            details["approval_id"],
+            "01910000-0000-7000-8000-000000000001"
+        );
     }
 
     #[test]
@@ -12693,6 +13865,18 @@ mod tests {
         assert_eq!(fields["status_check_contexts"]["maxItems"], 50);
         assert_eq!(fields["status_check_contexts"]["uniqueItems"], true);
         assert_eq!(fields["apply_to_admins"]["const"], true);
+        assert_eq!(fields["enable_push_whitelist"]["type"], "boolean");
+        assert_eq!(fields["push_whitelist_usernames"]["maxItems"], 50);
+        assert_eq!(fields["push_whitelist_usernames"]["uniqueItems"], true);
+        assert_eq!(
+            fields["push_whitelist_usernames"]["items"]["maxLength"],
+            100
+        );
+        assert_eq!(fields["enable_merge_whitelist"]["type"], "boolean");
+        assert_eq!(fields["merge_whitelist_usernames"]["maxItems"], 50);
+        assert_eq!(fields["merge_whitelist_usernames"]["uniqueItems"], true);
+        assert_eq!(fields["dismiss_stale_approvals"]["type"], "boolean");
+        assert_eq!(fields["block_on_rejected_reviews"]["type"], "boolean");
         assert_eq!(fields["create_if_missing"]["type"], "boolean");
 
         let artifacts = schema("list_action_run_artifacts");
@@ -13181,6 +14365,7 @@ mod tests {
         ArtifactTerminalAudit::new(
             audit::AuditEvent {
                 request_id: Uuid::now_v7(),
+                timestamp_epoch_ms: audit::now_epoch_ms(),
                 issuer: TEST_ISSUER.to_string(),
                 subject: TEST_SUBJECT.to_string(),
                 oauth_client: Some("artifact-test".to_string()),
@@ -13197,6 +14382,7 @@ mod tests {
                 forgejo_status: Some(200),
                 duration_ms: 0,
                 response_bytes: 0,
+                details: None,
             },
             Arc::new(move |event| records.lock().unwrap().push(event.clone())),
         )
@@ -14270,6 +15456,36 @@ mod tests {
             "{replay}"
         );
         assert_eq!(mock.merge_attempts.load(Ordering::SeqCst), 2);
+        let _ = std::fs::remove_file(&approval_path);
+    }
+
+    /// Without the reservation flag `create_approval` keeps the pre-reservation
+    /// flow: every request mints a legacy record that declares no reservation,
+    /// so a duplicate confirmation yields two independently usable records. The
+    /// consume path used to require the presented record to be the newest one
+    /// and refused the earlier record as "expired or was taken over", which made
+    /// a duplicate mint wedge every later merge that presented it.
+    #[tokio::test]
+    async fn flag_off_merge_accepts_an_older_duplicate_approval_record() {
+        let mock = MergeMock::spawn(MergeResponse::Success);
+        let approval_path =
+            std::env::temp_dir().join(format!("merge-flag-off-{}.jsonl", Uuid::now_v7()));
+        let state = merge_regression_state(&mock, &approval_path);
+        assert!(!state.require_merge_reservation);
+        let body = format!(r#"{{"head_commit_id":"{MOCK_HEAD_SHA}","method":"merge"}}"#);
+
+        let earlier = issue_merge_approval(state.clone(), &body).await;
+        // A distinct creation second makes the later record strictly newest, so
+        // the earlier record is the one the reservation check used to refuse.
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        let later = issue_merge_approval(state.clone(), &body).await;
+        assert_ne!(earlier, later);
+
+        let (status, merged) = execute_merge_with_approval(state.clone(), &earlier, &body).await;
+        assert_eq!(status, StatusCode::OK, "{merged}");
+        assert_eq!(merged["result"]["approval"]["approval_id"], earlier);
+        assert_eq!(mock.merge_attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(latest_approval_status(&approval_path), "consumed");
         let _ = std::fs::remove_file(&approval_path);
     }
 

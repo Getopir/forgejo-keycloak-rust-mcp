@@ -107,6 +107,85 @@ func ApplyDiffPatchCAS(ctx *context.APIContext) {
             perm, err = access_model.GetActionRepoPermission(ctx, repository, task)
         } else if reducer != nil {''')
 
+    name = "models/actions/artifact.go"
+    sources[name] = replace_once(sources[name],
+        "// ListPendingDeleteArtifacts returns all artifacts in pending-delete status.\n"
+        "// limit is the max number of artifacts to return.\n"
+        "func ListPendingDeleteArtifacts(ctx context.Context, limit int) ([]*ActionArtifact, error) {\n"
+        "\tarts := make([]*ActionArtifact, 0, limit)\n"
+        "\treturn arts, db.GetEngine(ctx).\n"
+        "\t\tWhere(\"status = ?\", ArtifactStatusPendingDeletion).Limit(limit).Find(&arts)\n"
+        "}\n",
+        "// ListPendingDeleteArtifacts returns the artifacts the cleanup job may remove.\n"
+        "// An artifact is eligible once its retention has ended, when a user requested\n"
+        "// its deletion, or when an earlier cleanup already marked it deleted. limit is\n"
+        "// the max number of artifacts to return.\n"
+        "func ListPendingDeleteArtifacts(ctx context.Context, limit int) ([]*ActionArtifact, error) {\n"
+        "\tarts := make([]*ActionArtifact, 0, limit)\n"
+        "\treturn arts, db.GetEngine(ctx).\n"
+        "\t\tWhere(builder.Or(\n"
+        "\t\t\tbuilder.Lte{\"expired_unix\": timeutil.TimeStamp(time.Now().Unix())},\n"
+        "\t\t\tbuilder.In(\"status\", ArtifactStatusPendingDeletion, ArtifactStatusDeleted),\n"
+        "\t\t)).\n"
+        "\t\tLimit(limit).Find(&arts)\n"
+        "}\n")
+    sources[name] = replace_once(sources[name],
+        "// SetArtifactDeleted sets an artifact to deleted\n"
+        "func SetArtifactDeleted(ctx context.Context, artifactID int64) error {\n"
+        "\t_, err := db.GetEngine(ctx).ID(artifactID).Cols(\"status\").Update(&ActionArtifact{Status: int64(ArtifactStatusDeleted)})\n"
+        "\treturn err\n"
+        "}\n",
+        "// SetArtifactDeleted sets an artifact to deleted\n"
+        "func SetArtifactDeleted(ctx context.Context, artifactID int64) error {\n"
+        "\t_, err := db.GetEngine(ctx).ID(artifactID).Cols(\"status\").Update(&ActionArtifact{Status: int64(ArtifactStatusDeleted)})\n"
+        "\treturn err\n"
+        "}\n"
+        "\n"
+        "// DeleteArtifact removes an artifact record once its storage object is gone.\n"
+        "func DeleteArtifact(ctx context.Context, artifactID int64) error {\n"
+        "\t_, err := db.DeleteByID[ActionArtifact](ctx, artifactID)\n"
+        "\treturn err\n"
+        "}\n")
+
+    name = "services/actions/cleanup.go"
+    sources[name] = replace_once(sources[name],
+        "\t\tfor _, artifact := range artifacts {\n"
+        "\t\t\tif err := actions_model.SetArtifactDeleted(taskCtx, artifact.ID); err != nil {\n"
+        "\t\t\t\tlog.Error(\"Cannot set artifact %d deleted: %v\", artifact.ID, err)\n"
+        "\t\t\t\tcontinue\n"
+        "\t\t\t}\n"
+        "\t\t\tif err := storage.ActionsArtifacts.Delete(artifact.StoragePath); err != nil {\n"
+        "\t\t\t\tlog.Error(\"Cannot delete artifact %d: %v\", artifact.ID, err)\n"
+        "\t\t\t\tcontinue\n"
+        "\t\t\t}\n"
+        "\t\t\tlog.Info(\"Artifact %d set deleted\", artifact.ID)\n"
+        "\t\t}\n"
+        "\t\tif len(artifacts) < deleteArtifactBatchSize {\n"
+        "\t\t\tlog.Debug(\"No more artifacts pending deletion\")\n"
+        "\t\t\tbreak\n"
+        "\t\t}\n",
+        "\t\tdeleted := 0\n"
+        "\t\tfor _, artifact := range artifacts {\n"
+        "\t\t\tif err := storage.ActionsArtifacts.Delete(artifact.StoragePath); err != nil {\n"
+        "\t\t\t\tlog.Error(\"Cannot delete artifact %d: %v\", artifact.ID, err)\n"
+        "\t\t\t\tcontinue\n"
+        "\t\t\t}\n"
+        "\t\t\tif err := actions_model.DeleteArtifact(taskCtx, artifact.ID); err != nil {\n"
+        "\t\t\t\tlog.Error(\"Cannot delete artifact %d record: %v\", artifact.ID, err)\n"
+        "\t\t\t\tcontinue\n"
+        "\t\t\t}\n"
+        "\t\t\tdeleted++\n"
+        "\t\t\tlog.Info(\"Artifact %d deleted\", artifact.ID)\n"
+        "\t\t}\n"
+        "\t\tif deleted == 0 && len(artifacts) > 0 {\n"
+        "\t\t\tlog.Error(\"No artifact could be deleted in this batch; retrying on the next run\")\n"
+        "\t\t\tbreak\n"
+        "\t\t}\n"
+        "\t\tif len(artifacts) < deleteArtifactBatchSize {\n"
+        "\t\t\tlog.Debug(\"No more artifacts pending deletion\")\n"
+        "\t\t\tbreak\n"
+        "\t\t}\n")
+
     for name, source in sources.items():
         (root / name).write_text(source, encoding="utf-8", newline="\n")
     return {name: hashlib.sha256(source.encode()).hexdigest() for name, source in sources.items()}
@@ -142,6 +221,10 @@ def prepare(archive: Path, destination: Path, lock: dict) -> dict:
     if test.exists():
         raise ValueError("upstream already owns the FindAndCount page regression test path")
     shutil.copyfile(Path(__file__).with_name("find_and_count_page_test.go"), test)
+    test = root / "services/actions/cleanup_artifact_retention_test.go"
+    if test.exists():
+        raise ValueError("upstream already owns the artifact retention regression test path")
+    shutil.copyfile(Path(__file__).with_name("cleanup_artifact_retention_test.go"), test)
     return {"version": lock["version"], "archiveSha256": lock["sha256"], "files": files}
 
 

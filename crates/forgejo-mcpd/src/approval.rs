@@ -590,16 +590,50 @@ impl ApprovalStore {
     /// Atomically claim a validated record for one dispatched operation. A
     /// concurrent executor cannot claim it, and an unresolved attempt can be
     /// claimed for exactly one retry with the same bound payload.
+    ///
+    /// A `merge_pull_request` record must still hold the pull request's single
+    /// reservation. Use [`Self::begin_attempt_without_merge_reservation`] when
+    /// the gateway runs without `FORGEJO_MCPD_REQUIRE_MERGE_RESERVATION`, where
+    /// `create_approval` mints legacy records that declare no reservation.
     pub fn begin_attempt(
         &self,
         request: &McpProbeRequest,
         principal: &Principal,
         mapping: &PrincipalMapping,
     ) -> Result<ApprovalValidation, ApprovalError> {
+        self.begin_attempt_inner(request, principal, mapping, true)
+    }
+
+    /// Claim a validated record without requiring it to be the pull request's
+    /// current merge reservation.
+    ///
+    /// Without `FORGEJO_MCPD_REQUIRE_MERGE_RESERVATION` the create path keeps
+    /// the pre-reservation approval flow: every `create_approval` mints a legacy
+    /// record with no reservation, so minting the same approval twice yields two
+    /// independently usable records. The consume path must accept either one;
+    /// enforcing the reservation here would let a duplicate confirmation
+    /// silently supersede the earlier record and refuse every later merge that
+    /// presents it, which is the create/consume asymmetry this method closes.
+    pub fn begin_attempt_without_merge_reservation(
+        &self,
+        request: &McpProbeRequest,
+        principal: &Principal,
+        mapping: &PrincipalMapping,
+    ) -> Result<ApprovalValidation, ApprovalError> {
+        self.begin_attempt_inner(request, principal, mapping, false)
+    }
+
+    fn begin_attempt_inner(
+        &self,
+        request: &McpProbeRequest,
+        principal: &Principal,
+        mapping: &PrincipalMapping,
+        require_merge_reservation: bool,
+    ) -> Result<ApprovalValidation, ApprovalError> {
         let _process_guard = self.consumer_guard()?;
         let _file_guard = self.lock_consumption()?;
         let mut record = self.validated_record(request, principal, mapping)?;
-        if record.operation == "merge_pull_request" {
+        if require_merge_reservation && record.operation == "merge_pull_request" {
             // A merge may only proceed while this exact record still holds the
             // pull request's single reservation. A takeover revokes the old
             // record, and this check names the loss instead of letting an
@@ -971,6 +1005,44 @@ mod tests {
     }
 
     #[test]
+    fn collaborator_approval_binds_repository_username_permission_and_other_principal() {
+        let path =
+            std::env::temp_dir().join(format!("approval-collaborator-{}.jsonl", Uuid::now_v7()));
+        let store = ApprovalStore::new(path.clone(), 60);
+        let mut command = request("grant_repository_collaborator_access");
+        command.target = Some("example/repo".into());
+        command.body = Some(r#"{"username":"worker","permission":"read"}"#.into());
+        let approver = principal("approver");
+        let executor = principal("executor");
+        let am = mapping("approver");
+        let em = mapping("executor");
+        let grant = store
+            .create(&command.operation, &command, &approver, &am)
+            .unwrap();
+        command.approval_id = Some(grant.approval_id.to_string());
+        assert!(store.validate(&command, &approver, &am).is_err());
+        let valid = command.clone();
+        for body in [
+            r#"{"username":"other","permission":"read"}"#,
+            r#"{"username":"worker","permission":"write"}"#,
+        ] {
+            command.body = Some(body.into());
+            assert!(store.validate(&command, &executor, &em).is_err());
+        }
+        command = valid.clone();
+        command.target = Some("example/other".into());
+        assert!(store.validate(&command, &executor, &em).is_err());
+        store.consume(&valid, &executor, &em).unwrap();
+        assert!(store.consume(&valid, &executor, &em).is_err());
+        std::fs::remove_file(&path).unwrap();
+        let mut lock = path.as_os_str().to_os_string();
+        lock.push(".lock");
+        if std::path::Path::new(&lock).exists() {
+            std::fs::remove_file(lock).unwrap();
+        }
+    }
+
+    #[test]
     fn protection_upsert_approval_binds_every_field_and_requires_an_independent_executor() {
         let directory =
             std::env::temp_dir().join(format!("protection-approval-{}", Uuid::now_v7()));
@@ -988,7 +1060,11 @@ mod tests {
         let executor = principal("executor-subject");
         let executor_mapping = mapping("executor-agent");
         let body = serde_json::json!({"required_approvals":1,"enable_status_check":true,
-            "status_check_contexts":["ci / gates (push)"],"apply_to_admins":true,"create_if_missing":true});
+            "status_check_contexts":["ci / gates (push)"],"apply_to_admins":true,
+            "enable_push":true,"enable_push_whitelist":true,"push_whitelist_usernames":[],
+            "enable_merge_whitelist":true,"merge_whitelist_usernames":["punch-ceo-agent"],
+            "dismiss_stale_approvals":true,"block_on_rejected_reviews":true,
+            "create_if_missing":true});
         let mut operation = request("update_branch_protection");
         operation.target = Some("example/repo@main".to_string());
         operation.body = Some(body.to_string());
@@ -1009,6 +1085,16 @@ mod tests {
                 serde_json::json!(["another check"]),
             ),
             ("apply_to_admins", serde_json::json!(false)),
+            ("enable_push", serde_json::json!(false)),
+            ("enable_push_whitelist", serde_json::json!(false)),
+            ("push_whitelist_usernames", serde_json::json!(["sa1"])),
+            ("enable_merge_whitelist", serde_json::json!(false)),
+            (
+                "merge_whitelist_usernames",
+                serde_json::json!(["somebody-else"]),
+            ),
+            ("dismiss_stale_approvals", serde_json::json!(false)),
+            ("block_on_rejected_reviews", serde_json::json!(false)),
             ("create_if_missing", serde_json::json!(false)),
         ] {
             let mut changed = body.clone();
