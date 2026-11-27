@@ -4167,9 +4167,11 @@ async fn branch_protection_preview_response(
             );
         }
     };
+    let apply_allowed = change.projection_gap_identities.is_empty();
     let preview = serde_json::json!({
         "dry_run": true,
         "would_execute": false,
+        "apply_allowed": apply_allowed,
         "operation": body.operation,
         "resource_uri": format!(
             "forgejo://branch-protection/{}/{}/{}",
@@ -4178,6 +4180,7 @@ async fn branch_protection_preview_response(
         "before": change.before,
         "proposed": change.after,
         "changes": change.changes,
+        "projection_gap_identities": change.projection_gap_identities,
         "approval_required": decision.approval_required,
         "approval_store_configured": state.approval_store.is_some(),
     });
@@ -7901,6 +7904,17 @@ fn forgejo_status_from_error(error: &ForgejoError) -> Option<u16> {
         ForgejoError::WebhookUpstream { status }
         | ForgejoError::WebhookMutationUpstream { status } => Some(status.as_u16()),
         ForgejoError::WebhookNotFound { .. } => Some(StatusCode::NOT_FOUND.as_u16()),
+        ForgejoError::BranchProtectionIdentityUnknown { .. }
+        | ForgejoError::BranchProtectionIdentityNotWritable { .. }
+        | ForgejoError::BranchProtectionIdentityUnverifiable { .. }
+        | ForgejoError::BranchProtectionProjectionUnverifiable { .. }
+        | ForgejoError::BranchProtectionUnmanagedWhitelistsPresent { .. } => {
+            Some(StatusCode::UNPROCESSABLE_ENTITY.as_u16())
+        }
+        ForgejoError::BranchProtectionReadbackMismatch { .. }
+        | ForgejoError::BranchProtectionWriterProjectionUnverifiable { .. } => {
+            Some(StatusCode::BAD_GATEWAY.as_u16())
+        }
         ForgejoError::PullRequestDraftPrefixUnknown | ForgejoError::PullRequestDraftTitleEmpty => {
             Some(StatusCode::UNPROCESSABLE_ENTITY.as_u16())
         }
@@ -11760,7 +11774,12 @@ fn forgejo_error_response(
         }
         err @ (ForgejoError::PullRequestDraftPrefixUnknown
         | ForgejoError::PullRequestDraftTitleEmpty
-        | ForgejoError::BranchProtectionLockoutRisk) => error_response(
+        | ForgejoError::BranchProtectionLockoutRisk
+        | ForgejoError::BranchProtectionIdentityUnknown { .. }
+        | ForgejoError::BranchProtectionIdentityNotWritable { .. }
+        | ForgejoError::BranchProtectionIdentityUnverifiable { .. }
+        | ForgejoError::BranchProtectionProjectionUnverifiable { .. }
+        | ForgejoError::BranchProtectionUnmanagedWhitelistsPresent { .. }) => error_response(
             StatusCode::UNPROCESSABLE_ENTITY,
             request_id,
             &format!("{prefix}: {err}"),
@@ -11822,6 +11841,10 @@ fn branch_protection_audit_details(
         "before": change.get("before").cloned().unwrap_or(serde_json::Value::Null),
         "after": change.get("after").cloned().unwrap_or(serde_json::Value::Null),
         "changes": change.get("changes").cloned().unwrap_or(serde_json::Value::Null),
+        "projection_gap_identities": change
+            .get("projection_gap_identities")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null),
         "approval_id": body.approval_id,
     }))
 }
@@ -13896,6 +13919,26 @@ mod tests {
         })
     }
 
+    fn default_branch_protection_permissions() -> std::collections::HashMap<String, String> {
+        let mut permissions = std::collections::HashMap::new();
+        for login in ["sa1", "sa2", "sa3", "sa4", "sa5", "sa6", "sa7"] {
+            permissions.insert(login.to_string(), "write".to_string());
+        }
+        permissions.insert("punch-ceo-agent".to_string(), "admin".to_string());
+        permissions.insert("kentthoresen".to_string(), "admin".to_string());
+        permissions
+    }
+
+    fn default_branch_protection_readers() -> std::collections::HashSet<String> {
+        default_branch_protection_permissions()
+            .into_keys()
+            .collect::<std::collections::HashSet<_>>()
+    }
+
+    fn default_branch_protection_writers() -> std::collections::HashSet<String> {
+        default_branch_protection_readers()
+    }
+
     struct BranchProtectionMock {
         address: std::net::SocketAddr,
         stop: Arc<AtomicBool>,
@@ -13905,15 +13948,35 @@ mod tests {
 
     impl BranchProtectionMock {
         fn spawn(current: serde_json::Value) -> Self {
+            Self::spawn_with_contract(
+                current,
+                default_branch_protection_permissions(),
+                default_branch_protection_readers(),
+                default_branch_protection_writers(),
+            )
+        }
+
+        fn spawn_with_contract(
+            current: serde_json::Value,
+            permissions: std::collections::HashMap<String, String>,
+            projected_readers: std::collections::HashSet<String>,
+            writers: std::collections::HashSet<String>,
+        ) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             listener.set_nonblocking(true).unwrap();
             let address = listener.local_addr().unwrap();
             let stop = Arc::new(AtomicBool::new(false));
             let current = Arc::new(Mutex::new(Some(current)));
             let requests = Arc::new(Mutex::new(Vec::new()));
+            let permissions = Arc::new(Mutex::new(permissions));
+            let projected_readers = Arc::new(Mutex::new(projected_readers));
+            let writers = Arc::new(Mutex::new(writers));
             let thread_stop = Arc::clone(&stop);
             let thread_current = Arc::clone(&current);
             let thread_requests = Arc::clone(&requests);
+            let thread_permissions = Arc::clone(&permissions);
+            let thread_readers = Arc::clone(&projected_readers);
+            let thread_writers = Arc::clone(&writers);
             std::thread::spawn(move || {
                 while !thread_stop.load(Ordering::Relaxed) {
                     match listener.accept() {
@@ -13922,6 +13985,9 @@ mod tests {
                                 &mut stream,
                                 &thread_current,
                                 &thread_requests,
+                                &thread_permissions,
+                                &thread_readers,
+                                &thread_writers,
                             );
                         }
                         Err(err) if err.kind() == ErrorKind::WouldBlock => {
@@ -13948,8 +14014,15 @@ mod tests {
             .unwrap()
         }
 
+        /// Requests excluding the governed whitelist preflight reads.
         fn requests(&self) -> Vec<String> {
-            self.requests.lock().unwrap().clone()
+            self.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|line| !line.contains("/collaborators/") && !line.contains("/assignees"))
+                .cloned()
+                .collect()
         }
 
         fn current(&self) -> serde_json::Value {
@@ -13964,10 +14037,71 @@ mod tests {
         }
     }
 
+    fn project_branch_protection_whitelists(
+        rule: &mut serde_json::Value,
+        projected_readers: &std::collections::HashSet<String>,
+    ) {
+        for field in ["push_whitelist_usernames", "merge_whitelist_usernames"] {
+            let projected = rule[field]
+                .as_array()
+                .map(|values| {
+                    values
+                        .iter()
+                        .filter(|value| {
+                            value
+                                .as_str()
+                                .is_some_and(|login| projected_readers.contains(login))
+                        })
+                        .cloned()
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            rule[field] = serde_json::Value::Array(projected);
+        }
+    }
+
+    fn filter_branch_protection_whitelists_by_write_access(
+        rule: &mut serde_json::Value,
+        permissions: &std::collections::HashMap<String, String>,
+    ) {
+        for field in ["push_whitelist_usernames", "merge_whitelist_usernames"] {
+            let filtered = rule[field]
+                .as_array()
+                .map(|values| {
+                    values
+                        .iter()
+                        .filter(|value| {
+                            value.as_str().is_some_and(|login| {
+                                matches!(
+                                    permissions.get(login).map(String::as_str),
+                                    Some("write" | "admin" | "owner")
+                                )
+                            })
+                        })
+                        .cloned()
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            rule[field] = serde_json::Value::Array(filtered);
+        }
+    }
+
+    fn branch_protection_login(path: &str) -> Option<(&str, bool)> {
+        let rest = path.split("/collaborators/").nth(1)?;
+        let login = rest.split('/').next().unwrap_or_default();
+        if login.is_empty() {
+            return None;
+        }
+        Some((login, rest.ends_with("/permission")))
+    }
+
     fn handle_branch_protection_mock(
         stream: &mut std::net::TcpStream,
         current: &Mutex<Option<serde_json::Value>>,
         requests: &Mutex<Vec<String>>,
+        permissions: &Mutex<std::collections::HashMap<String, String>>,
+        projected_readers: &Mutex<std::collections::HashSet<String>>,
+        writers: &Mutex<std::collections::HashSet<String>>,
     ) -> std::io::Result<()> {
         stream.set_nonblocking(false)?;
         stream.set_read_timeout(Some(Duration::from_secs(2)))?;
@@ -14001,9 +14135,47 @@ mod tests {
             .unwrap_or_default();
         let rule = "/api/v1/repos/Rawholding/Punch/branch_protections/main";
         let collection = "/api/v1/repos/Rawholding/Punch/branch_protections";
+        if method == "GET" && path.ends_with("/assignees") {
+            let body = serde_json::Value::Array(
+                writers
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|login| serde_json::json!({"login": login}))
+                    .collect(),
+            );
+            return write_branch_protection_mock_response(stream, "200 OK", &body);
+        }
+        if let Some((login, is_permission)) = branch_protection_login(path) {
+            let permission = permissions.lock().unwrap().get(login).cloned();
+            let (status, body) = match permission {
+                None => (
+                    if is_permission {
+                        "404 Not Found"
+                    } else {
+                        "422 Unprocessable Entity"
+                    },
+                    serde_json::json!({"message": "user does not exist"}),
+                ),
+                Some(permission) => (
+                    "200 OK",
+                    serde_json::json!({
+                        "permission": permission,
+                        "user": {"login": login}
+                    }),
+                ),
+            };
+            return write_branch_protection_mock_response(stream, status, &body);
+        }
         let (status, body) = if method == "GET" && path == rule {
             match current.lock().unwrap().clone() {
-                Some(value) => ("200 OK", value),
+                Some(mut value) => {
+                    project_branch_protection_whitelists(
+                        &mut value,
+                        &projected_readers.lock().unwrap(),
+                    );
+                    ("200 OK", value)
+                }
                 None => ("404 Not Found", serde_json::json!({"message": "not found"})),
             }
         } else if method == "PATCH" && path == rule {
@@ -14015,10 +14187,21 @@ mod tests {
                     merged.insert(key.clone(), value.clone());
                 }
             }
+            filter_branch_protection_whitelists_by_write_access(
+                &mut merged,
+                &permissions.lock().unwrap(),
+            );
             *guard = Some(merged.clone());
             ("200 OK", merged)
         } else if method == "POST" && path == collection {
-            let created: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+            let mut created: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+            if let Some(object) = created.as_object_mut() {
+                object.insert("branch_name".to_string(), serde_json::json!("main"));
+            }
+            filter_branch_protection_whitelists_by_write_access(
+                &mut created,
+                &permissions.lock().unwrap(),
+            );
             *current.lock().unwrap() = Some(created.clone());
             ("201 Created", created)
         } else {
@@ -14027,13 +14210,48 @@ mod tests {
                 serde_json::json!({"message": "unexpected request"}),
             )
         };
+        write_branch_protection_mock_response(stream, status, &body)
+    }
+
+    fn write_branch_protection_mock_response(
+        stream: &mut std::net::TcpStream,
+        status: &str,
+        body: &serde_json::Value,
+    ) -> std::io::Result<()> {
         let body = body.to_string();
-        write!(
-            stream,
-            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        )?;
+        if status.starts_with("204") {
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )?;
+        } else {
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )?;
+        }
         stream.flush()
+    }
+
+    #[test]
+    fn branch_protection_projection_can_hide_a_stored_identity() {
+        // Forgejo 17.0.1 converts stored `WhitelistUserIDs` to names through
+        // `GetRepoReaders` (materialized access rows, including team membership),
+        // while `CanUserPush`
+        // reads the stored ids. A stored owner/team identity can therefore be
+        // absent from the API response while `user_can_push` is true.
+        let stored = serde_json::json!({
+            "push_whitelist_usernames": ["punch-ceo-agent"],
+            "merge_whitelist_usernames": []
+        });
+        let mut projected = stored.clone();
+        project_branch_protection_whitelists(&mut projected, &std::collections::HashSet::new());
+        assert_eq!(projected["push_whitelist_usernames"], serde_json::json!([]));
+        assert_eq!(
+            stored["push_whitelist_usernames"],
+            serde_json::json!(["punch-ceo-agent"])
+        );
     }
 
     async fn call_branch_protection_preview()

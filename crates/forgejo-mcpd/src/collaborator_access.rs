@@ -122,6 +122,37 @@ impl ForgejoClient {
         Ok(value.permission)
     }
 
+    /// Return the effective repository permission for a login.
+    pub(crate) async fn repo_user_permission(
+        &self,
+        token: &str,
+        owner: &str,
+        repo: &str,
+        username: &str,
+    ) -> Result<String, ForgejoError> {
+        let url = format!(
+            "{}/api/v1/repos/{}/{}/collaborators/{}/permission",
+            self.base_url,
+            owner,
+            repo,
+            super::percent_encode_path_segment(username)
+        );
+        let value = self
+            .collaborator_get::<PermissionReadback>(token, url)
+            .await?;
+        if !value
+            .user
+            .login
+            .as_deref()
+            .is_some_and(|login| login.eq_ignore_ascii_case(username))
+        {
+            return Err(invalid(
+                "repository permission user does not match requested username",
+            ));
+        }
+        Ok(value.permission)
+    }
+
     /// Grant one existing user read or write access without reducing observed stronger access.
     /// A failed mutation/readback is not replayed; external administrators must coordinate writes.
     pub async fn grant_repository_collaborator_access(
