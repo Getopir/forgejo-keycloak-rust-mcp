@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+use crate::close_keyword::IssueFacts;
 use crate::hex::lower_hex;
 use base64::Engine as _;
 use reqwest::StatusCode;
@@ -2313,6 +2314,8 @@ pub enum ForgejoError {
     ResponseTooLarge { limit: usize },
     #[error("cursor must be a positive page number")]
     InvalidCursor,
+    #[error("issue #{number} state is unreadable; refusing the close-keyword decision")]
+    IssueStateUnreadable { number: u64 },
     #[error("issue comment body is required")]
     MissingCommentBody,
     #[error("pull request review body is required")]
@@ -3518,6 +3521,50 @@ impl ForgejoClient {
             ),
             status,
         ))
+    }
+
+    /// Read one issue or pull request's state for the close-keyword decision.
+    ///
+    /// A `404` is an absent issue: merging the pull request cannot close it, so the
+    /// caller needs no marker. A state that is neither `open` nor `closed` is refused
+    /// rather than guessed, because that decision would silently accept an unmarked
+    /// open issue or refuse a closed one.
+    ///
+    /// # Arguments
+    ///
+    /// * `token` - The mapped Forgejo token.
+    /// * `target` - The repository the number belongs to.
+    /// * `number` - The issue or pull-request index.
+    ///
+    /// # Returns
+    ///
+    /// The facts when the issue exists, or `None` when Forgejo reports no such issue.
+    pub async fn get_issue_facts(
+        &self,
+        token: &str,
+        target: &RepositoryTarget,
+        number: u64,
+    ) -> Result<Option<IssueFacts>, ForgejoError> {
+        let url = format!(
+            "{}/api/v1/repos/{}/{}/issues/{}",
+            self.base_url, target.owner, target.repo, number
+        );
+        let issue = match self.get_json::<ForgejoIssue>(token, url, &[]).await {
+            Ok((issue, _)) => issue,
+            Err(ForgejoError::Api { status, .. }) if status == StatusCode::NOT_FOUND => {
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
+        };
+        let open = match issue.state.as_deref() {
+            Some("open") => true,
+            Some("closed") => false,
+            _ => return Err(ForgejoError::IssueStateUnreadable { number }),
+        };
+        Ok(Some(IssueFacts {
+            open,
+            is_pull_request: issue.pull_request.is_some(),
+        }))
     }
 
     /// List one bounded page of repository milestones.
@@ -9969,6 +10016,70 @@ mod tests {
         (address, server)
     }
 
+    #[tokio::test]
+    async fn get_issue_facts_maps_open_closed_pull_request_and_absent() {
+        let (address, server) = spawn_json_sequence(vec![
+            (
+                "200 OK",
+                r#"{"number":1587,"title":"register","state":"open"}"#.to_string(),
+            ),
+            (
+                "200 OK",
+                r#"{"number":1587,"title":"register","state":"closed"}"#.to_string(),
+            ),
+            (
+                "200 OK",
+                r#"{"number":1707,"title":"fix","state":"open","pull_request":{"merged":false}}"#
+                    .to_string(),
+            ),
+            ("404 Not Found", r#"{"message":"not found"}"#.to_string()),
+        ]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let target = RepositoryTarget {
+            owner: "Rawholding".to_string(),
+            repo: "Punch".to_string(),
+        };
+
+        let open = client
+            .get_issue_facts("token", &target, 1587)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(open.open);
+        assert!(!open.is_pull_request);
+        let closed = client
+            .get_issue_facts("token", &target, 1587)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!closed.open);
+        let pull_request = client
+            .get_issue_facts("token", &target, 1707)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(pull_request.open);
+        assert!(pull_request.is_pull_request);
+        assert_eq!(
+            client
+                .get_issue_facts("token", &target, 9999)
+                .await
+                .unwrap(),
+            None
+        );
+
+        let requests = server.join().unwrap();
+        assert!(
+            requests[0].starts_with("GET /api/v1/repos/Rawholding/Punch/issues/1587 "),
+            "{requests:?}"
+        );
+    }
+
     #[test]
     fn webhook_targets_distinguish_repository_organization_and_unknown_kinds() {
         assert_eq!(
@@ -10070,6 +10181,22 @@ mod tests {
         })
     }
 
+    /// Markers that must never survive the redacted summary, shared by the
+    /// list and get regressions so both sides assert the same closed shape.
+    fn webhook_redaction_markers() -> [&'static str; 9] {
+        [
+            "hook-secret-value",
+            "top-level-secret-header",
+            "config-secret-header",
+            "metadata-secret-value",
+            "unknown-config-value",
+            "unknown-top-level-value",
+            "authorization_header",
+            "metadata",
+            "\"config\"",
+        ]
+    }
+
     #[tokio::test]
     async fn webhook_list_returns_only_the_closed_allowlist() {
         let body = serde_json::json!([
@@ -10113,17 +10240,7 @@ mod tests {
         );
 
         let serialized = serde_json::to_string(&page).unwrap();
-        for forbidden in [
-            "hook-secret-value",
-            "top-level-secret-header",
-            "config-secret-header",
-            "metadata-secret-value",
-            "unknown-config-value",
-            "unknown-top-level-value",
-            "authorization_header",
-            "metadata",
-            "\"config\"",
-        ] {
+        for forbidden in webhook_redaction_markers() {
             assert!(
                 !serialized.contains(forbidden),
                 "{forbidden:?} leaked into {serialized}"
@@ -10149,11 +10266,22 @@ mod tests {
             "forgejo://organization-webhook/Rawholding/23"
         );
         assert_eq!(hook.id, 23);
-        assert!(
-            !serde_json::to_string(&hook)
-                .unwrap()
-                .contains("hook-secret")
+        assert_eq!(hook.r#type, "forgejo");
+        assert_eq!(
+            hook.url.as_deref(),
+            Some("https://hooks.example.net/forgejo")
         );
+        assert_eq!(hook.content_type.as_deref(), Some("json"));
+        assert_eq!(hook.events, vec!["push".to_string()]);
+        assert!(hook.active);
+        assert_eq!(hook.branch_filter.as_deref(), Some("main"));
+        let serialized = serde_json::to_string(&hook).unwrap();
+        for forbidden in webhook_redaction_markers() {
+            assert!(
+                !serialized.contains(forbidden),
+                "{forbidden:?} leaked into {serialized}"
+            );
+        }
         assert_eq!(
             server.join().unwrap(),
             vec!["GET /api/v1/orgs/Rawholding/hooks/23 HTTP/1.1\r\n"]
