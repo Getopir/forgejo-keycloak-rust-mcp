@@ -4,7 +4,7 @@ use crate::hex::lower_hex;
 use base64::Engine as _;
 use reqwest::StatusCode;
 use semver::Version;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeSet;
 use std::time::Duration;
 
@@ -525,6 +525,16 @@ pub struct NumberedTarget {
     pub number: u64,
 }
 
+/// One repository milestone, addressed by its Forgejo milestone id.
+///
+/// The accepted spellings always carry the `milestone/` marker so a milestone
+/// id can never be parsed as an issue number or a pull-request index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MilestoneTarget {
+    pub repository: RepositoryTarget,
+    pub id: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PageRequest {
     pub page: u32,
@@ -703,6 +713,10 @@ struct ForgejoIssue {
     pull_request: Option<serde_json::Value>,
     #[serde(default)]
     assignees: Option<Vec<ForgejoUser>>,
+    #[serde(default)]
+    labels: Option<Vec<ForgejoIssueLabel>>,
+    #[serde(default)]
+    milestone: Option<ForgejoMilestone>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -717,6 +731,160 @@ pub struct IssueSummary {
     pub updated_at: Option<String>,
     pub assignees: Vec<String>,
     pub is_pull_request: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MilestoneSummary {
+    pub resource_uri: String,
+    pub id: i64,
+    pub title: String,
+    pub description: Option<String>,
+    pub state: Option<String>,
+    pub open_issues: u64,
+    pub closed_issues: u64,
+    pub due_on: Option<String>,
+    pub created_at: Option<String>,
+    pub updated_at: Option<String>,
+    pub closed_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ForgejoMilestone {
+    id: i64,
+    title: String,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    state: Option<String>,
+    open_issues: u64,
+    closed_issues: u64,
+    #[serde(default)]
+    due_on: Option<String>,
+    #[serde(default)]
+    created_at: Option<String>,
+    #[serde(default)]
+    updated_at: Option<String>,
+    #[serde(default)]
+    closed_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ForgejoIssueLabel {
+    #[serde(default)]
+    name: Option<String>,
+}
+
+/// The bounded issue fields a milestone-only edit must leave untouched.
+///
+/// Every value is read from Forgejo before and after the PATCH so a milestone
+/// link change cannot silently close, retitle, relabel, or reassign the issue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct IssueMilestoneSnapshot {
+    pub resource_uri: String,
+    pub number: u64,
+    pub title: String,
+    pub state: Option<String>,
+    pub assignees: Vec<String>,
+    pub labels: Vec<String>,
+    pub milestone: Option<MilestoneReference>,
+    pub is_pull_request: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MilestoneReference {
+    pub id: i64,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CreateMilestoneResult {
+    pub resource_uri: String,
+    pub milestone: MilestoneSummary,
+    pub readback_verified: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateMilestoneOptions {
+    pub title: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub due_on: Option<String>,
+}
+
+/// A milestone edit carries only the supplied fields.
+///
+/// `due_on` keeps the raw JSON value so an explicit `null` is distinguishable
+/// from an absent field. Forgejo 17.0.1 ignores a null/zero deadline instead of
+/// clearing it, so the gateway answers `unsupported` instead of silently
+/// succeeding. `clear_due_on` makes that unsupported intent explicit as well.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateMilestoneOptions {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_present_json_value")]
+    pub due_on: Option<serde_json::Value>,
+    #[serde(default)]
+    pub clear_due_on: Option<bool>,
+    #[serde(default)]
+    pub expected_updated_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UpdateMilestoneResult {
+    pub resource_uri: String,
+    pub before: MilestoneSummary,
+    pub milestone: MilestoneSummary,
+    pub changed_fields: Vec<&'static str>,
+    pub concurrency: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteMilestoneOptions {
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// Exactly one of a positive milestone id or `clear_milestone: true`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateIssueMilestoneOptions {
+    #[serde(default)]
+    pub milestone: Option<u64>,
+    #[serde(default)]
+    pub clear_milestone: Option<bool>,
+}
+
+impl UpdateIssueMilestoneOptions {
+    /// `Some(Some(id))` sets a milestone, `Some(None)` clears it.
+    pub fn requested_milestone(&self) -> Result<Option<Option<u64>>, ForgejoError> {
+        match (self.milestone, self.clear_milestone) {
+            (Some(id), None) if id > 0 => Ok(Some(Some(id))),
+            (None, Some(true)) => Ok(Some(None)),
+            _ => Err(ForgejoError::InvalidIssueMilestoneOptions),
+        }
+    }
+
+    pub fn clears_milestone(&self) -> bool {
+        self.clear_milestone == Some(true) && self.milestone.is_none()
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UpdateIssueMilestoneResult {
+    pub resource_uri: String,
+    pub before: IssueMilestoneSnapshot,
+    pub issue: IssueMilestoneSnapshot,
+    pub changed: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -2109,6 +2277,77 @@ pub enum ForgejoError {
         expected: Vec<String>,
         actual: Vec<String>,
     },
+    #[error(
+        "milestone target must be owner/repository@milestone/<id> or forgejo://milestone/owner/repository/<id>; the id is a positive Forgejo milestone id, not an issue number"
+    )]
+    InvalidMilestoneTarget,
+    #[error("milestone options body must be a JSON object with only supported fields")]
+    InvalidMilestoneOptions,
+    #[error(
+        "milestone title is required, must not be whitespace, and must be at most 255 characters"
+    )]
+    InvalidMilestoneTitle,
+    #[error("milestone description must be at most 65536 bytes")]
+    MilestoneDescriptionTooLarge,
+    #[error("milestone state must be open or closed")]
+    InvalidMilestoneState,
+    #[error(
+        "milestone due_on must be an RFC3339 timestamp with a timezone, or null to request a clear"
+    )]
+    InvalidMilestoneDueOn,
+    #[error(
+        "milestone update must contain at least one supported field: title, description, state, due_on, or clear_due_on"
+    )]
+    EmptyMilestoneUpdate,
+    #[error(
+        "Forgejo 17.0.1 cannot clear a milestone deadline: PATCH ignores a null or zero due_on. This gateway refuses the request with `unsupported` instead of silently keeping the old deadline"
+    )]
+    MilestoneDeadlineClearUnsupported,
+    #[error(
+        "milestone {requested} was not found; Forgejo answered with a different milestone id {actual} (name fallback is not accepted)"
+    )]
+    MilestoneIdMismatch { requested: u64, actual: i64 },
+    #[error(
+        "milestone precondition failed: expected updated_at {expected}, observed {actual}; nothing was written"
+    )]
+    MilestoneStaleUpdate { expected: String, actual: String },
+    #[error(
+        "milestone readback mismatch after PATCH: field {field} expected {expected:?}, got {actual:?}"
+    )]
+    MilestoneReadbackMismatch {
+        field: &'static str,
+        expected: serde_json::Value,
+        actual: serde_json::Value,
+    },
+    #[error(
+        "milestone {in_use} linked issue(s) remain attached; pass force=true with an exact-payload approval to delete it and detach them, or detach the issues first"
+    )]
+    MilestoneInUse { in_use: u64 },
+    #[error(
+        "Forgejo accepted the milestone delete but the milestone still reads back; the delete outcome is unconfirmed and requires manual verification"
+    )]
+    MilestoneDeleteUnconfirmed,
+    #[error(
+        "Forgejo accepted the milestone create but returned no usable milestone id; the milestone may exist and requires manual verification"
+    )]
+    MilestoneCreateUnconfirmed,
+    #[error(
+        "issue milestone options must contain exactly one of a positive `milestone` id or `clear_milestone: true`"
+    )]
+    InvalidIssueMilestoneOptions,
+    #[error("issue milestone readback mismatch: expected {expected:?}, got {actual:?}")]
+    IssueMilestoneMismatch {
+        expected: Option<u64>,
+        actual: Option<u64>,
+    },
+    #[error(
+        "issue milestone edit changed an unrelated issue field: {field} before {before:?}, after {after:?}; the issue requires manual verification"
+    )]
+    IssueMilestoneSideEffect {
+        field: &'static str,
+        before: serde_json::Value,
+        after: serde_json::Value,
+    },
     #[error("wiki page options body must be JSON when supplied")]
     InvalidWikiPageOptions,
     #[error("wiki page title is required")]
@@ -2315,6 +2554,11 @@ impl ForgejoClient {
     pub const MAX_BRANCH_OUTPUT_BYTES: usize = 320 * 1024;
     pub const MAX_FILE_RESPONSE_BYTES: usize = 1536 * 1024;
     pub const MAX_ASSIGNEE_RESPONSE_BYTES: usize = 256 * 1024;
+    /// Largest upstream milestone document accepted for a create, edit, or
+    /// single readback. List reads use the same whole-document bound.
+    pub const MAX_MILESTONE_RESPONSE_BYTES: usize = 512 * 1024;
+    pub const MAX_MILESTONE_DESCRIPTION_BYTES: usize = 64 * 1024;
+    pub const MAX_MILESTONE_TITLE_CHARS: usize = 255;
     /// Largest upstream webhook list/get document accepted. A hook document
     /// is secret-bearing, so it is parsed whole and immediately reduced to the
     /// allowlist instead of being streamed to a caller.
@@ -3635,6 +3879,351 @@ impl ForgejoClient {
             .map_err(|err| ForgejoError::Request(err.to_string()))?;
         Ok((
             IssueCommentSummary::from_comment(comment, target),
+            status.as_u16(),
+        ))
+    }
+
+    /// Create one repository milestone and verify the returned document.
+    ///
+    /// Forgejo has no create idempotency key. The gateway issues exactly one
+    /// POST and never replays it; a transport failure is reported to the
+    /// caller as an uncertain outcome instead of an invented success or a
+    /// second attempt.
+    pub async fn create_milestone(
+        &self,
+        token: &str,
+        target: &RepositoryTarget,
+        options: &CreateMilestoneOptions,
+    ) -> Result<(CreateMilestoneResult, u16), ForgejoError> {
+        options.validate()?;
+        let requested_state = options.normalized_state()?;
+        let url = format!(
+            "{}/api/v1/repos/{}/{}/milestones",
+            self.base_url, target.owner, target.repo
+        );
+        let response = self
+            .http
+            .post(url)
+            .header(reqwest::header::AUTHORIZATION, format!("token {token}"))
+            .json(&options.to_forgejo_payload())
+            .send()
+            .await
+            .map_err(|err| ForgejoError::Request(err.to_string()))?;
+        let status = response.status();
+        let body = read_bounded_body(response, Self::MAX_MILESTONE_RESPONSE_BYTES).await?;
+        if !status.is_success() {
+            return Err(ForgejoError::Api {
+                status,
+                body: bounded_utf8(&body, 4096),
+            });
+        }
+        let milestone = serde_json::from_slice::<ForgejoMilestone>(&body)
+            .map_err(|err| ForgejoError::Request(err.to_string()))?;
+        if milestone.id <= 0 {
+            return Err(ForgejoError::MilestoneCreateUnconfirmed);
+        }
+        let summary = MilestoneSummary::from_forgejo(milestone, target);
+        if summary.title != options.title.trim()
+            || summary.state.as_deref() != Some(requested_state)
+        {
+            return Err(ForgejoError::MilestoneCreateUnconfirmed);
+        }
+        if let Some(description) = &options.description
+            && summary.description.as_deref() != Some(description.as_str())
+        {
+            return Err(ForgejoError::MilestoneCreateUnconfirmed);
+        }
+        if let Some(requested_due_on) = options.normalized_due_on()?
+            && !same_instant(summary.due_on.as_deref(), Some(requested_due_on.as_str()))
+        {
+            return Err(ForgejoError::MilestoneCreateUnconfirmed);
+        }
+        Ok((
+            CreateMilestoneResult {
+                resource_uri: summary.resource_uri.clone(),
+                milestone: summary,
+                readback_verified: true,
+            },
+            status.as_u16(),
+        ))
+    }
+
+    /// Read one milestone by its positive Forgejo milestone id.
+    ///
+    /// Forgejo's `GET /milestones/{id}` first tries the numeric id and then
+    /// falls back to an exact milestone-name lookup. This is documented as an
+    /// id lookup, so a name-fallback result is a rejection rather than a
+    /// different milestone under the requested identity.
+    pub async fn repository_milestone(
+        &self,
+        token: &str,
+        target: &MilestoneTarget,
+    ) -> Result<(MilestoneSummary, u16), ForgejoError> {
+        match self.repository_milestone_optional(token, target).await? {
+            Some(result) => Ok(result),
+            None => Err(ForgejoError::Api {
+                status: reqwest::StatusCode::NOT_FOUND,
+                body: format!("milestone {} was not found", target.id),
+            }),
+        }
+    }
+
+    async fn repository_milestone_optional(
+        &self,
+        token: &str,
+        target: &MilestoneTarget,
+    ) -> Result<Option<(MilestoneSummary, u16)>, ForgejoError> {
+        let url = format!(
+            "{}/api/v1/repos/{}/{}/milestones/{}",
+            self.base_url, target.repository.owner, target.repository.repo, target.id
+        );
+        let response = self
+            .http
+            .get(url)
+            .header(reqwest::header::AUTHORIZATION, format!("token {token}"))
+            .send()
+            .await
+            .map_err(|err| ForgejoError::Request(err.to_string()))?;
+        let status = response.status();
+        let body = read_bounded_body(response, Self::MAX_MILESTONE_RESPONSE_BYTES).await?;
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            return Err(ForgejoError::Api {
+                status,
+                body: bounded_utf8(&body, 4096),
+            });
+        }
+        let milestone = serde_json::from_slice::<ForgejoMilestone>(&body)
+            .map_err(|err| ForgejoError::Request(err.to_string()))?;
+        let actual = u64::try_from(milestone.id).unwrap_or(0);
+        if actual != target.id {
+            return Err(ForgejoError::MilestoneIdMismatch {
+                requested: target.id,
+                actual: milestone.id,
+            });
+        }
+        Ok(Some((
+            MilestoneSummary::from_forgejo(milestone, &target.repository),
+            status.as_u16(),
+        )))
+    }
+
+    /// PATCH only the supplied milestone fields, then verify each one.
+    ///
+    /// A stale precondition is refused before the write. Without a precondition
+    /// the response still carries the preflight `before` snapshot and names the
+    /// last-writer-wins race so a concurrent edit is never silently hidden.
+    pub async fn update_milestone(
+        &self,
+        token: &str,
+        target: &MilestoneTarget,
+        options: &UpdateMilestoneOptions,
+        before: MilestoneSummary,
+    ) -> Result<(UpdateMilestoneResult, u16), ForgejoError> {
+        options.validate()?;
+        if let Some(expected) = options.expected_updated_at.as_deref() {
+            let actual = before.updated_at.as_deref().unwrap_or_default();
+            if expected != actual {
+                return Err(ForgejoError::MilestoneStaleUpdate {
+                    expected: expected.to_string(),
+                    actual: actual.to_string(),
+                });
+            }
+        }
+        let requested_state = options.normalized_state()?;
+        let payload = options.to_forgejo_payload()?;
+        let changed_fields = options.changed_fields(&before);
+        if changed_fields.is_empty() {
+            return Ok((
+                UpdateMilestoneResult {
+                    resource_uri: before.resource_uri.clone(),
+                    before: before.clone(),
+                    milestone: before,
+                    changed_fields,
+                    concurrency: if options.expected_updated_at.is_some() {
+                        "conditional".to_string()
+                    } else {
+                        "last-writer-wins".to_string()
+                    },
+                },
+                200,
+            ));
+        }
+        let url = format!(
+            "{}/api/v1/repos/{}/{}/milestones/{}",
+            self.base_url, target.repository.owner, target.repository.repo, target.id
+        );
+        let response = self
+            .http
+            .patch(url)
+            .header(reqwest::header::AUTHORIZATION, format!("token {token}"))
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|err| ForgejoError::Request(err.to_string()))?;
+        let status = response.status();
+        let body = read_bounded_body(response, Self::MAX_MILESTONE_RESPONSE_BYTES).await?;
+        if !status.is_success() {
+            return Err(ForgejoError::Api {
+                status,
+                body: bounded_utf8(&body, 4096),
+            });
+        }
+        let updated = serde_json::from_slice::<ForgejoMilestone>(&body)
+            .map_err(|err| ForgejoError::Request(err.to_string()))?;
+        // The path resolves by id and then by exact name. A name fallback here
+        // would edit a different milestone, so the returned identity must match
+        // the preflight-verified id.
+        let actual = u64::try_from(updated.id).unwrap_or(0);
+        if actual != target.id {
+            return Err(ForgejoError::MilestoneIdMismatch {
+                requested: target.id,
+                actual: updated.id,
+            });
+        }
+        let updated = MilestoneSummary::from_forgejo(updated, &target.repository);
+        options.verify_readback(&updated, requested_state)?;
+        Ok((
+            UpdateMilestoneResult {
+                resource_uri: updated.resource_uri.clone(),
+                before,
+                milestone: updated,
+                changed_fields,
+                concurrency: if options.expected_updated_at.is_some() {
+                    "conditional".to_string()
+                } else {
+                    "last-writer-wins".to_string()
+                },
+            },
+            status.as_u16(),
+        ))
+    }
+
+    /// Delete one milestone and confirm it no longer reads back.
+    pub async fn delete_milestone(
+        &self,
+        token: &str,
+        target: &MilestoneTarget,
+        before: MilestoneSummary,
+    ) -> Result<(u16, MilestoneSummary), ForgejoError> {
+        let url = format!(
+            "{}/api/v1/repos/{}/{}/milestones/{}",
+            self.base_url, target.repository.owner, target.repository.repo, target.id
+        );
+        let response = self
+            .http
+            .delete(url)
+            .header(reqwest::header::AUTHORIZATION, format!("token {token}"))
+            .send()
+            .await
+            .map_err(|err| ForgejoError::Request(err.to_string()))?;
+        let status = response.status();
+        let body = read_bounded_body(response, Self::MAX_MILESTONE_RESPONSE_BYTES).await?;
+        if !status.is_success() && status != reqwest::StatusCode::NOT_FOUND {
+            return Err(ForgejoError::Api {
+                status,
+                body: bounded_utf8(&body, 4096),
+            });
+        }
+        // A name-fallback answer for the requested numeric id proves that the
+        // requested id no longer exists, so it is a successful delete
+        // confirmation rather than a different milestone.
+        match self.repository_milestone_optional(token, target).await {
+            Ok(Some(_)) | Err(_) => return Err(ForgejoError::MilestoneDeleteUnconfirmed),
+            Ok(None) => {}
+        }
+        Ok((status.as_u16(), before))
+    }
+
+    /// Read the exact issue fields a milestone-only edit must preserve.
+    pub async fn issue_milestone_snapshot(
+        &self,
+        token: &str,
+        target: &NumberedTarget,
+    ) -> Result<(IssueMilestoneSnapshot, u16), ForgejoError> {
+        let url = format!(
+            "{}/api/v1/repos/{}/{}/issues/{}",
+            self.base_url, target.repository.owner, target.repository.repo, target.number
+        );
+        let (issue, status) = self
+            .get_json_bounded::<ForgejoIssue>(
+                token,
+                url,
+                &[],
+                ForgejoClient::MAX_STATUS_RESPONSE_BYTES,
+            )
+            .await?;
+        Ok((IssueMilestoneSnapshot::from_issue(issue, target), status))
+    }
+
+    /// Set or clear the milestone on an existing issue with one PATCH that
+    /// carries nothing but the milestone field.
+    pub async fn update_issue_milestone(
+        &self,
+        token: &str,
+        target: &NumberedTarget,
+        milestone: Option<u64>,
+        before: IssueMilestoneSnapshot,
+    ) -> Result<(UpdateIssueMilestoneResult, u16), ForgejoError> {
+        let before_id = before
+            .milestone
+            .as_ref()
+            .and_then(|value| u64::try_from(value.id).ok());
+        if before_id == milestone {
+            return Ok((
+                UpdateIssueMilestoneResult {
+                    resource_uri: before.resource_uri.clone(),
+                    before: before.clone(),
+                    issue: before,
+                    changed: false,
+                },
+                200,
+            ));
+        }
+        let payload = serde_json::json!({ "milestone": milestone.unwrap_or(0) });
+        let url = format!(
+            "{}/api/v1/repos/{}/{}/issues/{}",
+            self.base_url, target.repository.owner, target.repository.repo, target.number
+        );
+        let response = self
+            .http
+            .patch(url)
+            .header(reqwest::header::AUTHORIZATION, format!("token {token}"))
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|err| ForgejoError::Request(err.to_string()))?;
+        let status = response.status();
+        let body = read_bounded_body(response, Self::MAX_STATUS_RESPONSE_BYTES).await?;
+        if !status.is_success() {
+            return Err(ForgejoError::Api {
+                status,
+                body: bounded_utf8(&body, 4096),
+            });
+        }
+        let issue = serde_json::from_slice::<ForgejoIssue>(&body)
+            .map_err(|err| ForgejoError::Request(err.to_string()))?;
+        let after = IssueMilestoneSnapshot::from_issue(issue, target);
+        let actual = after
+            .milestone
+            .as_ref()
+            .and_then(|value| u64::try_from(value.id).ok());
+        if actual != milestone {
+            return Err(ForgejoError::IssueMilestoneMismatch {
+                expected: milestone,
+                actual,
+            });
+        }
+        after.verify_unrelated_fields_unchanged(&before)?;
+        Ok((
+            UpdateIssueMilestoneResult {
+                resource_uri: after.resource_uri.clone(),
+                before,
+                issue: after,
+                changed: true,
+            },
             status.as_u16(),
         ))
     }
@@ -7090,6 +7679,372 @@ impl NumberedTarget {
     }
 }
 
+impl MilestoneTarget {
+    pub fn parse(value: &str) -> Result<Self, ForgejoError> {
+        let value = value.trim();
+        if let Some(rest) = value.strip_prefix("forgejo://milestone/") {
+            let mut parts = rest.split('/');
+            let owner = parts.next().unwrap_or_default().trim();
+            let repo = parts.next().unwrap_or_default().trim();
+            let id = parts.next().unwrap_or_default().trim();
+            if owner.is_empty() || repo.is_empty() || id.is_empty() || parts.next().is_some() {
+                return Err(ForgejoError::InvalidMilestoneTarget);
+            }
+            return Ok(Self {
+                repository: RepositoryTarget::parse(&format!("{owner}/{repo}"))?,
+                id: parse_positive_milestone_id(id)?,
+            });
+        }
+        let Some((repository, milestone)) = value.rsplit_once('@') else {
+            return Err(ForgejoError::InvalidMilestoneTarget);
+        };
+        let Some(id) = milestone.strip_prefix("milestone/") else {
+            return Err(ForgejoError::InvalidMilestoneTarget);
+        };
+        Ok(Self {
+            repository: RepositoryTarget::parse(repository)?,
+            id: parse_positive_milestone_id(id)?,
+        })
+    }
+
+    pub fn resource_uri(&self) -> String {
+        format!(
+            "forgejo://milestone/{}/{}/{}",
+            self.repository.owner, self.repository.repo, self.id
+        )
+    }
+}
+
+impl MilestoneSummary {
+    fn from_forgejo(value: ForgejoMilestone, repository: &RepositoryTarget) -> Self {
+        let resource_uri = format!(
+            "forgejo://milestone/{}/{}/{}",
+            repository.owner, repository.repo, value.id
+        );
+        Self {
+            resource_uri,
+            id: value.id,
+            title: value.title,
+            description: value.description,
+            state: value.state,
+            open_issues: value.open_issues,
+            closed_issues: value.closed_issues,
+            due_on: value.due_on,
+            created_at: value.created_at,
+            updated_at: value.updated_at,
+            closed_at: value.closed_at,
+        }
+    }
+
+    pub fn in_use(&self) -> u64 {
+        self.open_issues.saturating_add(self.closed_issues)
+    }
+}
+
+impl CreateMilestoneOptions {
+    pub fn from_body(body: Option<&str>) -> Result<Self, ForgejoError> {
+        let Some(body) = body.map(str::trim).filter(|body| !body.is_empty()) else {
+            return Err(ForgejoError::InvalidMilestoneOptions);
+        };
+        let options: Self =
+            serde_json::from_str(body).map_err(|_| ForgejoError::InvalidMilestoneOptions)?;
+        options.validate()?;
+        Ok(options)
+    }
+
+    fn validate(&self) -> Result<(), ForgejoError> {
+        validate_milestone_title(&self.title)?;
+        if let Some(description) = &self.description
+            && description.len() > ForgejoClient::MAX_MILESTONE_DESCRIPTION_BYTES
+        {
+            return Err(ForgejoError::MilestoneDescriptionTooLarge);
+        }
+        self.normalized_state()?;
+        self.normalized_due_on()?;
+        Ok(())
+    }
+
+    fn normalized_state(&self) -> Result<&'static str, ForgejoError> {
+        normalize_milestone_state(self.state.as_deref())
+    }
+
+    fn normalized_due_on(&self) -> Result<Option<String>, ForgejoError> {
+        match self.due_on.as_deref() {
+            None => Ok(None),
+            Some(value) if value.trim().is_empty() => Err(ForgejoError::InvalidMilestoneDueOn),
+            Some(value) => {
+                let value = value.trim();
+                if parse_rfc3339_epoch(value).is_none() {
+                    return Err(ForgejoError::InvalidMilestoneDueOn);
+                }
+                Ok(Some(value.to_string()))
+            }
+        }
+    }
+
+    fn to_forgejo_payload(&self) -> serde_json::Value {
+        let mut value = serde_json::json!({ "title": self.title.trim() });
+        if let Some(description) = &self.description {
+            value["description"] = serde_json::json!(description);
+        }
+        if let Some(state) = self.state.as_deref() {
+            value["state"] = serde_json::json!(state.trim().to_ascii_lowercase());
+        }
+        if let Some(due_on) = self.normalized_due_on().ok().flatten() {
+            value["due_on"] = serde_json::json!(due_on);
+        }
+        value
+    }
+}
+
+impl UpdateMilestoneOptions {
+    pub fn from_body(body: Option<&str>) -> Result<Self, ForgejoError> {
+        let Some(body) = body.map(str::trim).filter(|body| !body.is_empty()) else {
+            return Err(ForgejoError::InvalidMilestoneOptions);
+        };
+        let options: Self =
+            serde_json::from_str(body).map_err(|_| ForgejoError::InvalidMilestoneOptions)?;
+        options.validate()?;
+        Ok(options)
+    }
+
+    fn validate(&self) -> Result<(), ForgejoError> {
+        if self.title.is_none()
+            && self.description.is_none()
+            && self.state.is_none()
+            && self.due_on.is_none()
+            && self.clear_due_on.is_none()
+        {
+            return Err(ForgejoError::EmptyMilestoneUpdate);
+        }
+        if self.clear_due_on == Some(true) {
+            return Err(ForgejoError::MilestoneDeadlineClearUnsupported);
+        }
+        if let Some(title) = &self.title {
+            validate_milestone_title(title)?;
+        }
+        if let Some(description) = &self.description
+            && description.len() > ForgejoClient::MAX_MILESTONE_DESCRIPTION_BYTES
+        {
+            return Err(ForgejoError::MilestoneDescriptionTooLarge);
+        }
+        self.normalized_state()?;
+        self.normalized_due_on()?;
+        if let Some(expected) = &self.expected_updated_at
+            && parse_rfc3339_epoch(expected).is_none()
+        {
+            return Err(ForgejoError::InvalidMilestoneDueOn);
+        }
+        Ok(())
+    }
+
+    fn normalized_state(&self) -> Result<Option<&'static str>, ForgejoError> {
+        self.state
+            .as_deref()
+            .map(|state| normalize_milestone_state(Some(state)))
+            .transpose()
+    }
+
+    fn normalized_due_on(&self) -> Result<Option<String>, ForgejoError> {
+        match self.due_on.as_ref() {
+            None => Ok(None),
+            Some(serde_json::Value::Null) => Err(ForgejoError::MilestoneDeadlineClearUnsupported),
+            Some(serde_json::Value::String(value)) if value.trim().is_empty() => {
+                Err(ForgejoError::InvalidMilestoneDueOn)
+            }
+            Some(serde_json::Value::String(value)) => {
+                let value = value.trim();
+                if parse_rfc3339_epoch(value).is_none() {
+                    return Err(ForgejoError::InvalidMilestoneDueOn);
+                }
+                Ok(Some(value.to_string()))
+            }
+            Some(_) => Err(ForgejoError::InvalidMilestoneDueOn),
+        }
+    }
+
+    fn to_forgejo_payload(&self) -> Result<serde_json::Value, ForgejoError> {
+        let mut value = serde_json::Map::new();
+        if let Some(title) = &self.title {
+            value.insert("title".to_string(), serde_json::json!(title.trim()));
+        }
+        if let Some(description) = &self.description {
+            value.insert("description".to_string(), serde_json::json!(description));
+        }
+        if let Some(state) = self.normalized_state()? {
+            value.insert("state".to_string(), serde_json::json!(state));
+        }
+        if let Some(due_on) = self.normalized_due_on()? {
+            value.insert("due_on".to_string(), serde_json::json!(due_on));
+        }
+        Ok(serde_json::Value::Object(value))
+    }
+
+    pub fn changed_fields(&self, before: &MilestoneSummary) -> Vec<&'static str> {
+        let mut fields = Vec::new();
+        if let Some(title) = &self.title
+            && title.trim() != before.title
+        {
+            fields.push("title");
+        }
+        if let Some(description) = &self.description
+            && Some(description) != before.description.as_ref()
+        {
+            fields.push("description");
+        }
+        if let Ok(Some(state)) = self.normalized_state()
+            && before.state.as_deref() != Some(state)
+        {
+            fields.push("state");
+        }
+        if let Ok(Some(due_on)) = self.normalized_due_on()
+            && !same_instant(before.due_on.as_deref(), Some(due_on.as_str()))
+        {
+            fields.push("due_on");
+        }
+        fields
+    }
+
+    fn verify_readback(
+        &self,
+        updated: &MilestoneSummary,
+        requested_state: Option<&'static str>,
+    ) -> Result<(), ForgejoError> {
+        if let Some(title) = &self.title
+            && updated.title != title.trim()
+        {
+            return Err(ForgejoError::MilestoneReadbackMismatch {
+                field: "title",
+                expected: serde_json::json!(title.trim()),
+                actual: serde_json::json!(updated.title),
+            });
+        }
+        if let Some(description) = &self.description
+            && updated.description.as_deref() != Some(description.as_str())
+        {
+            return Err(ForgejoError::MilestoneReadbackMismatch {
+                field: "description",
+                expected: serde_json::json!(description),
+                actual: serde_json::json!(updated.description),
+            });
+        }
+        if let Some(state) = requested_state
+            && updated.state.as_deref() != Some(state)
+        {
+            return Err(ForgejoError::MilestoneReadbackMismatch {
+                field: "state",
+                expected: serde_json::json!(state),
+                actual: serde_json::json!(updated.state),
+            });
+        }
+        if let Some(expected_due_on) = self.normalized_due_on()?
+            && !same_instant(updated.due_on.as_deref(), Some(expected_due_on.as_str()))
+        {
+            return Err(ForgejoError::MilestoneReadbackMismatch {
+                field: "due_on",
+                expected: serde_json::json!(expected_due_on),
+                actual: serde_json::json!(updated.due_on),
+            });
+        }
+        Ok(())
+    }
+}
+
+impl UpdateIssueMilestoneOptions {
+    pub fn from_body(body: Option<&str>) -> Result<Self, ForgejoError> {
+        let Some(body) = body.map(str::trim).filter(|body| !body.is_empty()) else {
+            return Err(ForgejoError::InvalidIssueMilestoneOptions);
+        };
+        let options: Self =
+            serde_json::from_str(body).map_err(|_| ForgejoError::InvalidIssueMilestoneOptions)?;
+        options.requested_milestone()?;
+        Ok(options)
+    }
+}
+
+impl IssueMilestoneSnapshot {
+    fn from_issue(issue: ForgejoIssue, target: &NumberedTarget) -> Self {
+        let mut assignees = issue
+            .assignees
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|user| user.login)
+            .collect::<Vec<_>>();
+        assignees.sort();
+        let mut labels = issue
+            .labels
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|label| label.name)
+            .collect::<Vec<_>>();
+        labels.sort();
+        Self {
+            resource_uri: format!(
+                "forgejo://issue/{}/{}/{}",
+                target.repository.owner, target.repository.repo, target.number
+            ),
+            number: issue.number,
+            title: issue.title,
+            state: issue.state,
+            assignees,
+            labels,
+            milestone: issue.milestone.map(|milestone| MilestoneReference {
+                id: milestone.id,
+                title: milestone.title,
+            }),
+            is_pull_request: issue.pull_request.is_some(),
+        }
+    }
+
+    fn verify_unrelated_fields_unchanged(
+        &self,
+        before: &IssueMilestoneSnapshot,
+    ) -> Result<(), ForgejoError> {
+        if self.title != before.title {
+            return Err(ForgejoError::IssueMilestoneSideEffect {
+                field: "title",
+                before: serde_json::json!(before.title),
+                after: serde_json::json!(self.title),
+            });
+        }
+        if self.state != before.state {
+            return Err(ForgejoError::IssueMilestoneSideEffect {
+                field: "state",
+                before: serde_json::json!(before.state),
+                after: serde_json::json!(self.state),
+            });
+        }
+        let expected_assignees = before.assignees.iter().collect::<BTreeSet<_>>();
+        let actual_assignees = self.assignees.iter().collect::<BTreeSet<_>>();
+        if expected_assignees != actual_assignees {
+            return Err(ForgejoError::IssueMilestoneSideEffect {
+                field: "assignees",
+                before: serde_json::json!(before.assignees),
+                after: serde_json::json!(self.assignees),
+            });
+        }
+        let expected_labels = before.labels.iter().collect::<BTreeSet<_>>();
+        let actual_labels = self.labels.iter().collect::<BTreeSet<_>>();
+        if expected_labels != actual_labels {
+            return Err(ForgejoError::IssueMilestoneSideEffect {
+                field: "labels",
+                before: serde_json::json!(before.labels),
+                after: serde_json::json!(self.labels),
+            });
+        }
+        Ok(())
+    }
+}
+
+impl DeleteMilestoneOptions {
+    pub fn from_body(body: Option<&str>) -> Result<Self, ForgejoError> {
+        let Some(body) = body.map(str::trim).filter(|body| !body.is_empty()) else {
+            return Ok(Self::default());
+        };
+        serde_json::from_str(body).map_err(|_| ForgejoError::InvalidMilestoneOptions)
+    }
+}
+
 impl PageRequest {
     pub fn from_cursor(
         cursor: Option<&str>,
@@ -7684,6 +8639,164 @@ fn parse_positive_page(value: &str) -> Result<u32, ForgejoError> {
         return Err(ForgejoError::InvalidCursor);
     }
     Ok(page)
+}
+
+fn parse_positive_milestone_id(value: &str) -> Result<u64, ForgejoError> {
+    let value = value.trim();
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(ForgejoError::InvalidMilestoneTarget);
+    }
+    let id = value
+        .parse::<u64>()
+        .map_err(|_| ForgejoError::InvalidMilestoneTarget)?;
+    if id == 0 {
+        return Err(ForgejoError::InvalidMilestoneTarget);
+    }
+    Ok(id)
+}
+
+/// Keep an explicit JSON `null` distinct from an absent optional field.
+///
+/// Plain `Option<serde_json::Value>` treats `null` as `None`, which would turn
+/// an explicit deadline-clear request into an ignored field.
+fn deserialize_present_json_value<'de, D>(
+    deserializer: D,
+) -> Result<Option<serde_json::Value>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Some(serde_json::Value::deserialize(deserializer)?))
+}
+
+fn validate_milestone_title(title: &str) -> Result<(), ForgejoError> {
+    let title = title.trim();
+    if title.is_empty()
+        || title.chars().count() > ForgejoClient::MAX_MILESTONE_TITLE_CHARS
+        || title.chars().any(|character| character == '\0')
+    {
+        return Err(ForgejoError::InvalidMilestoneTitle);
+    }
+    Ok(())
+}
+
+fn normalize_milestone_state(state: Option<&str>) -> Result<&'static str, ForgejoError> {
+    let Some(state) = state else {
+        return Ok("open");
+    };
+    match state.trim().to_ascii_lowercase().as_str() {
+        "open" => Ok("open"),
+        "closed" => Ok("closed"),
+        _ => Err(ForgejoError::InvalidMilestoneState),
+    }
+}
+
+/// Compare two RFC3339 timestamps by instant, not by spelling.
+///
+/// Forgejo echoes the stored instant in its own timezone spelling, so a
+/// requested `+01:00` offset and a returned `Z` value can name the same
+/// deadline. Both absent values compare equal.
+pub(crate) fn same_instant(left: Option<&str>, right: Option<&str>) -> bool {
+    match (left, right) {
+        (None, None) => true,
+        (Some(left), Some(right)) => {
+            match (parse_rfc3339_epoch(left), parse_rfc3339_epoch(right)) {
+                (Some(left), Some(right)) => left == right,
+                _ => left.trim() == right.trim(),
+            }
+        }
+        _ => false,
+    }
+}
+
+fn parse_rfc3339_epoch(value: &str) -> Option<i64> {
+    let value = value.trim();
+    let bytes = value.as_bytes();
+    if bytes.len() < 20 {
+        return None;
+    }
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !matches!(bytes[10], b'T' | b't')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+    let year = value.get(0..4)?.parse::<i64>().ok()?;
+    let month = value.get(5..7)?.parse::<u32>().ok()?;
+    let day = value.get(8..10)?.parse::<u32>().ok()?;
+    let hour = value.get(11..13)?.parse::<u32>().ok()?;
+    let minute = value.get(14..16)?.parse::<u32>().ok()?;
+    let second = value.get(17..19)?.parse::<u32>().ok()?;
+    if !(1..=12).contains(&month)
+        || day == 0
+        || day > days_in_month(year, month)
+        || hour > 23
+        || minute > 59
+        || second > 59
+    {
+        return None;
+    }
+    let mut index = 19;
+    if bytes.get(index) == Some(&b'.') {
+        index += 1;
+        let start = index;
+        while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+            index += 1;
+        }
+        if index == start {
+            return None;
+        }
+    }
+    let offset_seconds = match bytes.get(index) {
+        Some(b'Z') | Some(b'z') => {
+            index += 1;
+            0
+        }
+        Some(sign @ (b'+' | b'-')) => {
+            let sign = if *sign == b'-' { -1 } else { 1 };
+            let offset_hour = value.get(index + 1..index + 3)?.parse::<i64>().ok()?;
+            if value.get(index + 3..index + 4)? != ":" {
+                return None;
+            }
+            let offset_minute = value.get(index + 4..index + 6)?.parse::<i64>().ok()?;
+            if offset_hour > 23 || offset_minute > 59 {
+                return None;
+            }
+            index += 6;
+            sign * (offset_hour * 3600 + offset_minute * 60)
+        }
+        _ => return None,
+    };
+    if index != value.len() {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    Some(
+        days * 86_400 + i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second)
+            - offset_seconds,
+    )
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
+/// Days since 1970-01-01 for a proleptic Gregorian date.
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let year = year - if month <= 2 { 1 } else { 0 };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let shifted_month = if month > 2 { month - 3 } else { month + 9 };
+    let day_of_year = (153 * i64::from(shifted_month) + 2) / 5 + i64::from(day) - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
 }
 
 fn percent_encode_path_segment(value: &str) -> String {
@@ -13738,5 +14851,618 @@ mod tests {
         let requests = server.join().unwrap();
         assert_eq!(requests.len(), 1);
         assert!(requests[0].starts_with("GET "));
+    }
+    fn milestone_document(
+        id: i64,
+        title: &str,
+        state: &str,
+        description: &str,
+        due_on: Option<&str>,
+        updated_at: &str,
+    ) -> String {
+        serde_json::json!({
+            "id": id,
+            "title": title,
+            "description": description,
+            "state": state,
+            "open_issues": 0,
+            "closed_issues": 0,
+            "due_on": due_on,
+            "created_at": "2026-11-01T09:00:00Z",
+            "updated_at": updated_at,
+            "closed_at": null,
+        })
+        .to_string()
+    }
+
+    fn milestone_summary(document: &str) -> MilestoneSummary {
+        let repository = RepositoryTarget::parse("rawholding/example").unwrap();
+        MilestoneSummary::from_forgejo(
+            serde_json::from_str::<ForgejoMilestone>(document).unwrap(),
+            &repository,
+        )
+    }
+
+    fn issue_with_milestone(
+        number: u64,
+        milestone: Option<(i64, &str)>,
+        state: &str,
+        title: &str,
+        labels: &[&str],
+        assignees: &[&str],
+    ) -> String {
+        serde_json::json!({
+            "number": number,
+            "title": title,
+            "state": state,
+            "html_url": format!("https://forgejo.example/rawholding/example/issues/{number}"),
+            "comments": 0,
+            "created_at": "2026-11-01T09:00:00Z",
+            "updated_at": "2026-11-10T09:00:00Z",
+            "labels": labels.iter().map(|name| serde_json::json!({"name": name})).collect::<Vec<_>>(),
+            "assignees": assignees.iter().map(|login| serde_json::json!({"login": login})).collect::<Vec<_>>(),
+            "milestone": milestone.map(|(id, title)| serde_json::json!({
+                "id": id,
+                "title": title,
+                "open_issues": 0,
+                "closed_issues": 0,
+            })),
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn milestone_targets_require_a_positive_numeric_marker() {
+        let target = MilestoneTarget::parse("Rawholding/example@milestone/7").unwrap();
+        assert_eq!(target.repository.owner, "Rawholding");
+        assert_eq!(target.repository.repo, "example");
+        assert_eq!(target.id, 7);
+        assert_eq!(
+            target.resource_uri(),
+            "forgejo://milestone/Rawholding/example/7"
+        );
+        assert_eq!(
+            MilestoneTarget::parse("forgejo://milestone/Rawholding/example/7").unwrap(),
+            target
+        );
+        for invalid in [
+            "Rawholding/example#7",
+            "Rawholding/example",
+            "Rawholding/example@7",
+            "Rawholding/example@milestone/0",
+            "Rawholding/example@milestone/+7",
+            "Rawholding/example@milestone/seven",
+            "Rawholding/example@milestone/7/8",
+            "forgejo://milestone/Rawholding/example",
+            "forgejo://milestone//example/7",
+        ] {
+            assert!(
+                MilestoneTarget::parse(invalid).is_err(),
+                "{invalid} must not parse as a milestone target"
+            );
+        }
+    }
+
+    #[test]
+    fn create_milestone_options_default_open_and_validate_bounds() {
+        let options = CreateMilestoneOptions::from_body(Some(
+            r#"{"title":"  Ship  ","description":"notes","due_on":"2027-01-15T00:00:00+01:00"}"#,
+        ))
+        .unwrap();
+        let payload = options.to_forgejo_payload();
+        assert_eq!(payload["title"], "Ship");
+        assert_eq!(payload["description"], "notes");
+        assert_eq!(payload["due_on"], "2027-01-15T00:00:00+01:00");
+        assert!(payload.get("state").is_none());
+
+        assert!(CreateMilestoneOptions::from_body(Some(r#"{"title":"   "}"#)).is_err());
+        assert!(CreateMilestoneOptions::from_body(Some(r#"{"title":"x","state":"all"}"#)).is_err());
+        assert!(
+            CreateMilestoneOptions::from_body(Some(r#"{"title":"x","due_on":"2027-01-15"}"#))
+                .is_err()
+        );
+        assert!(CreateMilestoneOptions::from_body(Some(r#"{"title":"x","extra":1}"#)).is_err());
+        assert!(CreateMilestoneOptions::from_body(None).is_err());
+    }
+
+    #[test]
+    fn update_milestone_options_send_only_supplied_fields_and_refuse_deadline_clear() {
+        let options = UpdateMilestoneOptions::from_body(Some(r#"{"state":"closed"}"#)).unwrap();
+        assert_eq!(
+            options.to_forgejo_payload().unwrap(),
+            serde_json::json!({"state":"closed"})
+        );
+        assert!(UpdateMilestoneOptions::from_body(Some("{}")).is_err());
+        assert!(UpdateMilestoneOptions::from_body(Some(r#"{"title":"  "}"#)).is_err());
+        assert!(matches!(
+            UpdateMilestoneOptions::from_body(Some(r#"{"due_on":null}"#)),
+            Err(ForgejoError::MilestoneDeadlineClearUnsupported)
+        ));
+        assert!(matches!(
+            UpdateMilestoneOptions::from_body(Some(r#"{"clear_due_on":true}"#)),
+            Err(ForgejoError::MilestoneDeadlineClearUnsupported)
+        ));
+        assert!(
+            UpdateMilestoneOptions::from_body(Some(r#"{"due_on":"0001-01-01T00:00:00Z"}"#)).is_ok(),
+            "a zero timestamp is a valid RFC3339 value; Forgejo treats it as a no-op"
+        );
+        assert!(
+            UpdateMilestoneOptions::from_body(Some(
+                r#"{"title":"New","expected_updated_at":"2026-11-10T09:00:00Z"}"#
+            ))
+            .is_ok()
+        );
+        assert!(UpdateMilestoneOptions::from_body(Some(r#"{"unknown":1}"#)).is_err());
+    }
+
+    #[tokio::test]
+    async fn create_milestone_posts_once_and_verifies_the_returned_document() {
+        let (address, server) = spawn_body_capture_server(vec![(
+            "201 Created",
+            milestone_document(
+                12,
+                "Ship",
+                "open",
+                "notes",
+                Some("2027-01-15T00:00:00Z"),
+                "2026-11-27T10:00:00Z",
+            ),
+        )]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let target = RepositoryTarget::parse("rawholding/example").unwrap();
+        let options = CreateMilestoneOptions::from_body(Some(
+            r#"{"title":"Ship","description":"notes","due_on":"2027-01-15T01:00:00+01:00"}"#,
+        ))
+        .unwrap();
+        let (created, status) = client
+            .create_milestone("token", &target, &options)
+            .await
+            .unwrap();
+        assert_eq!(status, 201);
+        assert!(created.readback_verified);
+        assert_eq!(created.milestone.id, 12);
+        assert_eq!(
+            created.milestone.resource_uri,
+            "forgejo://milestone/rawholding/example/12"
+        );
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].0,
+            "POST /api/v1/repos/rawholding/example/milestones HTTP/1.1\r\n"
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&requests[0].1).unwrap(),
+            serde_json::json!({
+                "title": "Ship",
+                "description": "notes",
+                "due_on": "2027-01-15T01:00:00+01:00"
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn create_milestone_rejects_an_unexpected_returned_title_without_retrying() {
+        let (address, server) = spawn_body_capture_server(vec![(
+            "201 Created",
+            milestone_document(12, "Other", "open", "", None, "2026-11-27T10:00:00Z"),
+        )]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let target = RepositoryTarget::parse("rawholding/example").unwrap();
+        let options = CreateMilestoneOptions::from_body(Some(r#"{"title":"Ship"}"#)).unwrap();
+        assert!(matches!(
+            client.create_milestone("token", &target, &options).await,
+            Err(ForgejoError::MilestoneCreateUnconfirmed)
+        ));
+        assert_eq!(server.join().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn update_milestone_sends_only_supplied_fields_and_compares_instants() {
+        let before = milestone_summary(&milestone_document(
+            12,
+            "Ship",
+            "open",
+            "old",
+            Some("2027-01-15T00:00:00Z"),
+            "2026-11-10T09:00:00Z",
+        ));
+        let (address, server) = spawn_body_capture_server(vec![(
+            "200 OK",
+            milestone_document(
+                12,
+                "Ship",
+                "closed",
+                "old",
+                Some("2027-02-01T00:00:00Z"),
+                "2026-11-27T11:00:00Z",
+            ),
+        )]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let target = MilestoneTarget::parse("rawholding/example@milestone/12").unwrap();
+        let options = UpdateMilestoneOptions::from_body(Some(
+            r#"{"state":"closed","due_on":"2027-02-01T01:00:00+01:00"}"#,
+        ))
+        .unwrap();
+        let (updated, status) = client
+            .update_milestone("token", &target, &options, before)
+            .await
+            .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(updated.changed_fields, vec!["state", "due_on"]);
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].0,
+            "PATCH /api/v1/repos/rawholding/example/milestones/12 HTTP/1.1\r\n"
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&requests[0].1).unwrap(),
+            serde_json::json!({"state":"closed","due_on":"2027-02-01T01:00:00+01:00"})
+        );
+    }
+
+    #[tokio::test]
+    async fn update_milestone_refuses_a_stale_precondition_before_any_write() {
+        let before = milestone_summary(&milestone_document(
+            12,
+            "Ship",
+            "open",
+            "",
+            None,
+            "2026-11-10T09:00:00Z",
+        ));
+        let (address, server) = spawn_body_capture_server(vec![]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let target = MilestoneTarget::parse("rawholding/example@milestone/12").unwrap();
+        let options = UpdateMilestoneOptions::from_body(Some(
+            r#"{"title":"New","expected_updated_at":"2026-11-09T00:00:00Z"}"#,
+        ))
+        .unwrap();
+        assert!(matches!(
+            client
+                .update_milestone("token", &target, &options, before)
+                .await,
+            Err(ForgejoError::MilestoneStaleUpdate { .. })
+        ));
+        drop(server);
+    }
+
+    #[tokio::test]
+    async fn repository_milestone_rejects_a_forgejo_name_fallback_result() {
+        let (address, server) = spawn_body_capture_server(vec![(
+            "200 OK",
+            milestone_document(9, "7", "open", "", None, "2026-11-10T09:00:00Z"),
+        )]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let target = MilestoneTarget::parse("rawholding/example@milestone/7").unwrap();
+        assert!(matches!(
+            client.repository_milestone("token", &target).await,
+            Err(ForgejoError::MilestoneIdMismatch {
+                requested: 7,
+                actual: 9
+            })
+        ));
+        assert_eq!(server.join().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn update_milestone_rejects_a_forgejo_name_fallback_response() {
+        let before = milestone_summary(&milestone_document(
+            7,
+            "Ship",
+            "open",
+            "",
+            None,
+            "2026-11-10T09:00:00Z",
+        ));
+        let (address, server) = spawn_body_capture_server(vec![(
+            "200 OK",
+            milestone_document(9, "Ship", "open", "", None, "2026-11-27T11:00:00Z"),
+        )]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let target = MilestoneTarget::parse("rawholding/example@milestone/7").unwrap();
+        let options =
+            UpdateMilestoneOptions::from_body(Some(r#"{"due_on":"2027-01-15T00:00:00Z"}"#))
+                .unwrap();
+        assert!(matches!(
+            client
+                .update_milestone("token", &target, &options, before)
+                .await,
+            Err(ForgejoError::MilestoneIdMismatch {
+                requested: 7,
+                actual: 9
+            })
+        ));
+        assert_eq!(server.join().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn repository_milestone_fails_closed_when_in_use_counts_are_missing() {
+        let (address, server) = spawn_body_capture_server(vec![(
+            "200 OK",
+            r#"{"id":12,"title":"Ship","state":"open","due_on":null}"#.to_string(),
+        )]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let target = MilestoneTarget::parse("rawholding/example@milestone/12").unwrap();
+        assert!(matches!(
+            client.repository_milestone("token", &target).await,
+            Err(ForgejoError::Request(_))
+        ));
+        assert_eq!(server.join().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn delete_milestone_requires_a_404_readback_after_the_delete() {
+        let before = milestone_summary(&milestone_document(
+            12,
+            "Ship",
+            "open",
+            "",
+            None,
+            "2026-11-10T09:00:00Z",
+        ));
+        let (address, server) = spawn_body_capture_server(vec![
+            ("204 No Content", String::new()),
+            ("404 Not Found", String::new()),
+        ]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let target = MilestoneTarget::parse("rawholding/example@milestone/12").unwrap();
+        let (status, deleted) = client
+            .delete_milestone("token", &target, before)
+            .await
+            .unwrap();
+        assert_eq!(status, 204);
+        assert_eq!(deleted.id, 12);
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[0].0,
+            "DELETE /api/v1/repos/rawholding/example/milestones/12 HTTP/1.1\r\n"
+        );
+        assert!(requests[1].0.starts_with("GET "));
+    }
+
+    #[tokio::test]
+    async fn delete_milestone_is_unconfirmed_when_the_milestone_still_reads_back() {
+        let before = milestone_summary(&milestone_document(
+            12,
+            "Ship",
+            "open",
+            "",
+            None,
+            "2026-11-10T09:00:00Z",
+        ));
+        let (address, server) = spawn_body_capture_server(vec![
+            ("204 No Content", String::new()),
+            (
+                "200 OK",
+                milestone_document(12, "Ship", "open", "", None, "2026-11-10T09:00:00Z"),
+            ),
+        ]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let target = MilestoneTarget::parse("rawholding/example@milestone/12").unwrap();
+        assert!(matches!(
+            client.delete_milestone("token", &target, before).await,
+            Err(ForgejoError::MilestoneDeleteUnconfirmed)
+        ));
+        assert_eq!(server.join().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn delete_milestone_is_unconfirmed_when_the_confirmation_read_fails() {
+        let before = milestone_summary(&milestone_document(
+            12,
+            "Ship",
+            "open",
+            "",
+            None,
+            "2026-11-10T09:00:00Z",
+        ));
+        let (address, server) = spawn_body_capture_server(vec![
+            ("204 No Content", String::new()),
+            (
+                "403 Forbidden",
+                r#"{"message":"token lost access"}"#.to_string(),
+            ),
+        ]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let target = MilestoneTarget::parse("rawholding/example@milestone/12").unwrap();
+        assert!(matches!(
+            client.delete_milestone("token", &target, before).await,
+            Err(ForgejoError::MilestoneDeleteUnconfirmed)
+        ));
+        assert_eq!(server.join().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn issue_milestone_snapshot_reads_the_unrelated_fields() {
+        let (address, server) = spawn_body_capture_server(vec![(
+            "200 OK",
+            issue_with_milestone(44, Some((12, "Ship")), "open", "Task", &["bug"], &["sa1"]),
+        )]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let target = NumberedTarget::parse("rawholding/example#44").unwrap();
+        let (snapshot, status) = client
+            .issue_milestone_snapshot("token", &target)
+            .await
+            .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(snapshot.state.as_deref(), Some("open"));
+        assert_eq!(snapshot.title, "Task");
+        assert_eq!(snapshot.labels, vec!["bug"]);
+        assert_eq!(snapshot.assignees, vec!["sa1"]);
+        assert_eq!(snapshot.milestone.as_ref().unwrap().id, 12);
+        assert!(!snapshot.is_pull_request);
+        assert_eq!(
+            server.join().unwrap()[0].0,
+            "GET /api/v1/repos/rawholding/example/issues/44 HTTP/1.1\r\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn update_issue_milestone_patches_only_the_milestone_and_verifies_it() {
+        let before = IssueMilestoneSnapshot {
+            resource_uri: "forgejo://issue/rawholding/example/44".to_string(),
+            number: 44,
+            title: "Task".to_string(),
+            state: Some("open".to_string()),
+            assignees: vec!["sa1".to_string()],
+            labels: vec!["bug".to_string()],
+            milestone: None,
+            is_pull_request: false,
+        };
+        let (address, server) = spawn_body_capture_server(vec![(
+            "200 OK",
+            issue_with_milestone(44, Some((12, "Ship")), "open", "Task", &["bug"], &["sa1"]),
+        )]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let target = NumberedTarget::parse("rawholding/example#44").unwrap();
+        let (updated, status) = client
+            .update_issue_milestone("token", &target, Some(12), before)
+            .await
+            .unwrap();
+        assert_eq!(status, 200);
+        assert!(updated.changed);
+        assert_eq!(updated.issue.milestone.as_ref().unwrap().id, 12);
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].0,
+            "PATCH /api/v1/repos/rawholding/example/issues/44 HTTP/1.1\r\n"
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&requests[0].1).unwrap(),
+            serde_json::json!({"milestone":12})
+        );
+    }
+
+    #[tokio::test]
+    async fn update_issue_milestone_clears_with_zero_and_detects_side_effects() {
+        let before = IssueMilestoneSnapshot {
+            resource_uri: "forgejo://issue/rawholding/example/44".to_string(),
+            number: 44,
+            title: "Task".to_string(),
+            state: Some("open".to_string()),
+            assignees: vec!["sa1".to_string()],
+            labels: vec!["bug".to_string()],
+            milestone: Some(MilestoneReference {
+                id: 12,
+                title: "Ship".to_string(),
+            }),
+            is_pull_request: false,
+        };
+        let (address, server) = spawn_body_capture_server(vec![(
+            "200 OK",
+            issue_with_milestone(44, None, "closed", "Task", &["bug"], &["sa1"]),
+        )]);
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{address}"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let target = NumberedTarget::parse("rawholding/example#44").unwrap();
+        assert!(matches!(
+            client
+                .update_issue_milestone("token", &target, None, before)
+                .await,
+            Err(ForgejoError::IssueMilestoneSideEffect { field: "state", .. })
+        ));
+        let requests = server.join().unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&requests[0].1).unwrap(),
+            serde_json::json!({"milestone":0})
+        );
+    }
+
+    #[test]
+    fn issue_milestone_options_require_exactly_one_clear_or_positive_id() {
+        assert_eq!(
+            UpdateIssueMilestoneOptions::from_body(Some(r#"{"milestone":12}"#))
+                .unwrap()
+                .requested_milestone()
+                .unwrap(),
+            Some(Some(12))
+        );
+        assert_eq!(
+            UpdateIssueMilestoneOptions::from_body(Some(r#"{"clear_milestone":true}"#))
+                .unwrap()
+                .requested_milestone()
+                .unwrap(),
+            Some(None)
+        );
+        for invalid in [
+            "{}",
+            r#"{"milestone":0}"#,
+            r#"{"milestone":12,"clear_milestone":true}"#,
+            r#"{"clear_milestone":false}"#,
+            r#"{"milestone":12,"unknown":1}"#,
+        ] {
+            assert!(
+                UpdateIssueMilestoneOptions::from_body(Some(invalid)).is_err(),
+                "{invalid} must be rejected"
+            );
+        }
     }
 }

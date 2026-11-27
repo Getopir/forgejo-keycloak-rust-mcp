@@ -33,7 +33,8 @@ listening and exposes the required and verified versions in `/health`.
 - Maps immutable Keycloak `(issuer, subject)` identity to a Forgejo principal.
 - Provides bounded required-check, pull-request-check, repository-file,
   action-run, and action-artifact reads plus credential-safe artifact streaming and mapped-identity PR, reviewer, repository-content,
-  feature-branch deletion, and repository-lifecycle writes.
+  feature-branch deletion, repository-lifecycle, and milestone-lifecycle writes. Milestone create verifies its readback and
+  never replays an uncertain POST; update, delete, and issue-milestone linking use exact-payload approval and verified readback.
 - Rejects unknown, disabled, duplicate, or malformed mappings.
 - Reads mapped Forgejo API tokens from runtime environment variables only.
 - Builds trusted reverse-proxy headers from the server-side mapping when deployments use Forgejo trusted-header auth.
@@ -52,6 +53,10 @@ Enabled mapped agents use bounded in-memory token buckets keyed by normalized Ke
 - `list_repository_issues`
 - `create_issue`
 - `create_issue_comment`
+- `update_issue_milestone`
+- `create_repository_milestone`
+- `update_repository_milestone`
+- `delete_repository_milestone`
 - `list_pull_requests`
 - `create_pull_request`
 - `list_pull_request_reviews`

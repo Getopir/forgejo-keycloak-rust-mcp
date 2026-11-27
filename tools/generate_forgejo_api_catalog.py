@@ -39,6 +39,9 @@ SEMANTIC_OVERLAY = {
     ("POST", "/repos/{owner}/{repo}/issues/{index}/comments"): "create_issue_comment",
     ("GET", "/repos/{owner}/{repo}/issues/{index}/comments"): "list_issue_comments",
     ("PATCH", "/repos/{owner}/{repo}/issues/{index}"): "update_issue_state",
+    ("POST", "/repos/{owner}/{repo}/milestones"): "create_repository_milestone",
+    ("PATCH", "/repos/{owner}/{repo}/milestones/{id}"): "update_repository_milestone",
+    ("DELETE", "/repos/{owner}/{repo}/milestones/{id}"): "delete_repository_milestone",
     ("GET", "/repos/{owner}/{repo}/assignees"): "list_repository_assignees",
     ("GET", "/repos/{owner}/{repo}/pulls"): "list_pull_requests",
     ("POST", "/repos/{owner}/{repo}/pulls"): "create_pull_request",
@@ -88,6 +91,14 @@ SEMANTIC_OVERLAY = {
     ("PATCH", "/orgs/{org}/hooks/{id}"): "update_webhook",
     ("DELETE", "/orgs/{org}/hooks/{id}"): "delete_webhook",
     ("POST", "/repos/{owner}/{repo}/pulls/{index}/merge"): "merge_pull_request",
+}
+
+
+# Reviewed MCP operations that share one endpoint with its primary operation.
+# The endpoint row stays single so 512 endpoints stay 512 rows; the semantic
+# table names every reviewed operation on that row.
+ADDITIONAL_SEMANTIC_OVERLAY = {
+    ("PATCH", "/repos/{owner}/{repo}/issues/{index}"): "update_issue_milestone",
 }
 
 
@@ -155,8 +166,11 @@ def endpoints(spec: dict) -> list[dict]:
             op_id = operation.get("operationId") or ""
             kind = target_type(path, tags)
             semantic = SEMANTIC_OVERLAY.get((method_name, path))
+            additional = ADDITIONAL_SEMANTIC_OVERLAY.get((method_name, path))
             risk_name = risk(method_name, path, op_id, kind)
-            if semantic in {"create_webhook", "update_webhook"}:
+            if semantic == "create_repository_milestone":
+                risk_name = "write_additive"
+            elif semantic in {"create_webhook", "update_webhook"}:
                 risk_name = "write_mutating"
             elif semantic == "test_webhook":
                 risk_name = "network_egress"
@@ -181,6 +195,7 @@ def endpoints(spec: dict) -> list[dict]:
                     and approval_required(risk_name),
                     "exposure": "semantic_overlay" if semantic else "disabled",
                     "semantic_operation": semantic or "",
+                    "additional_semantic_operation": additional or "",
                 }
             )
     return sorted(rows, key=lambda row: (row["path"], row["method"]))
@@ -238,9 +253,18 @@ def main() -> None:
         ]
     )
     for row in semantic:
+        operations = " / ".join(
+            f"`{operation}`"
+            for operation in (
+                row["semantic_operation"],
+                row["additional_semantic_operation"],
+            )
+            if operation
+        )
         lines.append(
-            "| `{semantic_operation}` | `{method}` | `{path}` | `{operation_id}` | `{risk}` | `{approval}` |".format(
+            "| {operations} | `{method}` | `{path}` | `{operation_id}` | `{risk}` | `{approval}` |".format(
                 **row,
+                operations=operations,
                 approval="yes" if row["approval_required"] else "no",
             )
         )

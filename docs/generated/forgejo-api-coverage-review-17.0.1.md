@@ -35,6 +35,19 @@ the added endpoints above. The overlay requires `forgejo:pr:merge` and
 exact-payload approval and is limited to same-repository pull-request heads,
 never the repository default branch. No new endpoint becomes reachable.
 
+Release 4.16.0 adds semantic overlays on the existing
+`POST /repos/{owner}/{repo}/milestones`,
+`PATCH /repos/{owner}/{repo}/milestones/{id}`, and
+`DELETE /repos/{owner}/{repo}/milestones/{id}` routes under
+`forgejo:issue:write`. Create is additive and audited without a second
+principal; update and delete require an independent exact-payload approval,
+and an in-use delete additionally requires `force: true`. The milestone-only
+issue link adds a second reviewed operation, `update_issue_milestone`, to the
+existing issue PATCH endpoint already used by `update_issue_state`; the
+endpoint row therefore names both reviewed operations. All four routes were
+already present in `16.0.0`; no new endpoint becomes reachable, and the
+gateway exposes no generic milestone or issue edit.
+
 The same-run and guarded failed-PR job rerun overlays use repository-write with
 no additional approval. Failed-job retry requires explicit authorization for ALL
 parent-run artifacts to be invalidated and dependent jobs to rerun. The declared API accepts finished runs and acknowledges with HTTP 204.

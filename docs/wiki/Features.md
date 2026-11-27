@@ -32,8 +32,8 @@ listening and exposes the required and verified versions in `/health`.
 
 - Explicit Keycloak `(issuer, subject)` to Forgejo account mapping.
 - Bounded required-check, pull-request-check, repository-file, action-run, and action-artifact
-  reads with credential-safe artifact streaming and mapped-identity PR, reviewer, repository-content, feature-branch, and
-  repository lifecycle writes.
+  reads with credential-safe artifact streaming and mapped-identity PR, reviewer, repository-content, feature-branch,
+  repository lifecycle, and milestone lifecycle writes.
 - Disabled, unknown, duplicate, and malformed mapping rejection.
 - Runtime-only Forgejo token environment variables.
 - Optional trusted-header delegation derived from the server-side mapping.
@@ -47,6 +47,10 @@ listening and exposes the required and verified versions in `/health`.
 - `create_branch`
 - `list_repository_issues`
 - `create_issue_comment`
+- `update_issue_milestone`
+- `create_repository_milestone`
+- `update_repository_milestone`
+- `delete_repository_milestone`
 - `list_pull_requests`
 - `create_pull_request`
 - `list_pull_request_reviews`

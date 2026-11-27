@@ -271,6 +271,10 @@ Resource summaries include `resource_uri` values. Current forms are:
 | `create_issue` | `forgejo:issue:write` | Write additive | No | Creates a bounded Forgejo issue for `owner/repository`. |
 | `create_issue_comment` | `forgejo:issue:write` | Write additive | No | Creates an issue or pull-request conversation comment for `owner/repository#number` or `owner/repository#pull/<number>`. A pull request shares the issue index, so both spellings resolve to the same comment endpoint. |
 | `update_issue_state` | `forgejo:issue:write` | Write mutating | Yes | Opens or closes one issue for `owner/repository#number` with optional `title`/`labels`/`assignees` after single-use, different-principal approval. Closing an issue authored by the caller with exactly `{"state":"closed"}` is the one exemption. `dry_run=true` previews without an approval. |
+| `update_issue_milestone` | `forgejo:issue:write` | Write mutating | Yes | Sets or clears the milestone on one existing issue with a PATCH that carries only `milestone` (a positive id) or `clear_milestone: true`, after single-use exact-payload approval. The issue is read before and after; a change to state, title, labels, or assignees is a visible failure. `dry_run=true` previews. |
+| `create_repository_milestone` | `forgejo:issue:write` | Write additive | No | Creates one milestone from `title`, optional `description`, `state` (`open`/`closed`, default `open`), and optional RFC3339 `due_on`, and verifies the returned document. A transport or 5xx outcome is an explicit `uncertain` result with a reconciliation receipt; the gateway never replays the POST. |
+| `update_repository_milestone` | `forgejo:issue:write` | Write mutating | Yes | PATCHes only supplied `title`, `description`, `state`, or `due_on` after exact-payload approval and verifies each field by readback. Optional `expected_updated_at` is a `409` precondition and is not CAS; without it the response names last-writer-wins. A null or `clear_due_on` deadline request is refused as `unsupported`. |
+| `delete_repository_milestone` | `forgejo:issue:write` | Destructive | Yes | Deletes one milestone after exact-payload approval and confirms it no longer reads back. Refuses with `409` and the linked-issue count unless `force: true`; Forgejo detaches linked issues on delete. |
 | `list_pull_requests` | `forgejo:pr:read` | Read private | No | Lists bounded pull-request summaries for `owner/repository`. Each item carries the author login as `author` when Forgejo returns it, and `null` when it does not, so review independence can be checked before dispatch. |
 | `create_pull_request` | `forgejo:pr:write` | Write mutating | No | Creates a pull request for `owner/repository`. Configured repository queues require atomic admission and return a receipt. Optional reviewer requests run after PR creation and are reported separately. |
 | `update_pull_request` | `forgejo:pr:write` | Write mutating | No | Updates supported PR fields through mapped identity and Forgejo ACLs. `draft` sets draft state through the configured work-in-progress title prefix and is verified on readback. |
@@ -689,6 +693,88 @@ gateway sends one issue edit and then requires the returned issue to report the
 requested state; a different state is a visible readback failure. Closing a pull
 request through this path is rejected by Forgejo, so pull-request state still
 changes only through `update_pull_request` or `merge_pull_request`.
+
+## Repository Milestone Lifecycle
+
+The milestone lifecycle uses the reviewed issue-write scope
+(`forgejo:issue:write`) and the mapped principal's Forgejo repository ACL on
+every request. `create_repository_milestone` is additive and audited.
+`update_repository_milestone`, `delete_repository_milestone`, and
+`update_issue_milestone` are mutating and require a single-use,
+different-principal approval bound to the exact operation, target, and body.
+
+Targets use an explicit milestone marker so a milestone id can never collide
+with an issue or pull-request index:
+
+- `create_repository_milestone`: `owner/repository` or `forgejo://repository/owner/repository`.
+- `update_repository_milestone` and `delete_repository_milestone`: `owner/repository@milestone/<id>` or `forgejo://milestone/owner/repository/<id>`.
+- `update_issue_milestone`: the ordinary issue target, `owner/repository#number` or `forgejo://issue/owner/repository/<number>`.
+
+A successful lifecycle result carries the stable
+`forgejo://milestone/<owner>/<repository>/<id>` resource URI. Forgejo's
+`GET /milestones/{id}` falls back to an exact milestone-name lookup when the id
+is absent. The gateway rejects that fallback with a `404` whenever the returned
+id differs from the requested numeric id, so `id`, target, and `resource_uri`
+always agree.
+
+### Create and uncertain outcomes
+
+`create_repository_milestone` sends exactly one POST and verifies the returned
+id, title, state, and (when requested) `due_on` instant. Forgejo has no create
+idempotency key. A timeout, transport failure, or 5xx after the POST may still
+have created the milestone, so the gateway returns HTTP `502` with
+`"outcome": "uncertain"` and a `receipt` naming the target, the requested
+document, and the list read to reconcile. It never retries the POST. A caller
+must read the repository's milestones before deciding to submit a new create.
+
+### Deadline clearing is unsupported
+
+Forgejo 17.0.1 updates a milestone deadline only for a non-zero parsed
+`due_on`; a null or zero timestamp silently keeps the previous deadline. The
+gateway therefore refuses `due_on: null` and `clear_due_on: true` with an
+explicit `unsupported` error (`422`) and never reports a no-op as success.
+Replacing the deadline with another RFC3339 instant with any timezone offset is
+supported and verified by instant, not by spelling.
+
+### Stale edits and concurrent writers
+
+A milestone PATCH takes an optional `expected_updated_at` copied from a prior
+readback. A mismatch is a `409` before any write. The preflight read is not a
+compare-and-swap: without `expected_updated_at`, the response still carries the
+`before` snapshot, returns `"concurrency": "last-writer-wins"`, and names every
+changed field, so a concurrent edit is not silently hidden. Forgejo offers no
+native milestone CAS.
+
+### Deleting a milestone
+
+Forgejo deletes a milestone even when issues are linked and resets their
+`milestone_id` to `0` without a separate prompt. The gateway first reads the
+milestone and refuses with `409` and the `open_issues`/`closed_issues` count
+unless `force: true`. A forced delete reports `detached_issues` and is always
+covered by the exact-payload approval, which includes the `force` flag. After
+the delete, the gateway requires the milestone to read back as `404`.
+
+### Milestone-only issue linking
+
+`update_issue_milestone` never overloads `update_issue_state`. Its PATCH body is
+exactly one of:
+
+```json
+{"milestone": 12}
+```
+
+```json
+{"clear_milestone": true}
+```
+
+`{"milestone": 0}` is rejected; clearing has one explicit spelling. Before the
+write, the gateway confirms that the requested milestone id resolves in the
+same repository (so a cross-repository id or an unknown id is refused before
+Forgejo's internal `500`). After the write it requires the returned issue to
+carry exactly the requested milestone (or `null`) and compares the preflight
+and post-write state, title, labels, and assignees. Any unrelated field change
+is a visible failure, not a successful link. Forgejo adds its normal milestone
+timeline comment; that is the only upstream side effect.
 
 ## Action Runner Registrations
 

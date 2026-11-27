@@ -30,6 +30,7 @@ Clean-room Rust MCP gateway for Forgejo with Keycloak identity and Forgejo ACL e
 | `4.13.0` | Same compatibility line; adds the governed webhook write surface (`create_webhook`, `update_webhook`, `delete_webhook`, `test_webhook`) with exact-payload approval, reference-only secrets, and a URL allowlist |
 | `4.14.0` | Same compatibility line; adds gateway-owned durable operation receipts for exact pull-request merges, bound to the authenticated operation id, canonical payload digest, broker lease and fence, with restart reconciliation and pre-dispatch release refusal |
 | `4.15.0` | Same compatibility line; adds independently approved read/write repository collaborator grants with mapped administrator ACLs and bounded permission readback |
+| `4.16.0` | Same compatibility line; adds the governed repository-milestone lifecycle (create/update/delete with exact-payload approval, in-use guard, verified readback, and explicit uncertain-create receipts) and milestone-only issue linking |
 
 Version `4.3.0` adds bounded action-run artifact metadata and an authenticated gateway download stream that never exposes the mapped Forgejo credential or artifact bytes through MCP. Version `4.0.0` makes final MCP `2026-07-28` the primary stateless protocol,
 adds `server/discover` and Streamable HTTP metadata validation, and retains the
