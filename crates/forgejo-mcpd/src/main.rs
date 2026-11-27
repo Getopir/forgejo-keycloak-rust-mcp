@@ -2972,7 +2972,9 @@ async fn begin_pr_admission(
 
 fn queue_error_response(request_id: Uuid, err: QueueError) -> Response {
     let status = match &err {
-        QueueError::Busy | QueueError::Full { .. } => StatusCode::CONFLICT,
+        QueueError::Busy
+        | QueueError::Full { .. }
+        | QueueError::ReconciliationUnavailable { .. } => StatusCode::CONFLICT,
         QueueError::Forgejo(_) => StatusCode::BAD_GATEWAY,
         _ => StatusCode::SERVICE_UNAVAILABLE,
     };

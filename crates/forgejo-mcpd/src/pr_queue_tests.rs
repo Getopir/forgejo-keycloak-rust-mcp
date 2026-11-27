@@ -8,6 +8,8 @@ use axum::extract::Query;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::sync::Mutex;
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 use tokio::sync::Notify;
 
 #[derive(Default)]
@@ -33,6 +35,7 @@ struct Upstream {
     fail_existing_read_at: Option<usize>,
     all_pulls: Vec<Value>,
     all_changing_total: bool,
+    open_body: Option<String>,
 }
 
 struct Fixture {
@@ -129,8 +132,15 @@ async fn list(
     } else {
         (page - 1) * 2
     };
+    let open_body = upstream.open_body.clone();
     let pulls: Vec<_> = (start..(start + 2).min(upstream.open))
-        .map(|index| json!({"number":index+1,"state":"open","draft":index%2==0}))
+        .map(|index| {
+            let mut record = json!({"number":index+1,"state":"open","draft":index%2==0});
+            if let Some(body) = &open_body {
+                record["body"] = json!(body);
+            }
+            record
+        })
         .collect();
     let total = if upstream.wrong_total || (upstream.changing_total && page > 1) {
         upstream.open + 1
@@ -591,12 +601,34 @@ fn queue_reconciliation_path(fixture: &Fixture) -> PathBuf {
     fixture.directory.join(format!("{key}.reconciliation.json"))
 }
 
+fn queue_reconciliation_journal_path(fixture: &Fixture) -> PathBuf {
+    let key = crate::hex::lower_hex(Sha256::digest("owner/repo"));
+    fixture
+        .directory
+        .join(format!("{key}.reconciliations.jsonl"))
+}
+
+fn now_rfc3339() -> String {
+    OffsetDateTime::now_utc().format(&Rfc3339).unwrap()
+}
+
+fn epoch_ms(rfc3339: &str) -> u64 {
+    u64::try_from(
+        OffsetDateTime::parse(rfc3339, &Rfc3339)
+            .unwrap()
+            .unix_timestamp_nanos()
+            / 1_000_000,
+    )
+    .unwrap()
+}
+
 fn seeded_reservation(
     request_id: Uuid,
     head: &str,
     base: &str,
     login: Option<&str>,
     outcome: Option<&str>,
+    created_at_epoch_ms: u64,
 ) -> Value {
     let mut reservation = json!({
         "request_id": request_id,
@@ -607,6 +639,7 @@ fn seeded_reservation(
         "payload_sha256": "0".repeat(64),
         "head": head,
         "base": base,
+        "created_at_epoch_ms": created_at_epoch_ms,
     });
     if let Some(login) = login {
         reservation["forgejo_login"] = json!(login);
@@ -625,7 +658,14 @@ fn seed_queue(fixture: &Fixture, reservations: Vec<Value>) {
     .unwrap();
 }
 
-fn pull_record(number: u64, head: &str, base: &str, author: &str, merged: bool) -> Value {
+fn pull_record(
+    number: u64,
+    head: &str,
+    base: &str,
+    author: &str,
+    merged: bool,
+    created_at: &str,
+) -> Value {
     json!({
         "number": number,
         "state": if merged { "closed" } else { "open" },
@@ -636,8 +676,22 @@ fn pull_record(number: u64, head: &str, base: &str, author: &str, merged: bool) 
         "user": {"login": author},
         "head": {"ref": head, "label": head},
         "base": {"ref": base, "label": base},
-        "created_at": "2026-11-11T19:50:46Z",
+        "created_at": created_at,
     })
+}
+
+fn pull_record_with_body(
+    number: u64,
+    head: &str,
+    base: &str,
+    author: &str,
+    merged: bool,
+    created_at: &str,
+    body: &str,
+) -> Value {
+    let mut record = pull_record(number, head, base, author, merged, created_at);
+    record["body"] = json!(body);
+    record
 }
 
 fn reconciliation_report(fixture: &Fixture) -> Value {
@@ -668,7 +722,14 @@ async fn a_bound_completion_after_merge_releases_capacity_and_records_evidence()
         let mut upstream = fixture.upstream.lock().unwrap();
         upstream.fail_readback = false;
         upstream.open = 4;
-        upstream.all_pulls = vec![pull_record(5, "feature", "main", "review-agent", true)];
+        upstream.all_pulls = vec![pull_record(
+            5,
+            "feature",
+            "main",
+            "review-agent",
+            true,
+            &now_rfc3339(),
+        )];
     }
     let retry = execute(
         fixture.state.clone(),
@@ -696,8 +757,19 @@ async fn a_bound_completion_after_merge_releases_capacity_and_records_evidence()
     );
     assert_eq!(fixture.upstream.lock().unwrap().posts, 2);
     let evidence = reconciliation_report(&fixture);
+    assert_eq!(evidence["outcome"], "complete");
+    assert_eq!(evidence["settled_total"], 1);
+    assert_eq!(evidence["retained_total"], 0);
     assert_eq!(evidence["settled"][0]["decision"], "completed");
     assert!(evidence.get("retained").is_none());
+    let journal = std::fs::read_to_string(queue_reconciliation_journal_path(&fixture))
+        .expect("settlement journal was not written");
+    let entries: Vec<Value> = journal
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["settled"][0]["decision"], "completed");
     let state: Value = serde_json::from_slice(&std::fs::read(queue_state_path(&fixture)).unwrap())
         .expect("queue state remains readable");
     assert_eq!(state, json!([]));
@@ -715,6 +787,7 @@ async fn an_unknown_attempt_without_a_matching_pull_request_stays_unresolved() {
             "main",
             Some("review-agent"),
             None,
+            epoch_ms(&now_rfc3339()),
         )],
     );
     let result = execute(
@@ -738,14 +811,22 @@ async fn an_unknown_attempt_without_a_matching_pull_request_stays_unresolved() {
         evidence["retained"][0]["request_id"],
         request_id.to_string()
     );
+    assert!(!queue_reconciliation_journal_path(&fixture).exists());
 }
 
 #[tokio::test]
 async fn a_mismatched_branch_or_author_is_never_bound() {
     for wrong in [
-        pull_record(9, "other", "main", "review-agent", true),
-        pull_record(9, "feature", "release", "review-agent", true),
-        pull_record(9, "feature", "main", "someone-else", true),
+        pull_record(9, "other", "main", "review-agent", true, &now_rfc3339()),
+        pull_record(
+            9,
+            "feature",
+            "release",
+            "review-agent",
+            true,
+            &now_rfc3339(),
+        ),
+        pull_record(9, "feature", "main", "someone-else", true, &now_rfc3339()),
     ] {
         let fixture = Fixture::new(4).await;
         seed_queue(
@@ -756,6 +837,7 @@ async fn a_mismatched_branch_or_author_is_never_bound() {
                 "main",
                 Some("review-agent"),
                 None,
+                epoch_ms(&now_rfc3339()),
             )],
         );
         fixture.upstream.lock().unwrap().all_pulls = vec![wrong.clone()];
@@ -787,6 +869,7 @@ async fn a_definitive_backend_error_without_a_matching_pull_request_is_settled_n
             "main",
             Some("review-agent"),
             Some("definitive_error"),
+            epoch_ms(&now_rfc3339()),
         )],
     );
     let result = execute(
@@ -818,6 +901,7 @@ async fn concurrent_unresolved_attempts_for_one_identity_are_not_bound() {
                 "main",
                 Some("review-agent"),
                 None,
+                epoch_ms(&now_rfc3339()),
             ),
             seeded_reservation(
                 Uuid::now_v7(),
@@ -825,11 +909,18 @@ async fn concurrent_unresolved_attempts_for_one_identity_are_not_bound() {
                 "main",
                 Some("review-agent"),
                 None,
+                epoch_ms(&now_rfc3339()),
             ),
         ],
     );
-    fixture.upstream.lock().unwrap().all_pulls =
-        vec![pull_record(5, "feature", "main", "review-agent", true)];
+    fixture.upstream.lock().unwrap().all_pulls = vec![pull_record(
+        5,
+        "feature",
+        "main",
+        "review-agent",
+        true,
+        &now_rfc3339(),
+    )];
     let result = execute(
         fixture.state.clone(),
         "create_pull_request",
@@ -862,6 +953,7 @@ async fn an_incomplete_reconciliation_scan_never_authorizes_a_mutation() {
             "main",
             Some("review-agent"),
             None,
+            epoch_ms(&now_rfc3339()),
         )],
     );
     fixture.upstream.lock().unwrap().all_changing_total = true;
@@ -893,8 +985,14 @@ async fn a_completed_attempt_whose_pull_request_is_still_open_counts_once() {
     assert_eq!(crashed.0, StatusCode::BAD_GATEWAY, "{crashed:?}");
     assert_eq!(fixture.upstream.lock().unwrap().posts, 1);
     fixture.upstream.lock().unwrap().fail_readback = false;
-    fixture.upstream.lock().unwrap().all_pulls =
-        vec![pull_record(5, "feature", "main", "review-agent", false)];
+    fixture.upstream.lock().unwrap().all_pulls = vec![pull_record(
+        5,
+        "feature",
+        "main",
+        "review-agent",
+        false,
+        &now_rfc3339(),
+    )];
     let retry = execute(
         fixture.state.clone(),
         "create_pull_request",
@@ -907,6 +1005,9 @@ async fn a_completed_attempt_whose_pull_request_is_still_open_counts_once() {
     assert_eq!(fixture.upstream.lock().unwrap().posts, 1);
     let evidence = reconciliation_report(&fixture);
     assert_eq!(evidence["settled"][0]["decision"], "completed");
+    let journal = std::fs::read_to_string(queue_reconciliation_journal_path(&fixture))
+        .expect("settlement journal was not written");
+    assert_eq!(journal.lines().count(), 1);
     let state: Value = serde_json::from_slice(&std::fs::read(queue_state_path(&fixture)).unwrap())
         .expect("queue state remains readable");
     assert_eq!(state, json!([]));
@@ -970,4 +1071,137 @@ async fn a_proxy_availability_reply_keeps_the_attempt_unknown() {
         evidence["retained"][0]["reason"],
         "unknown_outcome_without_matching_pull_request"
     );
+}
+
+#[tokio::test]
+async fn a_historical_matching_pull_request_is_not_bound() {
+    let fixture = Fixture::new(4).await;
+    seed_queue(
+        &fixture,
+        vec![seeded_reservation(
+            Uuid::now_v7(),
+            "feature",
+            "main",
+            Some("review-agent"),
+            None,
+            epoch_ms(&now_rfc3339()),
+        )],
+    );
+    fixture.upstream.lock().unwrap().all_pulls = vec![pull_record(
+        695,
+        "feature",
+        "main",
+        "review-agent",
+        true,
+        "2026-11-11T19:50:46Z",
+    )];
+    let result = execute(
+        fixture.state.clone(),
+        "create_pull_request",
+        false,
+        "forgejo:pr:write",
+    )
+    .await;
+    assert_eq!(result.0, StatusCode::CONFLICT, "{result:?}");
+    assert!(result.1.to_string().contains("unresolved=1"));
+    assert_eq!(fixture.upstream.lock().unwrap().posts, 0);
+    let evidence = reconciliation_report(&fixture);
+    assert_eq!(
+        evidence["retained"][0]["reason"],
+        "pull_request_predates_reservation"
+    );
+    assert!(!queue_reconciliation_journal_path(&fixture).exists());
+}
+
+#[tokio::test]
+async fn a_page_above_the_old_status_bound_is_scanned() {
+    let fixture = Fixture::new(4).await;
+    seed_queue(
+        &fixture,
+        vec![seeded_reservation(
+            Uuid::now_v7(),
+            "feature",
+            "main",
+            Some("review-agent"),
+            None,
+            epoch_ms(&now_rfc3339()) - 30_000,
+        )],
+    );
+    let body = "x".repeat(400_000);
+    fixture.upstream.lock().unwrap().open_body = Some(body.clone());
+    fixture.upstream.lock().unwrap().all_pulls = vec![pull_record_with_body(
+        695,
+        "feature",
+        "main",
+        "review-agent",
+        true,
+        &now_rfc3339(),
+        &body,
+    )];
+    let result = execute(
+        fixture.state.clone(),
+        "create_pull_request",
+        false,
+        "forgejo:pr:write",
+    )
+    .await;
+    assert_eq!(result.0, StatusCode::OK, "{result:?}");
+    assert_eq!(
+        result.1["result"]["queue_admission"]["reconciliation"]["settled"][0]["decision"],
+        "completed"
+    );
+    assert_eq!(fixture.upstream.lock().unwrap().posts, 1);
+}
+
+#[tokio::test]
+async fn a_page_above_the_enumeration_bound_is_a_named_fail_closed_outcome() {
+    let fixture = Fixture::new(4).await;
+    let request_id = Uuid::now_v7();
+    seed_queue(
+        &fixture,
+        vec![seeded_reservation(
+            request_id,
+            "feature",
+            "main",
+            Some("review-agent"),
+            None,
+            epoch_ms(&now_rfc3339()) - 30_000,
+        )],
+    );
+    let body = "x".repeat(crate::forgejo::MAX_PR_ENUMERATION_PAGE_BYTES + 4096);
+    fixture.upstream.lock().unwrap().all_pulls = vec![pull_record_with_body(
+        695,
+        "feature",
+        "main",
+        "review-agent",
+        true,
+        &now_rfc3339(),
+        &body,
+    )];
+    let result = execute(
+        fixture.state.clone(),
+        "create_pull_request",
+        false,
+        "forgejo:pr:write",
+    )
+    .await;
+    assert_eq!(result.0, StatusCode::CONFLICT, "{result:?}");
+    assert!(result.1.to_string().contains("page_over_limit"));
+    assert_eq!(fixture.upstream.lock().unwrap().posts, 0);
+    let evidence = reconciliation_report(&fixture);
+    assert_eq!(evidence["outcome"], "page_over_limit");
+    assert_eq!(evidence["scanned_pull_requests"], 0);
+    assert_eq!(evidence["retained_total"], 1);
+    assert_eq!(
+        evidence["retained"][0]["reason"],
+        "reconciliation_page_over_limit"
+    );
+    assert_eq!(
+        evidence["retained"][0]["request_id"],
+        request_id.to_string()
+    );
+    assert!(!queue_reconciliation_journal_path(&fixture).exists());
+    let state: Value = serde_json::from_slice(&std::fs::read(queue_state_path(&fixture)).unwrap())
+        .expect("queue state remains readable");
+    assert_eq!(state.as_array().map(Vec::len), Some(1));
 }

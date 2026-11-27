@@ -38,6 +38,13 @@ pub const REQUIRED_FORGEJO_VERSION: &str = "16.0.0";
 /// Exceeding it fails closed instead of returning a partial history.
 const MAX_PULL_REQUEST_ENUMERATION_PAGES: usize = 2_000;
 
+/// Dedicated per-page bound for the completeness scan. A full `state=all` page
+/// of 20 pull requests measured 78-158 KiB on the target repositories; 2 MiB
+/// leaves room for larger records while keeping one page bounded. This is
+/// deliberately separate from `MAX_STATUS_RESPONSE_BYTES`, which is sized for
+/// status lists and is smaller than a real pull-request page.
+pub(crate) const MAX_PR_ENUMERATION_PAGE_BYTES: usize = 2 * 1024 * 1024;
+
 #[derive(Debug, Clone)]
 pub struct ForgejoClient {
     base_url: String,
@@ -3744,7 +3751,7 @@ impl ForgejoClient {
                     .query(&[
                         ("state", "open".to_string()),
                         ("sort", "oldest".into()),
-                        ("limit", "50".into()),
+                        ("limit", "20".into()),
                         ("page", page.to_string()),
                     ])
                     .send()
@@ -3762,7 +3769,7 @@ impl ForgejoClient {
                             .ok_or_else(|| ForgejoError::Request("invalid PR queue total".into()))
                     })
                     .transpose()?;
-                let body = read_bounded_body(response, Self::MAX_STATUS_RESPONSE_BYTES).await?;
+                let body = read_bounded_body(response, MAX_PR_ENUMERATION_PAGE_BYTES).await?;
                 if !status.is_success() {
                     return Err(ForgejoError::Api {
                         status,
@@ -3807,7 +3814,8 @@ impl ForgejoClient {
     /// deadline. Unlike a paginated read, this scan proves completeness: it
     /// refuses a missing or changing declared total, repeated or sparse
     /// records and an incomplete final page, so a caller may treat an empty or
-    /// exhausted result as the whole repository history.
+    /// exhausted result as the whole repository history. Each page is bounded
+    /// by `MAX_PR_ENUMERATION_PAGE_BYTES`, not the smaller status-list bound.
     pub async fn enumerate_pull_requests(
         &self,
         token: &str,
@@ -3842,7 +3850,7 @@ impl ForgejoClient {
                     .get("x-total-count")
                     .and_then(|value| value.to_str().ok())
                     .map(str::to_owned);
-                let body = read_bounded_body(response, Self::MAX_STATUS_RESPONSE_BYTES).await?;
+                let body = read_bounded_body(response, MAX_PR_ENUMERATION_PAGE_BYTES).await?;
                 if !status.is_success() {
                     return Err(ForgejoError::Api {
                         status,

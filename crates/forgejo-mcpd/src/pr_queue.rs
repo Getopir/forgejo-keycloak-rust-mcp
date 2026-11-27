@@ -11,6 +11,8 @@ use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
 const MAX_STATE_BYTES: u64 = 1024 * 1024;
@@ -20,6 +22,10 @@ const MAX_RECONCILIATION_REPORT_BYTES: usize = 256 * 1024;
 const MAX_RECONCILIATION_ENTRIES: usize = 64;
 /// Retained attempts always need an independent operator, never an expiry.
 const REPAIR_OWNER: &str = "gateway-operator";
+/// Binding accepts a matching pull request created no earlier than the
+/// reservation time minus this clock-skew allowance. A clearly earlier match is
+/// retained instead of being attributed to the attempt.
+const PULL_REQUEST_CREATION_SKEW_MS: u64 = 60 * 1000;
 
 #[derive(Clone, Default)]
 pub struct PrQueueStore {
@@ -40,6 +46,15 @@ pub enum QueueError {
         open: usize,
         unresolved: usize,
         limit: usize,
+    },
+    #[error(
+        "PR queue capacity reached: open={open}, unresolved={unresolved}, limit={limit}; reconciliation unavailable ({outcome}); finish existing PRs first"
+    )]
+    ReconciliationUnavailable {
+        open: usize,
+        unresolved: usize,
+        limit: usize,
+        outcome: ReconciliationPassOutcome,
     },
     #[error("PR queue storage failed; admission denied: {0}")]
     Storage(String),
@@ -97,13 +112,42 @@ pub struct AdmissionReceipt {
     pub reconciliation: Option<ReconciliationReport>,
 }
 
+/// Named result of one reconciliation pass. `Complete` means the bounded scan
+/// finished; `PageOverLimit` means one upstream page exceeded the dedicated
+/// per-page bound, so no attempt was settled and admission failed closed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReconciliationPassOutcome {
+    #[default]
+    Complete,
+    PageOverLimit,
+}
+
+impl ReconciliationPassOutcome {
+    fn is_complete(self) -> bool {
+        matches!(self, Self::Complete)
+    }
+}
+
+impl std::fmt::Display for ReconciliationPassOutcome {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Complete => "complete",
+            Self::PageOverLimit => "page_over_limit",
+        })
+    }
+}
+
 /// One deterministic reconciliation pass over the unresolved attempts that
 /// share a repository. Only attempts whose outcome is provable are settled;
 /// every other attempt is retained and names the operator who must repair it
 /// after independent review.
 #[derive(Debug, Default, Serialize)]
 pub struct ReconciliationReport {
+    pub outcome: ReconciliationPassOutcome,
     pub scanned_pull_requests: usize,
+    pub settled_total: usize,
+    pub retained_total: usize,
     #[serde(default, skip_serializing_if = "std::vec::Vec::is_empty")]
     pub settled: Vec<SettledReservation>,
     #[serde(default, skip_serializing_if = "std::vec::Vec::is_empty")]
@@ -285,12 +329,22 @@ impl QueueLease {
         repository: &RepositoryTarget,
         triggering_request_id: Uuid,
     ) -> Result<ReconciliationReport, QueueError> {
-        let observed: Vec<ObservedPullRequest> = client
+        let observed: Vec<ObservedPullRequest> = match client
             .enumerate_pull_requests(token, repository, "all")
-            .await?
-            .into_iter()
-            .map(ObservedPullRequest::from_summary)
-            .collect();
+            .await
+        {
+            Ok(pulls) => pulls
+                .into_iter()
+                .map(ObservedPullRequest::from_summary)
+                .collect(),
+            // A page above the dedicated bound is a local, named outcome: no
+            // attempt is settled and the admission fails closed with the same
+            // outcome instead of surfacing an opaque upstream error.
+            Err(ForgejoError::ResponseTooLarge { .. }) => {
+                return self.retain_page_over_limit(triggering_request_id);
+            }
+            Err(err) => return Err(QueueError::Forgejo(err)),
+        };
         let mut report = ReconciliationReport {
             scanned_pull_requests: observed.len(),
             ..ReconciliationReport::default()
@@ -300,6 +354,7 @@ impl QueueLease {
         for reservation in &self.reservations {
             match decide_reconciliation(reservation, &self.reservations, &observed) {
                 ReconciliationDecision::Completed(pull_request) => {
+                    report.settled_total += 1;
                     if report.settled.len() < MAX_RECONCILIATION_ENTRIES {
                         report.settled.push(SettledReservation {
                             request_id: reservation.request_id,
@@ -312,6 +367,7 @@ impl QueueLease {
                     settlements.push(reservation.request_id);
                 }
                 ReconciliationDecision::NotApplied => {
+                    report.settled_total += 1;
                     if report.settled.len() < MAX_RECONCILIATION_ENTRIES {
                         report.settled.push(SettledReservation {
                             request_id: reservation.request_id,
@@ -324,6 +380,7 @@ impl QueueLease {
                     settlements.push(reservation.request_id);
                 }
                 ReconciliationDecision::Retained(reason) => {
+                    report.retained_total += 1;
                     if report.retained.len() < MAX_RECONCILIATION_ENTRIES {
                         report.retained.push(RetainedReservation {
                             request_id: reservation.request_id,
@@ -350,6 +407,37 @@ impl QueueLease {
         Ok(report)
     }
 
+    /// Retain every unresolved attempt when one page exceeds the dedicated
+    /// scan bound. Nothing is settled, and the durable evidence names the
+    /// `page_over_limit` outcome and the operator who must repair each attempt.
+    fn retain_page_over_limit(
+        &self,
+        triggering_request_id: Uuid,
+    ) -> Result<ReconciliationReport, QueueError> {
+        let mut report = ReconciliationReport {
+            outcome: ReconciliationPassOutcome::PageOverLimit,
+            retained_total: self.reservations.len(),
+            ..ReconciliationReport::default()
+        };
+        let mut truncated = false;
+        for reservation in &self.reservations {
+            if report.retained.len() < MAX_RECONCILIATION_ENTRIES {
+                report.retained.push(RetainedReservation {
+                    request_id: reservation.request_id,
+                    head: reservation.head.clone(),
+                    base: reservation.base.clone(),
+                    reason: RETAINED_PAGE_OVER_LIMIT,
+                    repair_owner: REPAIR_OWNER,
+                });
+            } else {
+                truncated = true;
+            }
+        }
+        report.truncated = truncated;
+        self.persist_reconciliation(triggering_request_id, &report)?;
+        Ok(report)
+    }
+
     fn reserve(
         &mut self,
         open: usize,
@@ -358,10 +446,22 @@ impl QueueLease {
     ) -> Result<AdmissionReceipt, QueueError> {
         let unresolved = self.reservations.len();
         if open.saturating_add(unresolved) >= self.limit {
-            return Err(QueueError::Full {
-                open,
-                unresolved,
-                limit: self.limit,
+            let unavailable = reconciliation
+                .as_ref()
+                .map(|report| report.outcome)
+                .filter(|outcome| !outcome.is_complete());
+            return Err(match unavailable {
+                Some(outcome) => QueueError::ReconciliationUnavailable {
+                    open,
+                    unresolved,
+                    limit: self.limit,
+                    outcome,
+                },
+                None => QueueError::Full {
+                    open,
+                    unresolved,
+                    limit: self.limit,
+                },
             });
         }
         let options: serde_json::Value = serde_json::from_str(attempt.payload).map_err(storage)?;
@@ -396,9 +496,9 @@ impl QueueLease {
         })
     }
 
-    /// Record that the create call received a complete `500 Internal Server
-    /// Error` reply. A later complete scan can then prove non-application
-    /// instead of waiting for an operator forever.
+    /// Record that the create or reopen call received a complete `500 Internal
+    /// Server Error` reply. A later complete scan can then prove
+    /// non-application for a create instead of waiting for an operator forever.
     pub fn record_definitive_error(&mut self) -> Result<(), QueueError> {
         let Some(active) = self.active else {
             return Ok(());
@@ -460,8 +560,27 @@ impl QueueLease {
                 "reconciliation report exceeds limit".into(),
             ));
         }
-        write_atomic(&self.path.with_extension("reconciliation.json"), &bytes)
+        write_atomic(&self.path.with_extension("reconciliation.json"), &bytes)?;
+        if !report.settled.is_empty() {
+            append_reconciliation(&self.path.with_extension("reconciliations.jsonl"), &bytes)?;
+        }
+        Ok(())
     }
+}
+
+/// Append one settlement record to the durable journal. The latest report file
+/// is replaced by every later pass, so a pass that settles attempts also keeps
+/// an append-only line that a later pass cannot erase.
+fn append_reconciliation(path: &Path, bytes: &[u8]) -> Result<(), QueueError> {
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(storage)?;
+    file.write_all(bytes).map_err(storage)?;
+    file.write_all(b"\n").map_err(storage)?;
+    file.sync_data().map_err(storage)?;
+    Ok(())
 }
 
 /// Replace one queue file atomically and durably. An incomplete temporary file
@@ -585,6 +704,10 @@ const RETAINED_MULTIPLE_PULL_REQUESTS: &str = "ambiguous_multiple_matching_pull_
 const RETAINED_UNKNOWN_OUTCOME: &str = "unknown_outcome_without_matching_pull_request";
 const RETAINED_BACKEND_ERROR_WITH_PULL_REQUEST: &str =
     "definitive_error_with_matching_pull_request";
+const RETAINED_MISSING_RESERVATION_TIME: &str = "missing_reservation_creation_time";
+const RETAINED_MISSING_PULL_REQUEST_TIME: &str = "unknown_pull_request_creation_time";
+const RETAINED_PULL_REQUEST_PREDATES_RESERVATION: &str = "pull_request_predates_reservation";
+const RETAINED_PAGE_OVER_LIMIT: &str = "reconciliation_page_over_limit";
 
 fn decide_reconciliation(
     reservation: &Reservation,
@@ -619,9 +742,10 @@ fn decide_reconciliation(
         .filter(|pull| pull.matches(reservation))
         .collect();
     match (reservation.outcome, matching.len()) {
-        (ReservationOutcome::Unknown, 1) => {
-            ReconciliationDecision::Completed(Box::new(matching[0].clone()))
-        }
+        (ReservationOutcome::Unknown, 1) => match binding_creation_time(reservation, matching[0]) {
+            Ok(()) => ReconciliationDecision::Completed(Box::new(matching[0].clone())),
+            Err(reason) => ReconciliationDecision::Retained(reason),
+        },
         (ReservationOutcome::Unknown, 0) => {
             ReconciliationDecision::Retained(RETAINED_UNKNOWN_OUTCOME)
         }
@@ -633,6 +757,32 @@ fn decide_reconciliation(
             ReconciliationDecision::Retained(RETAINED_BACKEND_ERROR_WITH_PULL_REQUEST)
         }
     }
+}
+
+/// A single matching pull request proves this attempt only when it can have
+/// been created by it. The reservation records the gateway time at admission;
+/// the pull request carries the Forgejo creation time. A small documented
+/// allowance absorbs clock skew, while a clearly earlier match, or any missing
+/// timestamp, is retained instead of attributed to the attempt.
+fn binding_creation_time(
+    reservation: &Reservation,
+    pull_request: &ObservedPullRequest,
+) -> Result<(), &'static str> {
+    if reservation.created_at_epoch_ms == 0 {
+        return Err(RETAINED_MISSING_RESERVATION_TIME);
+    }
+    let created_at = pull_request
+        .created_at
+        .as_deref()
+        .ok_or(RETAINED_MISSING_PULL_REQUEST_TIME)?;
+    let created = OffsetDateTime::parse(created_at, &Rfc3339)
+        .map_err(|_| RETAINED_MISSING_PULL_REQUEST_TIME)?;
+    let created_ms = u64::try_from(created.unix_timestamp_nanos() / 1_000_000)
+        .map_err(|_| RETAINED_MISSING_PULL_REQUEST_TIME)?;
+    if created_ms.saturating_add(PULL_REQUEST_CREATION_SKEW_MS) < reservation.created_at_epoch_ms {
+        return Err(RETAINED_PULL_REQUEST_PREDATES_RESERVATION);
+    }
+    Ok(())
 }
 
 fn same_identity(left: &Reservation, right: &Reservation) -> bool {
@@ -811,6 +961,82 @@ mod tests {
             ReconciliationDecision::Completed(pull) => assert_eq!(pull.number, 695),
             other => panic!("expected a completed attempt, got {other:?}"),
         }
+    }
+
+    fn creation_epoch_ms(rfc3339: &str) -> u64 {
+        u64::try_from(
+            OffsetDateTime::parse(rfc3339, &Rfc3339)
+                .unwrap()
+                .unix_timestamp_nanos()
+                / 1_000_000,
+        )
+        .unwrap()
+    }
+
+    fn with_creation_time(created_at: Option<&str>) -> ObservedPullRequest {
+        let mut pull = observed(695, "feature", "main", "review-agent");
+        pull.created_at = created_at.map(str::to_owned);
+        pull
+    }
+
+    #[test]
+    fn a_pull_request_created_before_the_reservation_is_not_completed() {
+        let mut reservation = candidate(ReservationOutcome::Unknown);
+        reservation.created_at_epoch_ms = creation_epoch_ms("2026-11-11T20:00:00Z");
+        let observed = [with_creation_time(Some("2026-11-11T19:50:46Z"))];
+        match decision(&reservation, std::slice::from_ref(&reservation), &observed) {
+            ReconciliationDecision::Retained(reason) => {
+                assert_eq!(reason, RETAINED_PULL_REQUEST_PREDATES_RESERVATION)
+            }
+            other => panic!("expected a retained attempt, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_pull_request_created_within_the_skew_allowance_is_completed() {
+        let mut reservation = candidate(ReservationOutcome::Unknown);
+        reservation.created_at_epoch_ms =
+            creation_epoch_ms("2026-11-11T19:50:46Z") + PULL_REQUEST_CREATION_SKEW_MS;
+        let observed = [with_creation_time(Some("2026-11-11T19:50:46Z"))];
+        match decision(&reservation, std::slice::from_ref(&reservation), &observed) {
+            ReconciliationDecision::Completed(pull) => assert_eq!(pull.number, 695),
+            other => panic!("expected a completed attempt, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_matching_pull_request_without_a_creation_time_is_not_completed() {
+        let reservation = candidate(ReservationOutcome::Unknown);
+        let observed = [with_creation_time(None)];
+        match decision(&reservation, std::slice::from_ref(&reservation), &observed) {
+            ReconciliationDecision::Retained(reason) => {
+                assert_eq!(reason, RETAINED_MISSING_PULL_REQUEST_TIME)
+            }
+            other => panic!("expected a retained attempt, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_reservation_without_a_creation_time_is_not_completed() {
+        let mut reservation = candidate(ReservationOutcome::Unknown);
+        reservation.created_at_epoch_ms = 0;
+        let observed = [with_creation_time(Some("2026-11-11T19:50:46Z"))];
+        match decision(&reservation, std::slice::from_ref(&reservation), &observed) {
+            ReconciliationDecision::Retained(reason) => {
+                assert_eq!(reason, RETAINED_MISSING_RESERVATION_TIME)
+            }
+            other => panic!("expected a retained attempt, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_page_over_limit_outcome_is_named_and_not_complete() {
+        assert!(!ReconciliationPassOutcome::PageOverLimit.is_complete());
+        assert_eq!(
+            ReconciliationPassOutcome::PageOverLimit.to_string(),
+            "page_over_limit"
+        );
+        assert!(ReconciliationPassOutcome::Complete.is_complete());
     }
 
     #[test]
