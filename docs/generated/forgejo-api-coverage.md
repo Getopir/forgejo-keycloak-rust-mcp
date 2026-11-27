@@ -7,8 +7,8 @@ Generated from the pinned Forgejo Swagger document.
 - SHA-256: `dc84d216e852f0eed59b29db80e0bcebd91e7b127d62ba31ebd0ed9432a60bc3`
 - Refresh review: `docs/generated/forgejo-api-coverage-review-17.0.1.md`
 - Total operations: `512`
-- Semantic overlay operations: `69`
-- Disabled metadata-only operations: `443`
+- Semantic overlay operations: `72`
+- Disabled metadata-only operations: `440`
 - Approval-required operations: `275`
 - Destructive operations: `75`
 - Admin operations: `51`
@@ -88,6 +88,7 @@ scope, risk class, output limit, and approval policy.
 | `create_branch` | `POST` | `/repos/{owner}/{repo}/branches` | `repoCreateBranch` | `write_mutating` | `yes` |
 | `delete_branch` | `DELETE` | `/repos/{owner}/{repo}/branches/{branch}` | `repoDeleteBranch` | `destructive` | `yes` |
 | `get_branch_status` | `GET` | `/repos/{owner}/{repo}/branches/{branch}` | `repoGetBranch` | `read_private` | `no` |
+| `grant_repository_collaborator_access` | `PUT` | `/repos/{owner}/{repo}/collaborators/{collaborator}` | `repoAddCollaborator` | `write_mutating` | `yes` |
 | `get_branch_status` | `GET` | `/repos/{owner}/{repo}/commits/{ref}/status` | `repoGetCombinedStatusByRef` | `read_private` | `no` |
 | `commit_repository_files` | `POST` | `/repos/{owner}/{repo}/contents` | `repoChangeFiles` | `write_mutating` | `yes` |
 | `get_repository_file` | `GET` | `/repos/{owner}/{repo}/contents/{filepath}` | `repoGetContents` | `read_private` | `no` |
@@ -104,6 +105,8 @@ scope, risk class, output limit, and approval policy.
 | `update_issue_state` | `PATCH` | `/repos/{owner}/{repo}/issues/{index}` | `issueEditIssue` | `write_mutating` | `yes` |
 | `list_issue_comments` | `GET` | `/repos/{owner}/{repo}/issues/{index}/comments` | `issueGetComments` | `read_private` | `no` |
 | `create_issue_comment` | `POST` | `/repos/{owner}/{repo}/issues/{index}/comments` | `issueCreateComment` | `write_additive` | `no` |
+| `list_repository_milestones` | `GET` | `/repos/{owner}/{repo}/milestones` | `issueGetMilestonesList` | `read_private` | `no` |
+| `get_repository_milestone` | `GET` | `/repos/{owner}/{repo}/milestones/{id}` | `issueGetMilestone` | `read_private` | `no` |
 | `list_pull_requests` | `GET` | `/repos/{owner}/{repo}/pulls` | `repoListPullRequests` | `read_private` | `no` |
 | `create_pull_request` | `POST` | `/repos/{owner}/{repo}/pulls` | `repoCreatePullRequest` | `write_mutating` | `yes` |
 | `update_pull_request` | `PATCH` | `/repos/{owner}/{repo}/pulls/{index}` | `repoEditPullRequest` | `write_mutating` | `yes` |

@@ -150,8 +150,8 @@ impl std::fmt::Display for ReconciliationPassOutcome {
 pub struct ReconciliationReport {
     pub outcome: ReconciliationPassOutcome,
     /// False when the pass stopped on the named per-page bound before the whole
-    /// repository history was parsed; `scanned_pull_requests` then counts only
-    /// the records parsed before that point (zero when the first page tripped).
+    /// repository history was parsed. An incomplete scan returns no partial
+    /// records, so `scanned_pull_requests` is then zero.
     pub scan_complete: bool,
     pub scanned_pull_requests: usize,
     pub settled_total: usize,
