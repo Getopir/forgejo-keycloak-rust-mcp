@@ -586,9 +586,9 @@ pub struct BranchProtectionChange {
     pub before: Option<BranchProtectionSettings>,
     pub after: BranchProtectionSettings,
     pub changes: Vec<BranchProtectionFieldChange>,
-    /// Identities that Forgejo's reader projection may omit because they are
-    /// not explicit repository collaborators. A dry-run exposes them so an
-    /// approver does not treat the projected username list as authoritative.
+    /// Identities absent from the complete materialized writer projection. A
+    /// dry-run exposes them so an approver does not treat the projected
+    /// username list as authoritative.
     pub projection_gap_identities: Vec<String>,
 }
 
@@ -2568,7 +2568,11 @@ pub enum ForgejoError {
         reason: String,
     },
     #[error(
-        "branch-protection update is not verifiable for {identities} on {repository}: the supplied identities are not explicit repository readers, so Forgejo's username projection can hide a stored identity. Apply is refused before PATCH; the dry-run exposes projection_gap_identities. Resolve the reader/projection gap without an automatic grant or role change"
+        "cannot verify the branch-protection writer projection on {repository}: {reason}; apply is refused before PATCH"
+    )]
+    BranchProtectionWriterProjectionUnverifiable { repository: String, reason: String },
+    #[error(
+        "branch-protection update is not verifiable for {identities} on {repository}: the supplied identities are absent from the complete materialized writer projection, so Forgejo's username projection may hide a stored identity. Apply is refused before PATCH; the dry-run exposes projection_gap_identities. Resolve the writer/projection gap without an automatic grant or role change"
     )]
     BranchProtectionProjectionUnverifiable {
         repository: String,
@@ -3416,23 +3420,44 @@ impl ForgejoClient {
     }
 
     /// Refuse a whitelist identity that Forgejo would silently drop at write
-    /// time or hide from the branch-protection response.
+    /// time or that is absent from the materialized writer/readback projection.
     ///
     /// Forgejo 17.0.1 (`models/git/protected_branch.go:updateUserWhitelist`)
     /// keeps only users whose effective permission grants write to the code
     /// unit. The API response (`services/convert/convert.go:ToBranchProtection`)
-    /// then projects stored ids through `GetRepoReaders`, which reads the
-    /// explicit access table only. A user who is merely an organization owner or
-    /// team member can therefore be written and then omitted from the readback.
-    /// The effective write check refuses identities Forgejo would drop; the
-    /// explicit-reader check is reported as a projection warning, not used as
-    /// an access requirement or as a reason to change repository rights.
+    /// then projects stored ids through `GetRepoReaders`: materialized access
+    /// rows with at least read, plus the non-organization owner. Access rows are
+    /// materialized from collaborations and team membership, so a team-only
+    /// writer is projected and must not be refused. The generated assignees
+    /// endpoint returns the active materialized write-access subset; it is used
+    /// as the supported writer projection. An identity absent from a complete
+    /// projection is a known gap and apply is refused; a truncated projection is
+    /// unverifiable. This preflight never changes access or roles.
     async fn preflight_branch_protection_identities(
         &self,
         token: &str,
         target: &BranchTarget,
         options: &UpdateBranchProtectionOptions,
     ) -> Result<Vec<String>, ForgejoError> {
+        if options.push_whitelist_usernames.is_none() && options.merge_whitelist_usernames.is_none()
+        {
+            return Ok(Vec::new());
+        }
+        let writers = match self.list_assignees(token, &target.repository).await {
+            Ok((summary, _)) => summary,
+            Err(ForgejoError::Api { status, .. }) => {
+                return Err(ForgejoError::BranchProtectionWriterProjectionUnverifiable {
+                    repository: target.repository.resource_uri(),
+                    reason: format!("Forgejo answered {status} for the writer projection"),
+                });
+            }
+            Err(err) => {
+                return Err(ForgejoError::BranchProtectionWriterProjectionUnverifiable {
+                    repository: target.repository.resource_uri(),
+                    reason: err.to_string(),
+                });
+            }
+        };
         let mut projection_gap = Vec::new();
         if let Some(identities) = &options.push_whitelist_usernames {
             for login in identities {
@@ -3441,6 +3466,7 @@ impl ForgejoClient {
                     target,
                     "push",
                     login,
+                    &writers,
                     &mut projection_gap,
                 )
                 .await?;
@@ -3453,6 +3479,7 @@ impl ForgejoClient {
                     target,
                     "merge",
                     login,
+                    &writers,
                     &mut projection_gap,
                 )
                 .await?;
@@ -3469,46 +3496,10 @@ impl ForgejoClient {
         target: &BranchTarget,
         list: &'static str,
         login: &str,
+        writers: &AssigneeListSummary,
         projection_gap: &mut Vec<String>,
     ) -> Result<(), ForgejoError> {
         let repository = target.repository.resource_uri();
-        let explicit = match self
-            .repo_user_is_collaborator(
-                token,
-                &target.repository.owner,
-                &target.repository.repo,
-                login,
-            )
-            .await
-        {
-            Ok(explicit) => explicit,
-            Err(ForgejoError::Api { status, .. }) if status == StatusCode::UNPROCESSABLE_ENTITY => {
-                return Err(ForgejoError::BranchProtectionIdentityUnknown {
-                    list,
-                    repository,
-                    login: login.to_string(),
-                });
-            }
-            Err(ForgejoError::Api { status, .. }) => {
-                return Err(ForgejoError::BranchProtectionIdentityUnverifiable {
-                    list,
-                    repository,
-                    login: login.to_string(),
-                    reason: format!("Forgejo answered {status} for the collaborator check"),
-                });
-            }
-            Err(err) => {
-                return Err(ForgejoError::BranchProtectionIdentityUnverifiable {
-                    list,
-                    repository,
-                    login: login.to_string(),
-                    reason: err.to_string(),
-                });
-            }
-        };
-        if !explicit && !projection_gap.iter().any(|existing| existing == login) {
-            projection_gap.push(login.to_string());
-        }
         let permission = match self
             .repo_user_permission(
                 token,
@@ -3550,6 +3541,29 @@ impl ForgejoClient {
                 login: login.to_string(),
                 permission,
             });
+        }
+        let visible = writers
+            .assignees
+            .iter()
+            .any(|writer| writer.eq_ignore_ascii_case(login));
+        if !visible {
+            if writers.truncated {
+                return Err(ForgejoError::BranchProtectionIdentityUnverifiable {
+                    list,
+                    repository,
+                    login: login.to_string(),
+                    reason: format!(
+                        "the writer projection is truncated at {} entries and cannot prove absence",
+                        writers.returned
+                    ),
+                });
+            }
+            if !projection_gap
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(login))
+            {
+                projection_gap.push(login.to_string());
+            }
         }
         Ok(())
     }
@@ -8130,9 +8144,11 @@ fn same_protection_identities(left: &[String], right: &[String]) -> bool {
 }
 
 /// Whitelist surfaces that this operation neither sets nor reads back. Forgejo
-/// can grant direct push or merge through teams and deploy keys, and its
-/// username projection reads only explicit repository readers. A success claim
-/// over such a rule would be unverifiable.
+/// can grant direct push or merge through teams and deploy keys. Its username
+/// projection reads materialized access readers, while the supported writer
+/// projection used by the preflight is the active write-access subset from the
+/// assignees endpoint. A success claim over an unmanaged surface would be
+/// unverifiable.
 fn unmanaged_protection_whitelists(readback: &ForgejoBranchProtection) -> Vec<&'static str> {
     let mut fields = Vec::new();
     if !readback.push_whitelist_teams.is_empty() {
@@ -10471,6 +10487,7 @@ mod tests {
         let server = std::thread::spawn(move || {
             let mut requests = Vec::new();
             let entries = std::collections::HashMap::new();
+            let writers = default_test_writers();
             let mut responses = responses;
             loop {
                 let (mut stream, _) = listener.accept().unwrap();
@@ -10491,7 +10508,7 @@ mod tests {
                     .split('?')
                     .next()
                     .unwrap_or_default();
-                if serve_preflight(&mut stream, path, &entries) {
+                if serve_preflight(&mut stream, path, &entries, &writers) {
                     continue;
                 }
                 let Some((status, body)) = responses.pop_front() else {
@@ -11974,8 +11991,24 @@ mod tests {
 
     #[derive(Clone, Copy)]
     struct PreflightEntry {
-        explicit: bool,
         permission: Option<&'static str>,
+    }
+
+    fn default_test_writers() -> Vec<String> {
+        [
+            "sa1",
+            "sa2",
+            "sa3",
+            "sa4",
+            "sa5",
+            "sa6",
+            "sa7",
+            "punch-ceo-agent",
+            "kentthoresen",
+        ]
+        .iter()
+        .map(|login| (*login).to_string())
+        .collect()
     }
 
     fn preflight_path(path: &str) -> Option<(&str, bool)> {
@@ -11991,48 +12024,47 @@ mod tests {
         stream: &mut std::net::TcpStream,
         path: &str,
         entries: &std::collections::HashMap<String, PreflightEntry>,
+        writers: &[String],
     ) -> bool {
-        let Some((login, is_permission)) = preflight_path(path) else {
-            return false;
-        };
-        let entry = entries.get(login).copied().unwrap_or(PreflightEntry {
-            explicit: true,
-            permission: Some("write"),
-        });
-        let Some(permission) = entry.permission else {
-            let body = r#"{"message":"user does not exist"}"#;
-            let status = if is_permission {
-                "404 Not Found"
-            } else {
-                "422 Unprocessable Entity"
-            };
-            let _ = write!(
-                stream,
-                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            return true;
-        };
-        if is_permission {
-            let body = format!(r#"{{"permission":"{permission}","user":{{"login":"{login}"}}}}"#);
+        if path.ends_with("/assignees") {
+            let body = serde_json::Value::Array(
+                writers
+                    .iter()
+                    .map(|login| serde_json::json!({"login": login}))
+                    .collect(),
+            )
+            .to_string();
             let _ = write!(
                 stream,
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
-        } else if entry.explicit {
-            let _ = write!(
-                stream,
-                "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-            );
-        } else {
-            let body = r#"{"message":"not found"}"#;
+            return true;
+        }
+        let Some((login, is_permission)) = preflight_path(path) else {
+            return false;
+        };
+        if !is_permission {
+            return false;
+        }
+        let entry = entries.get(login).copied().unwrap_or(PreflightEntry {
+            permission: Some("write"),
+        });
+        let Some(permission) = entry.permission else {
+            let body = r#"{"message":"user does not exist"}"#;
             let _ = write!(
                 stream,
                 "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
-        }
+            return true;
+        };
+        let body = format!(r#"{{"permission":"{permission}","user":{{"login":"{login}"}}}}"#);
+        let _ = write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
         true
     }
 
@@ -12044,12 +12076,33 @@ mod tests {
 
     impl ProtectionFixture {
         fn start(responses: Vec<(&str, serde_json::Value)>) -> Self {
-            Self::start_with_preflight(responses, std::collections::HashMap::new())
+            Self::start_with_writers(
+                responses,
+                std::collections::HashMap::new(),
+                default_test_writers(),
+            )
         }
 
         fn start_with_preflight(
             responses: Vec<(&str, serde_json::Value)>,
             entries: std::collections::HashMap<String, PreflightEntry>,
+        ) -> Self {
+            let mut writers = default_test_writers();
+            for login in entries.keys() {
+                if !writers
+                    .iter()
+                    .any(|writer| writer.eq_ignore_ascii_case(login))
+                {
+                    writers.push(login.clone());
+                }
+            }
+            Self::start_with_writers(responses, entries, writers)
+        }
+
+        fn start_with_writers(
+            responses: Vec<(&str, serde_json::Value)>,
+            entries: std::collections::HashMap<String, PreflightEntry>,
+            writers: Vec<String>,
         ) -> Self {
             use std::io::Read;
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -12096,7 +12149,7 @@ mod tests {
                         .split('?')
                         .next()
                         .unwrap_or_default();
-                    if serve_preflight(&mut stream, path, &entries) {
+                    if serve_preflight(&mut stream, path, &entries, &writers) {
                         continue;
                     }
                     let Some((status, body)) = responses.pop_front() else {
@@ -16346,7 +16399,6 @@ mod tests {
         entries.insert(
             "read-only-agent".to_string(),
             PreflightEntry {
-                explicit: true,
                 permission: Some("read"),
             },
         );
@@ -16384,10 +16436,7 @@ mod tests {
         let mut entries = std::collections::HashMap::new();
         entries.insert(
             "missing-agent".to_string(),
-            PreflightEntry {
-                explicit: true,
-                permission: None,
-            },
+            PreflightEntry { permission: None },
         );
         let fixture = ProtectionFixture::start_with_preflight(vec![], entries);
         let client = ForgejoClient::with_timeouts(
@@ -16460,16 +16509,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn branch_protection_allows_a_team_only_writer_in_the_reader_projection() {
+        let current = branch_protection_rule();
+        let mut after = current.clone();
+        after["push_whitelist_usernames"] = serde_json::json!(["team-writer"]);
+        let mut entries = std::collections::HashMap::new();
+        entries.insert(
+            "team-writer".to_string(),
+            PreflightEntry {
+                permission: Some("write"),
+            },
+        );
+        let fixture = ProtectionFixture::start_with_writers(
+            vec![
+                ("200 OK", current),
+                ("200 OK", after.clone()),
+                ("200 OK", after),
+            ],
+            entries,
+            vec!["team-writer".to_string()],
+        );
+        let client = ForgejoClient::with_timeouts(
+            format!("http://{}", fixture.address),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let options = UpdateBranchProtectionOptions::from_body(Some(
+            r#"{"required_approvals":1,"enable_push":true,"enable_push_whitelist":true,
+                "push_whitelist_usernames":["team-writer"]}"#,
+        ))
+        .unwrap();
+        let (update, status) = client
+            .update_branch_protection(
+                "fixture-token",
+                &BranchTarget::parse("Rawholding/Punch@main").unwrap(),
+                &options,
+            )
+            .await
+            .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(
+            update.change.after.push_whitelist_usernames,
+            vec!["team-writer".to_string()]
+        );
+        // A team-only writer has no collaboration row, but its access row is
+        // materialized and GetRepoReaders projects it. It must not be a gap.
+        assert!(update.change.projection_gap_identities.is_empty());
+        let requests = fixture.finish();
+        assert_eq!(
+            requests[1].0,
+            "PATCH /api/v1/repos/Rawholding/Punch/branch_protections/main HTTP/1.1\r\n"
+        );
+        assert_eq!(
+            requests[1].1["push_whitelist_usernames"],
+            serde_json::json!(["team-writer"])
+        );
+    }
+
+    #[tokio::test]
     async fn branch_protection_refuses_apply_for_a_known_projection_gap() {
         let mut entries = std::collections::HashMap::new();
         entries.insert(
             "punch-ceo-agent".to_string(),
             PreflightEntry {
-                explicit: false,
                 permission: Some("owner"),
             },
         );
-        let fixture = ProtectionFixture::start_with_preflight(vec![], entries);
+        let writers = default_test_writers()
+            .into_iter()
+            .filter(|login| login != "punch-ceo-agent")
+            .collect::<Vec<_>>();
+        let fixture = ProtectionFixture::start_with_writers(vec![], entries, writers);
         let client = ForgejoClient::with_timeouts(
             format!("http://{}", fixture.address),
             Duration::from_secs(5),
@@ -16508,13 +16619,17 @@ mod tests {
         entries.insert(
             "punch-ceo-agent".to_string(),
             PreflightEntry {
-                explicit: false,
                 permission: Some("owner"),
             },
         );
-        let fixture = ProtectionFixture::start_with_preflight(
+        let writers = default_test_writers()
+            .into_iter()
+            .filter(|login| login != "punch-ceo-agent")
+            .collect::<Vec<_>>();
+        let fixture = ProtectionFixture::start_with_writers(
             vec![("200 OK", branch_protection_rule())],
             entries,
+            writers,
         );
         let client = ForgejoClient::with_timeouts(
             format!("http://{}", fixture.address),

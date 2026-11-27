@@ -122,43 +122,6 @@ impl ForgejoClient {
         Ok(value.permission)
     }
 
-    /// Return whether the login is an explicit repository collaborator.
-    ///
-    /// Forgejo projects branch-protection whitelist names through
-    /// `GetRepoReaders`, which reads the explicit access table. A user who is
-    /// only an organization owner or team member can therefore be stored in the
-    /// whitelist while the API response omits the name.
-    pub(crate) async fn repo_user_is_collaborator(
-        &self,
-        token: &str,
-        owner: &str,
-        repo: &str,
-        username: &str,
-    ) -> Result<bool, ForgejoError> {
-        let url = format!(
-            "{}/api/v1/repos/{}/{}/collaborators/{}",
-            self.base_url,
-            owner,
-            repo,
-            super::percent_encode_path_segment(username)
-        );
-        let response = self
-            .collaborator_http
-            .get(url)
-            .header(reqwest::header::AUTHORIZATION, format!("token {token}"))
-            .send()
-            .await
-            .map_err(|_| invalid("repository collaborator preflight unavailable"))?;
-        match response.status() {
-            reqwest::StatusCode::NO_CONTENT => Ok(true),
-            reqwest::StatusCode::NOT_FOUND => Ok(false),
-            status => Err(ForgejoError::Api {
-                status,
-                body: "repository collaborator preflight refused".into(),
-            }),
-        }
-    }
-
     /// Return the effective repository permission for a login.
     pub(crate) async fn repo_user_permission(
         &self,

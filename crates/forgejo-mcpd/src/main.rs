@@ -7911,7 +7911,8 @@ fn forgejo_status_from_error(error: &ForgejoError) -> Option<u16> {
         | ForgejoError::BranchProtectionUnmanagedWhitelistsPresent { .. } => {
             Some(StatusCode::UNPROCESSABLE_ENTITY.as_u16())
         }
-        ForgejoError::BranchProtectionReadbackMismatch { .. } => {
+        ForgejoError::BranchProtectionReadbackMismatch { .. }
+        | ForgejoError::BranchProtectionWriterProjectionUnverifiable { .. } => {
             Some(StatusCode::BAD_GATEWAY.as_u16())
         }
         ForgejoError::PullRequestDraftPrefixUnknown | ForgejoError::PullRequestDraftTitleEmpty => {
@@ -13928,10 +13929,14 @@ mod tests {
         permissions
     }
 
-    fn default_branch_protection_explicit() -> std::collections::HashSet<String> {
+    fn default_branch_protection_readers() -> std::collections::HashSet<String> {
         default_branch_protection_permissions()
             .into_keys()
             .collect::<std::collections::HashSet<_>>()
+    }
+
+    fn default_branch_protection_writers() -> std::collections::HashSet<String> {
+        default_branch_protection_readers()
     }
 
     struct BranchProtectionMock {
@@ -13946,14 +13951,16 @@ mod tests {
             Self::spawn_with_contract(
                 current,
                 default_branch_protection_permissions(),
-                default_branch_protection_explicit(),
+                default_branch_protection_readers(),
+                default_branch_protection_writers(),
             )
         }
 
         fn spawn_with_contract(
             current: serde_json::Value,
             permissions: std::collections::HashMap<String, String>,
-            explicit: std::collections::HashSet<String>,
+            projected_readers: std::collections::HashSet<String>,
+            writers: std::collections::HashSet<String>,
         ) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             listener.set_nonblocking(true).unwrap();
@@ -13962,12 +13969,14 @@ mod tests {
             let current = Arc::new(Mutex::new(Some(current)));
             let requests = Arc::new(Mutex::new(Vec::new()));
             let permissions = Arc::new(Mutex::new(permissions));
-            let explicit = Arc::new(Mutex::new(explicit));
+            let projected_readers = Arc::new(Mutex::new(projected_readers));
+            let writers = Arc::new(Mutex::new(writers));
             let thread_stop = Arc::clone(&stop);
             let thread_current = Arc::clone(&current);
             let thread_requests = Arc::clone(&requests);
             let thread_permissions = Arc::clone(&permissions);
-            let thread_explicit = Arc::clone(&explicit);
+            let thread_readers = Arc::clone(&projected_readers);
+            let thread_writers = Arc::clone(&writers);
             std::thread::spawn(move || {
                 while !thread_stop.load(Ordering::Relaxed) {
                     match listener.accept() {
@@ -13977,7 +13986,8 @@ mod tests {
                                 &thread_current,
                                 &thread_requests,
                                 &thread_permissions,
-                                &thread_explicit,
+                                &thread_readers,
+                                &thread_writers,
                             );
                         }
                         Err(err) if err.kind() == ErrorKind::WouldBlock => {
@@ -14010,7 +14020,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .iter()
-                .filter(|line| !line.contains("/collaborators/"))
+                .filter(|line| !line.contains("/collaborators/") && !line.contains("/assignees"))
                 .cloned()
                 .collect()
         }
@@ -14029,7 +14039,7 @@ mod tests {
 
     fn project_branch_protection_whitelists(
         rule: &mut serde_json::Value,
-        explicit: &std::collections::HashSet<String>,
+        projected_readers: &std::collections::HashSet<String>,
     ) {
         for field in ["push_whitelist_usernames", "merge_whitelist_usernames"] {
             let projected = rule[field]
@@ -14038,7 +14048,9 @@ mod tests {
                     values
                         .iter()
                         .filter(|value| {
-                            value.as_str().is_some_and(|login| explicit.contains(login))
+                            value
+                                .as_str()
+                                .is_some_and(|login| projected_readers.contains(login))
                         })
                         .cloned()
                         .collect::<Vec<_>>()
@@ -14088,7 +14100,8 @@ mod tests {
         current: &Mutex<Option<serde_json::Value>>,
         requests: &Mutex<Vec<String>>,
         permissions: &Mutex<std::collections::HashMap<String, String>>,
-        explicit: &Mutex<std::collections::HashSet<String>>,
+        projected_readers: &Mutex<std::collections::HashSet<String>>,
+        writers: &Mutex<std::collections::HashSet<String>>,
     ) -> std::io::Result<()> {
         stream.set_nonblocking(false)?;
         stream.set_read_timeout(Some(Duration::from_secs(2)))?;
@@ -14122,6 +14135,17 @@ mod tests {
             .unwrap_or_default();
         let rule = "/api/v1/repos/Rawholding/Punch/branch_protections/main";
         let collection = "/api/v1/repos/Rawholding/Punch/branch_protections";
+        if method == "GET" && path.ends_with("/assignees") {
+            let body = serde_json::Value::Array(
+                writers
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|login| serde_json::json!({"login": login}))
+                    .collect(),
+            );
+            return write_branch_protection_mock_response(stream, "200 OK", &body);
+        }
         if let Some((login, is_permission)) = branch_protection_login(path) {
             let permission = permissions.lock().unwrap().get(login).cloned();
             let (status, body) = match permission {
@@ -14133,31 +14157,23 @@ mod tests {
                     },
                     serde_json::json!({"message": "user does not exist"}),
                 ),
-                Some(permission) => {
-                    if is_permission {
-                        (
-                            "200 OK",
-                            serde_json::json!({
-                                "permission": permission,
-                                "user": {"login": login}
-                            }),
-                        )
-                    } else if explicit.lock().unwrap().contains(login) {
-                        ("204 No Content", serde_json::Value::Null)
-                    } else {
-                        (
-                            "404 Not Found",
-                            serde_json::json!({"message": "not a collaborator"}),
-                        )
-                    }
-                }
+                Some(permission) => (
+                    "200 OK",
+                    serde_json::json!({
+                        "permission": permission,
+                        "user": {"login": login}
+                    }),
+                ),
             };
             return write_branch_protection_mock_response(stream, status, &body);
         }
         let (status, body) = if method == "GET" && path == rule {
             match current.lock().unwrap().clone() {
                 Some(mut value) => {
-                    project_branch_protection_whitelists(&mut value, &explicit.lock().unwrap());
+                    project_branch_protection_whitelists(
+                        &mut value,
+                        &projected_readers.lock().unwrap(),
+                    );
                     ("200 OK", value)
                 }
                 None => ("404 Not Found", serde_json::json!({"message": "not found"})),
@@ -14221,7 +14237,8 @@ mod tests {
     #[test]
     fn branch_protection_projection_can_hide_a_stored_identity() {
         // Forgejo 17.0.1 converts stored `WhitelistUserIDs` to names through
-        // `GetRepoReaders` (the explicit access table), while `CanUserPush`
+        // `GetRepoReaders` (materialized access rows, including team membership),
+        // while `CanUserPush`
         // reads the stored ids. A stored owner/team identity can therefore be
         // absent from the API response while `user_can_push` is true.
         let stored = serde_json::json!({
