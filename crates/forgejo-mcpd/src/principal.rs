@@ -131,6 +131,15 @@ impl PrincipalMapper {
         }
         Ok(mapping)
     }
+
+    /// Resolve an enabled mapping by its Forgejo login. Used to attribute an
+    /// approval to an independent reviewer whose review was read from Forgejo
+    /// rather than to the principal that called the gateway.
+    pub fn mapping_for_login(&self, login: &str) -> Option<&PrincipalMapping> {
+        self.mappings
+            .values()
+            .find(|mapping| mapping.enabled && mapping.forgejo_login.eq_ignore_ascii_case(login))
+    }
 }
 
 fn validate_required(field: &'static str, value: &str) -> Result<(), PrincipalMapError> {

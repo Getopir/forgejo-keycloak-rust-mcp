@@ -185,6 +185,14 @@ struct Args {
     /// gateway keeps the pre-reservation approval behavior.
     #[arg(long, env = "FORGEJO_MCPD_REQUIRE_MERGE_RESERVATION")]
     require_merge_reservation: bool,
+    /// Admit a merge from an existing independent `APPROVED` review at the exact
+    /// head plus non-blocking required checks in the same call. The approval
+    /// record is attributed to the independent reviewer, never to the executor,
+    /// so the approver/executor separation is preserved without waking a
+    /// separate approver session per merge. Requires the governed merge
+    /// reservation and an approval store.
+    #[arg(long, env = "FORGEJO_MCPD_STANDING_MERGE_APPROVAL")]
+    standing_merge_approval: bool,
     #[arg(long, env = "FORGEJO_MCPD_CONTENT_STAGING_DIR")]
     content_staging_dir: Option<PathBuf>,
     #[arg(long, env = "FORGEJO_MCPD_RUNNER_TOKEN_DIR")]
@@ -286,6 +294,7 @@ struct AppState {
     max_pr_diagnostic_input_bytes: usize,
     approval_store: Option<ApprovalStore>,
     require_merge_reservation: bool,
+    standing_merge_approval: bool,
     content_staging_store: Option<ContentStagingStore>,
     runner_token_store: Option<RunnerTokenStore>,
     pr_queue: PrQueueStore,
@@ -553,6 +562,14 @@ async fn main() -> anyhow::Result<()> {
         runner_tokens::MIN_RUNNER_TOKEN_TTL_SECONDS,
         runner_tokens::MAX_RUNNER_TOKEN_TTL_SECONDS
     );
+    ensure!(
+        !args.standing_merge_approval || args.require_merge_reservation,
+        "--standing-merge-approval requires --require-merge-reservation; the standing rule is an admission path for the governed merge reservation"
+    );
+    ensure!(
+        !args.standing_merge_approval || args.approval_store.is_some(),
+        "--standing-merge-approval requires --approval-store; the admitted merge must persist one approval record"
+    );
     let discovery_url = args.discovery_url.clone().unwrap_or_else(|| {
         format!(
             "{}/.well-known/openid-configuration",
@@ -625,6 +642,7 @@ async fn main() -> anyhow::Result<()> {
             .as_ref()
             .map(|path| ApprovalStore::new(path.clone(), args.approval_ttl_seconds)),
         require_merge_reservation: args.require_merge_reservation,
+        standing_merge_approval: args.standing_merge_approval,
         content_staging_store,
         runner_token_store,
         pr_queue,
@@ -4443,7 +4461,7 @@ async fn merge_pull_request_response(
     request_id: Uuid,
     state: AppState,
     principal: identity::Principal,
-    body: McpProbeRequest,
+    mut body: McpProbeRequest,
     decision: policy::PolicyDecision,
 ) -> axum::response::Response {
     let target = match parse_numbered_target(&body, request_id) {
@@ -4539,6 +4557,49 @@ async fn merge_pull_request_response(
         AuditDecision::Allow,
         None,
     );
+    if state.require_merge_reservation
+        && state.standing_merge_approval
+        && body.approval_id.is_none()
+    {
+        let target_text = body.target.clone().unwrap_or_default();
+        match admit_standing_merge_approval(
+            request_id,
+            &state,
+            &principal,
+            &body,
+            &decision,
+            &access.mapping,
+            &target_text,
+            &target,
+            &access,
+            store,
+        )
+        .await
+        {
+            Ok(StandingMergeAdmission::Admitted(approval_id)) => {
+                body.approval_id = Some(approval_id.to_string());
+            }
+            Ok(StandingMergeAdmission::AlreadyMerged(readback)) => {
+                let result = serde_json::json!({
+                    "already_merged": true,
+                    "merged": false,
+                    "standing_approval": {"admitted": false},
+                    "readback": readback,
+                });
+                return merge_success_response(
+                    request_id,
+                    &state,
+                    principal,
+                    body,
+                    &decision,
+                    &access.mapping,
+                    result,
+                    "the pull request was already merged by another party; no approval record was created and no merge was executed",
+                );
+            }
+            Err(response) => return response,
+        }
+    }
     let claimed_approval_id = body
         .approval_id
         .as_deref()
@@ -9353,6 +9414,405 @@ fn governed_merge_refusal(
     error_response(status, request_id, message)
 }
 
+/// The identity and ordered observations shared by the explicit
+/// `create_approval` path and the standing merge-approval path.
+struct MergeAdmission {
+    live_head: String,
+    base_branch: String,
+    reviewer: String,
+    checks: Vec<ApprovalCheck>,
+}
+
+/// Why no independent approval could be selected from the reviews read at the
+/// current head. Every variant names the failed condition instead of folding it
+/// into a generic refusal.
+#[derive(Debug, PartialEq, Eq)]
+enum IndependentReviewRefusal {
+    AuthorOnly(String),
+    ExecutorOnly(String),
+    NotOfficial(String),
+    PinnedElsewhere { reviewer: String, commit_id: String },
+    Missing,
+}
+
+/// Select the independent `APPROVED` review that can serve as a merge approval:
+/// an official, non-dismissed, non-stale review pinned to the exact head whose
+/// reviewer is neither the pull-request author nor the executor.
+fn select_independent_review(
+    reviews: &[forgejo::PullRequestReviewSummary],
+    live_head: &str,
+    author: Option<&str>,
+    executor_login: Option<&str>,
+) -> Result<(String, i64), IndependentReviewRefusal> {
+    let mut author_only = None;
+    let mut executor_only = None;
+    let mut not_official = None;
+    let mut pinned_elsewhere = None;
+    for review in reviews {
+        if review.state.as_deref() != Some("APPROVED")
+            || review.dismissed == Some(true)
+            || review.stale == Some(true)
+        {
+            continue;
+        }
+        let Some(login) = review.user.as_deref() else {
+            continue;
+        };
+        let at_head = review
+            .commit_id
+            .as_deref()
+            .map(|commit| commit.eq_ignore_ascii_case(live_head))
+            .unwrap_or(false);
+        if !at_head {
+            pinned_elsewhere.get_or_insert_with(|| {
+                (
+                    login.to_string(),
+                    review.commit_id.clone().unwrap_or_default(),
+                )
+            });
+            continue;
+        }
+        if review.official != Some(true) {
+            not_official.get_or_insert_with(|| login.to_string());
+            continue;
+        }
+        if author.is_some_and(|author| author == login) {
+            author_only.get_or_insert_with(|| login.to_string());
+            continue;
+        }
+        if executor_login.is_some_and(|executor| executor == login) {
+            executor_only.get_or_insert_with(|| login.to_string());
+            continue;
+        }
+        return Ok((login.to_string(), review.id));
+    }
+    Err(author_only
+        .map(IndependentReviewRefusal::AuthorOnly)
+        .or(executor_only.map(IndependentReviewRefusal::ExecutorOnly))
+        .or(not_official.map(IndependentReviewRefusal::NotOfficial))
+        .or(pinned_elsewhere.map(|(reviewer, commit_id)| {
+            IndependentReviewRefusal::PinnedElsewhere {
+                reviewer,
+                commit_id,
+            }
+        }))
+        .unwrap_or(IndependentReviewRefusal::Missing))
+}
+
+/// Name the failed independence condition and the HTTP class that reports it.
+fn independent_review_refusal(
+    refusal: &IndependentReviewRefusal,
+    live_head: &str,
+) -> (StatusCode, String) {
+    match refusal {
+        IndependentReviewRefusal::AuthorOnly(reviewer) => (
+            StatusCode::CONFLICT,
+            format!(
+                "the only APPROVED review at head {live_head} is authored by the pull-request author {reviewer}; an independent review by a different identity is required"
+            ),
+        ),
+        IndependentReviewRefusal::ExecutorOnly(reviewer) => (
+            StatusCode::FORBIDDEN,
+            format!(
+                "the only APPROVED review at head {live_head} belongs to the merge executor {reviewer}; the approver and executor must be different mapped principals"
+            ),
+        ),
+        IndependentReviewRefusal::NotOfficial(reviewer) => (
+            StatusCode::CONFLICT,
+            format!(
+                "the only APPROVED review at head {live_head} by {reviewer} is not an official review; an official independent approval is required"
+            ),
+        ),
+        IndependentReviewRefusal::PinnedElsewhere {
+            reviewer,
+            commit_id,
+        } => (
+            StatusCode::CONFLICT,
+            format!(
+                "the APPROVED review by {reviewer} is pinned to head {commit_id} but the pull request head is {live_head}; a new approval at the current head is required"
+            ),
+        ),
+        IndependentReviewRefusal::Missing => (
+            StatusCode::CONFLICT,
+            format!(
+                "no independent APPROVED review is pinned to the exact head {live_head}; no approval record was created"
+            ),
+        ),
+    }
+}
+
+enum MergeAdmissionOutcome {
+    Admissible(MergeAdmission),
+    AlreadyMerged(Box<PullRequestReadback>),
+}
+
+/// Observe the ordered pre-merge conditions for one pull request. `executor_login`
+/// is the mapped Forgejo login that would execute the merge; `None` leaves the
+/// approver/executor separation to the consumption step, which is how the
+/// explicit `create_approval` path behaves.
+#[allow(clippy::too_many_arguments)]
+async fn observe_merge_admission(
+    request_id: Uuid,
+    state: &AppState,
+    principal: &identity::Principal,
+    mapping: &PrincipalMapping,
+    body: &McpProbeRequest,
+    decision: &policy::PolicyDecision,
+    target_text: &str,
+    target: &NumberedTarget,
+    access: &ForgejoAccess,
+    executor_login: Option<&str>,
+) -> Result<MergeAdmissionOutcome, axum::response::Response> {
+    let (readback, _) = match access
+        .forgejo
+        .pull_request_readback(&access.token, target)
+        .await
+    {
+        Ok(result) => result,
+        Err(err) => {
+            audit_decision(
+                request_id,
+                principal,
+                Some(mapping),
+                body,
+                decision,
+                AuditDecision::Deny,
+                None,
+            );
+            return Err(forgejo_error_response(
+                request_id,
+                "Forgejo pull-request readback failed",
+                err,
+            ));
+        }
+    };
+    if readback.merged == Some(true) {
+        return Ok(MergeAdmissionOutcome::AlreadyMerged(Box::new(readback)));
+    }
+    if readback.state.as_deref() != Some("open") {
+        return Err(governed_merge_refusal(
+            request_id,
+            principal,
+            mapping,
+            body,
+            decision,
+            StatusCode::CONFLICT,
+            &format!(
+                "pull request {target_text} is not open (state={}); no approval record was created",
+                readback.state.as_deref().unwrap_or("unknown")
+            ),
+        ));
+    }
+    let mut checks = vec![merge_reservation_check(
+        "pull_request_state",
+        "open_and_unmerged",
+        None,
+    )];
+    let Some(live_head) = readback.head_sha.clone() else {
+        return Err(governed_merge_refusal(
+            request_id,
+            principal,
+            mapping,
+            body,
+            decision,
+            StatusCode::BAD_GATEWAY,
+            "Forgejo pull-request readback did not include a head revision; no approval record was created",
+        ));
+    };
+    let requested_head = MergePullRequestOptions::from_body(body.body.as_deref())
+        .ok()
+        .and_then(|options| options.head_commit_id.clone());
+    if let Some(requested) = requested_head.as_deref()
+        && !requested.eq_ignore_ascii_case(&live_head)
+    {
+        return Err(governed_merge_refusal(
+            request_id,
+            principal,
+            mapping,
+            body,
+            decision,
+            StatusCode::CONFLICT,
+            &format!(
+                "the approval body binds head {requested} but the pull request head is {live_head}; no approval record was created"
+            ),
+        ));
+    }
+    checks.push(merge_reservation_check(
+        "exact_head",
+        live_head.clone(),
+        requested_head.clone(),
+    ));
+    let author = readback.pull_request.author.clone();
+    let mut reviews = Vec::new();
+    let mut page = 1u32;
+    loop {
+        let (page_result, _) = match access
+            .forgejo
+            .list_pull_request_reviews(
+                &access.token,
+                target,
+                PageRequest {
+                    page,
+                    limit: MERGE_RESERVATION_REVIEW_PAGE_SIZE,
+                },
+                state.max_pr_diagnostic_input_bytes,
+            )
+            .await
+        {
+            Ok(result) => result,
+            Err(err) => {
+                audit_decision(
+                    request_id,
+                    principal,
+                    Some(mapping),
+                    body,
+                    decision,
+                    AuditDecision::Deny,
+                    None,
+                );
+                return Err(forgejo_error_response(
+                    request_id,
+                    "Forgejo pull-request review readback failed",
+                    err,
+                ));
+            }
+        };
+        let next_cursor = page_result.next_cursor.clone();
+        reviews.extend(page_result.items);
+        match next_cursor {
+            Some(_) if page < MERGE_RESERVATION_MAX_REVIEW_PAGES => page += 1,
+            _ => break,
+        }
+    }
+    let (reviewer, review_id) =
+        match select_independent_review(&reviews, &live_head, author.as_deref(), executor_login) {
+            Ok(selected) => selected,
+            Err(refusal) => {
+                let (status, message) = independent_review_refusal(&refusal, &live_head);
+                return Err(governed_merge_refusal(
+                    request_id, principal, mapping, body, decision, status, &message,
+                ));
+            }
+        };
+    checks.push(merge_reservation_check(
+        "independent_review",
+        format!("approved by {reviewer} at {live_head}"),
+        Some(format!("review_id={review_id}")),
+    ));
+    let Some(base_branch) = readback
+        .pull_request
+        .base
+        .as_ref()
+        .and_then(|base| base.ref_name.clone())
+    else {
+        return Err(governed_merge_refusal(
+            request_id,
+            principal,
+            mapping,
+            body,
+            decision,
+            StatusCode::CONFLICT,
+            "the pull request base branch is unknown; no approval record was created",
+        ));
+    };
+    let (required, _) = match access
+        .forgejo
+        .required_checks(
+            &access.token,
+            &BranchTarget {
+                repository: target.repository.clone(),
+                branch: base_branch.clone(),
+            },
+        )
+        .await
+    {
+        Ok(result) => result,
+        Err(err) => {
+            audit_decision(
+                request_id,
+                principal,
+                Some(mapping),
+                body,
+                decision,
+                AuditDecision::Deny,
+                None,
+            );
+            return Err(forgejo_error_response(
+                request_id,
+                "Forgejo required-check readback failed",
+                err,
+            ));
+        }
+    };
+    if required.required_contexts_truncated {
+        return Err(governed_merge_refusal(
+            request_id,
+            principal,
+            mapping,
+            body,
+            decision,
+            StatusCode::CONFLICT,
+            "the required check list is truncated; no approval record was created",
+        ));
+    }
+    if required.enable_status_check != Some(true) || required.required_contexts.is_empty() {
+        checks.push(merge_reservation_check(
+            "required_checks",
+            "no_required_contexts",
+            Some(format!("branch {base_branch}")),
+        ));
+    } else {
+        let (summary, _) = match access
+            .forgejo
+            .pull_request_checks(&access.token, target)
+            .await
+        {
+            Ok(result) => result,
+            Err(err) => {
+                audit_decision(
+                    request_id,
+                    principal,
+                    Some(mapping),
+                    body,
+                    decision,
+                    AuditDecision::Deny,
+                    None,
+                );
+                return Err(forgejo_error_response(
+                    request_id,
+                    "Forgejo pull-request check readback failed",
+                    err,
+                ));
+            }
+        };
+        if let Some(refusal) = required_check_admission_refusal(&summary, &required, &live_head) {
+            return Err(governed_merge_refusal(
+                request_id,
+                principal,
+                mapping,
+                body,
+                decision,
+                StatusCode::CONFLICT,
+                &refusal,
+            ));
+        }
+        checks.push(merge_reservation_check(
+            "required_checks",
+            format!(
+                "{} required context(s) non-blocking",
+                required.required_contexts.len()
+            ),
+            Some(required.required_contexts.join(", ")),
+        ));
+    }
+    Ok(MergeAdmissionOutcome::Admissible(MergeAdmission {
+        live_head,
+        base_branch,
+        reviewer,
+        checks,
+    }))
+}
+
 /// Admit a merge approval only after the ordered pre-merge checks and then, as
 /// the final step, acquire the pull request's single atomic reservation. The
 /// record itself is the reservation: it carries the owner, timestamps, expiry,
@@ -9387,269 +9847,38 @@ async fn governed_merge_approval_response(
         Ok(access) => access,
         Err(response) => return response,
     };
-    let (readback, _) = match access
-        .forgejo
-        .pull_request_readback(&access.token, &target)
-        .await
-    {
-        Ok(result) => result,
-        Err(err) => {
-            audit_decision(
-                request_id,
-                &principal,
-                Some(&mapping),
-                &body,
-                &decision,
-                AuditDecision::Deny,
-                None,
-            );
-            return forgejo_error_response(request_id, "Forgejo pull-request readback failed", err);
-        }
-    };
-    if readback.merged == Some(true) {
-        let cleaned = match store.revoke_other_merge_records(
-            &merge_reservation_key(&target),
-            Some(&target_text),
-            Uuid::nil(),
-            "pull request already merged before approval",
-        ) {
-            Ok(ids) => ids.len(),
-            Err(err) => {
-                warn!(
-                    request_id = %request_id,
-                    error = %err,
-                    "unused merge approval cleanup failed for an already merged pull request"
-                );
-                0
-            }
-        };
-        return governed_merge_refusal(
-            request_id,
-            &principal,
-            &mapping,
-            &body,
-            &decision,
-            StatusCode::CONFLICT,
-            &format!(
-                "pull request {target_text} is already merged; no approval record was created and {cleaned} unused merge record(s) were revoked"
-            ),
-        );
-    }
-    if readback.state.as_deref() != Some("open") {
-        return governed_merge_refusal(
-            request_id,
-            &principal,
-            &mapping,
-            &body,
-            &decision,
-            StatusCode::CONFLICT,
-            &format!(
-                "pull request {target_text} is not open (state={}); no approval record was created",
-                readback.state.as_deref().unwrap_or("unknown")
-            ),
-        );
-    }
-    let mut checks = vec![merge_reservation_check(
-        "pull_request_state",
-        "open_and_unmerged",
+    let admission = match observe_merge_admission(
+        request_id,
+        &state,
+        &principal,
+        &mapping,
+        &body,
+        &decision,
+        &target_text,
+        &target,
+        &access,
         None,
-    )];
-    let Some(live_head) = readback.head_sha.clone() else {
-        return governed_merge_refusal(
-            request_id,
-            &principal,
-            &mapping,
-            &body,
-            &decision,
-            StatusCode::BAD_GATEWAY,
-            "Forgejo pull-request readback did not include a head revision; no approval record was created",
-        );
-    };
-    let requested_head = MergePullRequestOptions::from_body(body.body.as_deref())
-        .ok()
-        .and_then(|options| options.head_commit_id.clone());
-    if let Some(requested) = requested_head.as_deref()
-        && !requested.eq_ignore_ascii_case(&live_head)
+    )
+    .await
     {
-        return governed_merge_refusal(
-            request_id,
-            &principal,
-            &mapping,
-            &body,
-            &decision,
-            StatusCode::CONFLICT,
-            &format!(
-                "the approval body binds head {requested} but the pull request head is {live_head}; no approval record was created"
-            ),
-        );
-    }
-    checks.push(merge_reservation_check(
-        "exact_head",
-        live_head.clone(),
-        requested_head.clone(),
-    ));
-    let author = readback.pull_request.author.clone();
-    let mut page = 1u32;
-    let independent_reviewer = loop {
-        let (reviews, _) = match access
-            .forgejo
-            .list_pull_request_reviews(
-                &access.token,
-                &target,
-                PageRequest {
-                    page,
-                    limit: MERGE_RESERVATION_REVIEW_PAGE_SIZE,
-                },
-                state.max_pr_diagnostic_input_bytes,
-            )
-            .await
-        {
-            Ok(result) => result,
-            Err(err) => {
-                audit_decision(
-                    request_id,
-                    &principal,
-                    Some(&mapping),
-                    &body,
-                    &decision,
-                    AuditDecision::Deny,
-                    None,
-                );
-                return forgejo_error_response(
-                    request_id,
-                    "Forgejo pull-request review readback failed",
-                    err,
-                );
-            }
-        };
-        let reviewer = reviews
-            .items
-            .iter()
-            .find(|review| {
-                review.state.as_deref() == Some("APPROVED")
-                    && review.dismissed != Some(true)
-                    && review.stale != Some(true)
-                    && review
-                        .commit_id
-                        .as_deref()
-                        .map(|commit| commit.eq_ignore_ascii_case(&live_head))
-                        .unwrap_or(false)
-                    && review.user.as_deref() != author.as_deref()
-            })
-            .and_then(|review| review.user.clone());
-        if let Some(reviewer) = reviewer {
-            break Some(reviewer);
-        }
-        match &reviews.next_cursor {
-            Some(_) if page < MERGE_RESERVATION_MAX_REVIEW_PAGES => page += 1,
-            _ => break None,
-        }
-    };
-    let Some(independent_reviewer) = independent_reviewer else {
-        return governed_merge_refusal(
-            request_id,
-            &principal,
-            &mapping,
-            &body,
-            &decision,
-            StatusCode::CONFLICT,
-            &format!(
-                "no independent APPROVED review is pinned to the exact head {live_head}; no approval record was created"
-            ),
-        );
-    };
-    checks.push(merge_reservation_check(
-        "independent_review",
-        format!("approved by {independent_reviewer} at {live_head}"),
-        None,
-    ));
-    let Some(base_branch) = readback
-        .pull_request
-        .base
-        .as_ref()
-        .and_then(|base| base.ref_name.clone())
-    else {
-        return governed_merge_refusal(
-            request_id,
-            &principal,
-            &mapping,
-            &body,
-            &decision,
-            StatusCode::CONFLICT,
-            "the pull request base branch is unknown; no approval record was created",
-        );
-    };
-    let (required, _) = match access
-        .forgejo
-        .required_checks(
-            &access.token,
-            &BranchTarget {
-                repository: target.repository.clone(),
-                branch: base_branch.clone(),
-            },
-        )
-        .await
-    {
-        Ok(result) => result,
-        Err(err) => {
-            audit_decision(
-                request_id,
-                &principal,
-                Some(&mapping),
-                &body,
-                &decision,
-                AuditDecision::Deny,
-                None,
-            );
-            return forgejo_error_response(
-                request_id,
-                "Forgejo required-check readback failed",
-                err,
-            );
-        }
-    };
-    if required.required_contexts_truncated {
-        return governed_merge_refusal(
-            request_id,
-            &principal,
-            &mapping,
-            &body,
-            &decision,
-            StatusCode::CONFLICT,
-            "the required check list is truncated; no approval record was created",
-        );
-    }
-    if required.enable_status_check != Some(true) || required.required_contexts.is_empty() {
-        checks.push(merge_reservation_check(
-            "required_checks",
-            "no_required_contexts",
-            Some(format!("branch {base_branch}")),
-        ));
-    } else {
-        let (summary, _) = match access
-            .forgejo
-            .pull_request_checks(&access.token, &target)
-            .await
-        {
-            Ok(result) => result,
-            Err(err) => {
-                audit_decision(
-                    request_id,
-                    &principal,
-                    Some(&mapping),
-                    &body,
-                    &decision,
-                    AuditDecision::Deny,
-                    None,
-                );
-                return forgejo_error_response(
-                    request_id,
-                    "Forgejo pull-request check readback failed",
-                    err,
-                );
-            }
-        };
-        if let Some(refusal) = required_check_admission_refusal(&summary, &required, &live_head) {
+        Ok(MergeAdmissionOutcome::Admissible(admission)) => admission,
+        Ok(MergeAdmissionOutcome::AlreadyMerged(_)) => {
+            let cleaned = match store.revoke_other_merge_records(
+                &merge_reservation_key(&target),
+                Some(&target_text),
+                Uuid::nil(),
+                "pull request already merged before approval",
+            ) {
+                Ok(ids) => ids.len(),
+                Err(err) => {
+                    warn!(
+                        request_id = %request_id,
+                        error = %err,
+                        "unused merge approval cleanup failed for an already merged pull request"
+                    );
+                    0
+                }
+            };
             return governed_merge_refusal(
                 request_id,
                 &principal,
@@ -9657,27 +9886,24 @@ async fn governed_merge_approval_response(
                 &body,
                 &decision,
                 StatusCode::CONFLICT,
-                &refusal,
+                &format!(
+                    "pull request {target_text} is already merged; no approval record was created and {cleaned} unused merge record(s) were revoked"
+                ),
             );
         }
-        checks.push(merge_reservation_check(
-            "required_checks",
-            format!(
-                "{} required context(s) non-blocking",
-                required.required_contexts.len()
-            ),
-            Some(required.required_contexts.join(", ")),
-        ));
-    }
+        Err(response) => return response,
+    };
+    let mut checks = admission.checks;
     // The reservation is the last admission check, so the slot is held for the
     // shortest possible time and only after every other answer was observed.
     checks.push(merge_reservation_check("reservation", "acquired", None));
     let context = approval::MergeReservationContext {
         reservation_key: merge_reservation_key(&target),
-        head: Some(live_head.clone()),
-        base: Some(base_branch.clone()),
+        head: Some(admission.live_head.clone()),
+        base: Some(admission.base_branch.clone()),
         checks: checks.clone(),
         takeover_reason: body.takeover_reason.clone(),
+        approver: None,
     };
     let grant = match store.create_with_reservation(
         "merge_pull_request",
@@ -9775,6 +10001,181 @@ async fn governed_merge_approval_response(
         }),
     )
         .into_response()
+}
+
+enum StandingMergeAdmission {
+    Admitted(Uuid),
+    AlreadyMerged(Box<PullRequestReadback>),
+}
+
+/// Admit a merge from an independent `APPROVED` review at the exact head plus
+/// non-blocking required checks, in the same request that merges. The approval
+/// record names the independent reviewer as its approver, never the executor,
+/// so `approver != executor` still holds and the executor cannot approve its
+/// own merge.
+#[allow(clippy::too_many_arguments)]
+async fn admit_standing_merge_approval(
+    request_id: Uuid,
+    state: &AppState,
+    principal: &identity::Principal,
+    body: &McpProbeRequest,
+    decision: &policy::PolicyDecision,
+    mapping: &PrincipalMapping,
+    target_text: &str,
+    target: &NumberedTarget,
+    access: &ForgejoAccess,
+    store: &ApprovalStore,
+) -> Result<StandingMergeAdmission, axum::response::Response> {
+    let admission = match observe_merge_admission(
+        request_id,
+        state,
+        principal,
+        mapping,
+        body,
+        decision,
+        target_text,
+        target,
+        access,
+        Some(&mapping.forgejo_login),
+    )
+    .await
+    {
+        Ok(MergeAdmissionOutcome::Admissible(admission)) => admission,
+        Ok(MergeAdmissionOutcome::AlreadyMerged(readback)) => {
+            if let Err(err) = store.revoke_other_merge_records(
+                &merge_reservation_key(target),
+                Some(target_text),
+                Uuid::nil(),
+                "pull request already merged before standing approval",
+            ) {
+                warn!(
+                    request_id = %request_id,
+                    error = %err,
+                    "unused merge approval cleanup failed for an already merged pull request"
+                );
+            }
+            return Ok(StandingMergeAdmission::AlreadyMerged(readback));
+        }
+        Err(response) => return Err(response),
+    };
+    let mut checks = admission.checks;
+    checks.push(merge_reservation_check(
+        "approver_executor_distinct",
+        format!(
+            "reviewer {} differs from executor {}",
+            admission.reviewer, mapping.forgejo_login
+        ),
+        None,
+    ));
+    // The reservation is the last admission check, so the slot is held for the
+    // shortest possible time and only after every other answer was observed.
+    checks.push(merge_reservation_check("reservation", "acquired", None));
+    let approver = match state
+        .principal_mapper
+        .as_ref()
+        .and_then(|mapper| mapper.mapping_for_login(&admission.reviewer))
+    {
+        Some(reviewer_mapping) => approval::MergeApprover {
+            issuer: reviewer_mapping.issuer.clone(),
+            subject: reviewer_mapping.subject.clone(),
+            forgejo_login: reviewer_mapping.forgejo_login.clone(),
+            forgejo_user_id: reviewer_mapping.forgejo_user_id,
+        },
+        None => approval::MergeApprover {
+            issuer: "forgejo".to_string(),
+            subject: admission.reviewer.clone(),
+            forgejo_login: admission.reviewer.clone(),
+            forgejo_user_id: None,
+        },
+    };
+    let context = approval::MergeReservationContext {
+        reservation_key: merge_reservation_key(target),
+        head: Some(admission.live_head.clone()),
+        base: Some(admission.base_branch.clone()),
+        checks: checks.clone(),
+        takeover_reason: body.takeover_reason.clone(),
+        approver: Some(approver),
+    };
+    let grant = match store.create_with_reservation(
+        "merge_pull_request",
+        body,
+        principal,
+        mapping,
+        &context,
+    ) {
+        Ok(grant) => grant,
+        Err(ApprovalError::MergeReservationHeld {
+            owner,
+            expires_at_epoch,
+        }) => {
+            return Err(governed_merge_refusal(
+                request_id,
+                principal,
+                mapping,
+                body,
+                decision,
+                StatusCode::FORBIDDEN,
+                &format!(
+                    "a merge reservation for {target_text} is held by {owner} until epoch {expires_at_epoch}; retry this merge after it expires or supply takeover_reason for an explicit takeover"
+                ),
+            ));
+        }
+        Err(err @ ApprovalError::InvalidTakeoverReason) => {
+            return Err(governed_merge_refusal(
+                request_id,
+                principal,
+                mapping,
+                body,
+                decision,
+                StatusCode::BAD_REQUEST,
+                &err.to_string(),
+            ));
+        }
+        Err(ApprovalError::ApproverExecutorSame) => {
+            return Err(governed_merge_refusal(
+                request_id,
+                principal,
+                mapping,
+                body,
+                decision,
+                StatusCode::FORBIDDEN,
+                &format!(
+                    "the independent review at head {} belongs to the merge executor; the approver and executor must be different mapped principals",
+                    admission.live_head
+                ),
+            ));
+        }
+        Err(err) => {
+            return Err(error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                request_id,
+                &err.to_string(),
+            ));
+        }
+    };
+    let event = AuditEvent {
+        request_id,
+        timestamp_epoch_ms: now_epoch_ms(),
+        issuer: principal.issuer.clone(),
+        subject: principal.subject.clone(),
+        oauth_client: principal.oauth_client.clone(),
+        principal_type: PrincipalType::from(mapping.principal_type),
+        forgejo_user_id: mapping.forgejo_user_id,
+        forgejo_login: Some(mapping.forgejo_login.clone()),
+        tool: body.operation.clone(),
+        target: body.target.clone(),
+        resource_uri: None,
+        url: None,
+        risk: decision.risk,
+        decision: AuditDecision::Allow,
+        approval_id: Some(grant.approval_id.to_string()),
+        forgejo_status: None,
+        duration_ms: 0,
+        response_bytes: 0,
+        details: None,
+    };
+    record_audit(&event);
+    Ok(StandingMergeAdmission::Admitted(grant.approval_id))
 }
 
 #[allow(clippy::result_large_err)]
@@ -10179,15 +10580,16 @@ fn error_response(status: StatusCode, request_id: Uuid, error: &str) -> axum::re
 #[cfg(test)]
 mod tests {
     use super::{
-        AppState, ApprovalStore, ArtifactTerminalAudit, JsonRpcRequest,
+        AppState, ApprovalStore, ArtifactTerminalAudit, IndependentReviewRefusal, JsonRpcRequest,
         LEGACY_MCP_PROTOCOL_VERSION, MODERN_MCP_PROTOCOL_VERSION, McpProbeRequest,
         RepositoryMutation, ToolsCallParams, accept_includes_media_type, artifact_download_target,
         bounded_artifact_body, branch_status_request_error, create_approval_response,
         download_action_artifact, execute_mcp_operation_for_principal, is_modern_request,
         json_rpc_handler, json_rpc_handler_for_principal, mcp_operation_from_tool_call,
         mcp_tool_descriptors, policy_decision_for_request, resolve_repository_mutation_staging,
-        validate_artifact_config, validate_forgejo_timeout_config, validate_modern_http_request,
-        validate_origin, validate_rate_limit_config, validate_tls_urls,
+        select_independent_review, validate_artifact_config, validate_forgejo_timeout_config,
+        validate_modern_http_request, validate_origin, validate_rate_limit_config,
+        validate_tls_urls,
     };
     use crate::content_staging::ContentStagingStore;
     use crate::forgejo::{ActionLogLimits, ForgejoClient};
@@ -11562,6 +11964,7 @@ mod tests {
             action_audit_recorder: Arc::new(super::record_audit),
             approval_store: None,
             require_merge_reservation: false,
+            standing_merge_approval: false,
             content_staging_store: None,
             runner_token_store: None,
             pr_queue: crate::pr_queue::PrQueueStore::default(),
@@ -14941,6 +15344,21 @@ mod tests {
         approval_id: &str,
         body: &str,
     ) -> (StatusCode, serde_json::Value) {
+        execute_merge_with_optional_approval(state, Some(approval_id), body).await
+    }
+
+    pub(super) async fn execute_merge_without_approval(
+        state: AppState,
+        body: &str,
+    ) -> (StatusCode, serde_json::Value) {
+        execute_merge_with_optional_approval(state, None, body).await
+    }
+
+    async fn execute_merge_with_optional_approval(
+        state: AppState,
+        approval_id: Option<&str>,
+        body: &str,
+    ) -> (StatusCode, serde_json::Value) {
         let executor = Principal {
             issuer: TEST_ISSUER.to_string(),
             subject: "merge-executor".to_string(),
@@ -14958,7 +15376,7 @@ mod tests {
             state: None,
             commit_id: None,
             body: Some(body.to_string()),
-            approval_id: Some(approval_id.to_string()),
+            approval_id: approval_id.map(str::to_string),
             operation_lease: None,
             takeover_reason: None,
             dry_run: false,
@@ -15019,6 +15437,289 @@ mod tests {
         let mut state = merge_regression_state(mock, &approval_path);
         state.require_merge_reservation = true;
         state
+    }
+
+    fn standing_merge_state(mock: &MergeMock) -> (AppState, std::path::PathBuf) {
+        let approval_path =
+            std::env::temp_dir().join(format!("merge-standing-{}.jsonl", Uuid::now_v7()));
+        let mut state = merge_regression_state(mock, &approval_path);
+        state.require_merge_reservation = true;
+        state.standing_merge_approval = true;
+        (state, approval_path)
+    }
+
+    fn last_approval_record(path: &std::path::Path) -> serde_json::Value {
+        let content = std::fs::read_to_string(path).unwrap();
+        let last = content
+            .lines()
+            .rfind(|line| !line.trim().is_empty())
+            .unwrap();
+        serde_json::from_str(last).unwrap()
+    }
+
+    #[tokio::test]
+    async fn standing_merge_approval_admits_one_independent_approval_without_a_separate_mint() {
+        let mock = MergeMock::spawn(MergeResponse::Success);
+        let (state, approval_path) = standing_merge_state(&mock);
+        let body = format!(r#"{{"head_commit_id":"{MOCK_HEAD_SHA}"}}"#);
+
+        let started = std::time::Instant::now();
+        let (status, payload) = execute_merge_without_approval(state.clone(), &body).await;
+        let elapsed = started.elapsed();
+        assert_eq!(status, StatusCode::OK, "{payload}");
+        assert_eq!(payload["result"]["approval"]["basis"], "independent_review");
+        assert_eq!(
+            payload["result"]["approval"]["forgejo_login"],
+            "independent-reviewer"
+        );
+        let checks = payload["result"]["approval"]["checks"].as_array().unwrap();
+        let names = checks
+            .iter()
+            .map(|check| check["name"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert!(names.contains(&"exact_head"), "{names:?}");
+        assert!(names.contains(&"independent_review"), "{names:?}");
+        assert!(names.contains(&"required_checks"), "{names:?}");
+        assert_eq!(mock.merge_attempts.load(Ordering::SeqCst), 1);
+
+        let record = last_approval_record(&approval_path);
+        assert_eq!(record["status"], "consumed");
+        assert_eq!(record["basis"], "independent_review");
+        assert_eq!(record["forgejo_login"], "independent-reviewer");
+        assert_eq!(record["head"], MOCK_HEAD_SHA);
+        assert_eq!(record["operation"], "merge_pull_request");
+        println!(
+            "standing merge: one call, mint+merge observed in {elapsed:?} (created_at_epoch={}, consumed_at_epoch={})",
+            record["created_at_epoch"], record["consumed_at_epoch"]
+        );
+        let _ = std::fs::remove_file(&approval_path);
+    }
+
+    #[tokio::test]
+    async fn standing_merge_approval_retries_the_same_reservation_after_a_transient_failure() {
+        let mock = MergeMock::spawn(MergeResponse::ErrorFirst);
+        let (state, approval_path) = standing_merge_state(&mock);
+        let body = format!(r#"{{"head_commit_id":"{MOCK_HEAD_SHA}"}}"#);
+
+        let (status, first) = execute_merge_without_approval(state.clone(), &body).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{first}");
+        assert!(
+            first["error"]
+                .as_str()
+                .unwrap()
+                .contains("outcome is unknown"),
+            "{first}"
+        );
+        assert_eq!(latest_approval_status(&approval_path), "attempted");
+
+        let (status, second) = execute_merge_without_approval(state, &body).await;
+        assert_eq!(status, StatusCode::OK, "{second}");
+        assert_eq!(mock.merge_attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(latest_approval_status(&approval_path), "consumed");
+        let _ = std::fs::remove_file(&approval_path);
+    }
+
+    #[tokio::test]
+    async fn a_reservation_without_standing_approval_still_requires_an_explicit_mint() {
+        let mock = MergeMock::spawn(MergeResponse::Success);
+        let state = reservation_test_state(&mock);
+        let body = format!(r#"{{"head_commit_id":"{MOCK_HEAD_SHA}"}}"#);
+
+        let (status, payload) = execute_merge_without_approval(state, &body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{payload}");
+        assert!(
+            payload["error"]
+                .as_str()
+                .unwrap()
+                .contains("approval_id is required"),
+            "{payload}"
+        );
+        assert_eq!(mock.merge_attempts.load(Ordering::SeqCst), 0);
+    }
+
+    fn review(
+        id: i64,
+        login: &str,
+        state: &str,
+        head: &str,
+        official: bool,
+        dismissed: bool,
+        stale: bool,
+    ) -> crate::forgejo::PullRequestReviewSummary {
+        crate::forgejo::PullRequestReviewSummary {
+            resource_uri: format!("forgejo://pull/Rawholding/example/7/review/{id}"),
+            id,
+            commit_id: Some(head.to_string()),
+            dismissed: Some(dismissed),
+            stale: Some(stale),
+            official: Some(official),
+            state: Some(state.to_string()),
+            body: None,
+            user: Some(login.to_string()),
+            submitted_at: None,
+        }
+    }
+
+    #[test]
+    fn independent_review_selects_an_approval_that_is_neither_author_nor_executor() {
+        let reviews = vec![
+            review(
+                1,
+                "pr-author",
+                "APPROVED",
+                MOCK_HEAD_SHA,
+                true,
+                false,
+                false,
+            ),
+            review(
+                2,
+                "merge-executor",
+                "APPROVED",
+                MOCK_HEAD_SHA,
+                true,
+                false,
+                false,
+            ),
+            review(
+                3,
+                "independent-reviewer",
+                "APPROVED",
+                MOCK_HEAD_SHA,
+                true,
+                false,
+                false,
+            ),
+        ];
+        assert_eq!(
+            select_independent_review(
+                &reviews,
+                MOCK_HEAD_SHA,
+                Some("pr-author"),
+                Some("merge-executor")
+            ),
+            Ok(("independent-reviewer".to_string(), 3))
+        );
+    }
+
+    #[test]
+    fn independent_review_names_the_author_when_the_only_approval_is_authored() {
+        let reviews = vec![review(
+            1,
+            "pr-author",
+            "APPROVED",
+            MOCK_HEAD_SHA,
+            true,
+            false,
+            false,
+        )];
+        assert_eq!(
+            select_independent_review(&reviews, MOCK_HEAD_SHA, Some("pr-author"), None),
+            Err(IndependentReviewRefusal::AuthorOnly(
+                "pr-author".to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn independent_review_names_the_executor_when_it_approved_its_own_merge() {
+        let reviews = vec![review(
+            1,
+            "merge-executor",
+            "APPROVED",
+            MOCK_HEAD_SHA,
+            true,
+            false,
+            false,
+        )];
+        assert_eq!(
+            select_independent_review(
+                &reviews,
+                MOCK_HEAD_SHA,
+                Some("pr-author"),
+                Some("merge-executor")
+            ),
+            Err(IndependentReviewRefusal::ExecutorOnly(
+                "merge-executor".to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn independent_review_names_the_old_head_when_the_approval_is_pinned_elsewhere() {
+        let old_head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let reviews = vec![review(
+            9,
+            "independent-reviewer",
+            "APPROVED",
+            old_head,
+            true,
+            false,
+            false,
+        )];
+        assert_eq!(
+            select_independent_review(&reviews, MOCK_HEAD_SHA, Some("pr-author"), None),
+            Err(IndependentReviewRefusal::PinnedElsewhere {
+                reviewer: "independent-reviewer".to_string(),
+                commit_id: old_head.to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn independent_review_ignores_dismissed_and_stale_approvals() {
+        let reviews = vec![
+            review(
+                1,
+                "reviewer-a",
+                "APPROVED",
+                MOCK_HEAD_SHA,
+                true,
+                true,
+                false,
+            ),
+            review(
+                2,
+                "reviewer-b",
+                "APPROVED",
+                MOCK_HEAD_SHA,
+                true,
+                false,
+                true,
+            ),
+            review(
+                3,
+                "reviewer-c",
+                "REQUEST_CHANGES",
+                MOCK_HEAD_SHA,
+                true,
+                false,
+                false,
+            ),
+        ];
+        assert_eq!(
+            select_independent_review(&reviews, MOCK_HEAD_SHA, Some("pr-author"), None),
+            Err(IndependentReviewRefusal::Missing)
+        );
+    }
+
+    #[test]
+    fn independent_review_requires_an_official_approval() {
+        let reviews = vec![review(
+            1,
+            "reviewer-a",
+            "APPROVED",
+            MOCK_HEAD_SHA,
+            false,
+            false,
+            false,
+        )];
+        assert_eq!(
+            select_independent_review(&reviews, MOCK_HEAD_SHA, Some("pr-author"), None),
+            Err(IndependentReviewRefusal::NotOfficial(
+                "reviewer-a".to_string()
+            ))
+        );
     }
 
     #[tokio::test]
