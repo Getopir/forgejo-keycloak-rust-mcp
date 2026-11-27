@@ -3079,9 +3079,13 @@ async fn create_pull_request_response(
         Ok(access) => access,
         Err(response) => return response,
     };
-    if let Some(body_text) = options.body.as_deref()
-        && let Err(failure) =
-            enforce_pull_request_body(&access, &target, &options.title, body_text).await
+    if let Err(failure) = enforce_pull_request_body(
+        &access,
+        &target,
+        &options.title,
+        options.body.as_deref().unwrap_or(""),
+    )
+    .await
     {
         audit_decision(
             request_id,
@@ -10347,6 +10351,111 @@ mod tests {
                         "base": "main",
                         "title": "fix(fleet): read the approval marker once more (#1587)",
                         "body": "Part of #1587 — the register stays open."
+                    }
+                }),
+                false,
+            )
+            .await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(
+            text.contains("the title names #1587 as completed"),
+            "{text}"
+        );
+        assert!(text.contains("The pull request was not created."), "{text}");
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert!(
+            requests[0]
+                .0
+                .starts_with("GET /api/v1/repos/rawholding/example/issues/1587 "),
+            "{requests:?}"
+        );
+        assert!(
+            !requests.iter().any(|(line, _)| line.starts_with("POST ")),
+            "no pull request write may reach Forgejo: {requests:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_pull_request_refuses_a_link_that_cannot_close_an_open_issue() {
+        let fixture = ActionDispatcherFixture::with_scope(
+            vec![(
+                200,
+                "application/json",
+                serde_json::json!({
+                    "number": 1587,
+                    "title": "register",
+                    "state": "open"
+                })
+                .to_string(),
+            )],
+            4096,
+            "forgejo:pr:write",
+        );
+        let (status, bytes, requests, _events, _) = fixture
+            .call_arguments(
+                "create_pull_request",
+                serde_json::json!({
+                    "target": "rawholding/example",
+                    "body": {
+                        "head": "ticket-1710",
+                        "base": "main",
+                        "title": "fix(fleet): read the approval marker once more",
+                        "body": "Closes [#1587](https://forgejo.lan/rawholding/example/issues/1587)"
+                    }
+                }),
+                false,
+            )
+            .await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(
+            text.contains(
+                "the body names #1587 with neither a closing keyword nor a reference marker"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("The pull request was not created."), "{text}");
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert!(
+            requests[0]
+                .0
+                .starts_with("GET /api/v1/repos/rawholding/example/issues/1587 "),
+            "{requests:?}"
+        );
+        assert!(
+            !requests.iter().any(|(line, _)| line.starts_with("POST ")),
+            "no pull request write may reach Forgejo: {requests:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_pull_request_refuses_a_title_completion_claim_without_a_body() {
+        let fixture = ActionDispatcherFixture::with_scope(
+            vec![(
+                200,
+                "application/json",
+                serde_json::json!({
+                    "number": 1587,
+                    "title": "register",
+                    "state": "open"
+                })
+                .to_string(),
+            )],
+            4096,
+            "forgejo:pr:write",
+        );
+        let (status, bytes, requests, _events, _) = fixture
+            .call_arguments(
+                "create_pull_request",
+                serde_json::json!({
+                    "target": "rawholding/example",
+                    "body": {
+                        "head": "ticket-1710",
+                        "base": "main",
+                        "title": "fix(fleet): read the approval marker once more (#1587)"
                     }
                 }),
                 false,

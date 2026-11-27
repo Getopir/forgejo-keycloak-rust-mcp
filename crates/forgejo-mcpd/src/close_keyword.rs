@@ -21,10 +21,13 @@
 //! A body names issues that are complete (`Closes #N`) and issues that are only
 //! referenced (`Part of #N`, `Related to #N`, `Refs #N`, …). Every open issue a
 //! body names must carry one of them; a bare `#N` is refused with both remedies
-//! named. A title's `(#N)` suffix is a completion claim, so the body must close
-//! that issue. Closed issues, pull requests and absent issues need no marker,
-//! because merging cannot close them. Issue facts are read by the caller and
-//! supplied to [`enforce`], so the rule is testable without a forge.
+//! named. A URL or markdown link to a same-repository issue is a cross-reference
+//! Forgejo never applies a closing keyword to, so it is classified as unmarked
+//! and needs the same informational marker as a bare `#N`. A title's `(#N)`
+//! suffix is a completion claim, so the body must close that issue, including
+//! when the body is omitted. Closed issues, pull requests and absent issues need
+//! no marker, because merging cannot close them. Issue facts are read by the
+//! caller and supplied to [`enforce`], so the rule is testable without a forge.
 //!
 //! The body is untrusted input: code fences, inline code and HTML comments are
 //! prose about the rule, not a statement in it, so they do not count.
@@ -35,6 +38,12 @@ use std::sync::OnceLock;
 
 /// Upper bound on distinct issues classified from one body.
 const MAX_REFERENCES: usize = 256;
+
+/// Sentinel around a link reference that Forgejo can cross-reference but never
+/// close. The characters are private-use code points, so prose cannot supply
+/// them accidentally; input copies are blanked before normalisation.
+const LINK_START: char = '\u{E000}';
+const LINK_END: char = '\u{E001}';
 
 /// Forgejo's keyword prefix ending at the reference; the trailing space is literal.
 fn closing_prefix() -> &'static Regex {
@@ -81,11 +90,32 @@ fn qualified_reference() -> &'static Regex {
     })
 }
 
+/// A markdown link whose target is an absolute HTTP URL; the label is not read.
 fn markdown_link() -> &'static Regex {
     static PATTERN: OnceLock<Regex> = OnceLock::new();
     PATTERN.get_or_init(|| {
-        Regex::new(r"\[([^\]]*)\]\((?:<)?[^)\s>]+(?:>)?\)")
+        Regex::new(r"(?i)\[([^\]]*)\]\((<?https?://[^)\s>]+>?)\)")
             .expect("static markdown-link expression")
+    })
+}
+
+/// A Forgejo issue or pull-request URL: `(host, owner, repository, kind, number)`.
+fn issue_url() -> &'static Regex {
+    static PATTERN: OnceLock<Regex> = OnceLock::new();
+    PATTERN.get_or_init(|| {
+        Regex::new(
+            r"(?i)<?https?://([^/\s>]+)/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/(issues|pulls)/([1-9][0-9]*)",
+        )
+        .expect("static issue-URL expression")
+    })
+}
+
+/// A normalised link reference Forgejo never closes.
+fn link_reference() -> &'static Regex {
+    static PATTERN: OnceLock<Regex> = OnceLock::new();
+    PATTERN.get_or_init(|| {
+        Regex::new(&format!("{LINK_START}([1-9][0-9]*){LINK_END}"))
+            .expect("static link-reference expression")
     })
 }
 
@@ -182,9 +212,9 @@ impl IssueFacts {
 }
 
 /// Remove the regions where a keyword is prose rather than a statement: fenced
-/// code blocks, inline code, HTML comments and a markdown link's `#` label.
-/// Forgejo never applies a closing keyword to a link, so a link is not a token
-/// this preflight can accept as a completion.
+/// code blocks, inline code and HTML comments. A markdown link is not prose
+/// here; [`normalize_references`] turns it into a link reference that can never
+/// be a completion.
 fn strip_literal_regions(body: &str) -> String {
     let normalized = body.replace("\r\n", "\n").replace('\r', "\n");
     let mut kept = String::with_capacity(normalized.len());
@@ -213,31 +243,79 @@ fn strip_literal_regions(body: &str) -> String {
         }
     }
     let stripped = html_comment().replace_all(&kept, " ");
-    let stripped = inline_code().replace_all(&stripped, " ");
-    // A markdown link is not a reference Forgejo can close: keep the visible
-    // label but mask its `#`, so `Closes [#1587](url)` never reads as a closing
-    // keyword. The CI lane classifies the link itself as an unmarked reference.
-    markdown_link()
-        .replace_all(&stripped, |captures: &regex::Captures| {
-            format!(
-                " {} ",
-                captures
-                    .get(1)
-                    .map_or("", |label| label.as_str())
-                    .replace('#', " ")
-            )
-        })
-        .into_owned()
+    inline_code().replace_all(&stripped, " ").into_owned()
 }
 
-/// Normalise a same-repository qualified reference to a bare `#N` and drop a
-/// reference to another repository.
+/// The same-repository check for an issue URL, case-insensitive as Forgejo's
+/// owner and repository names are.
+fn issue_url_parts(url: &str) -> Option<(&str, &str, &str, u64)> {
+    let captures = issue_url().captures(url)?;
+    Some((
+        captures.get(2)?.as_str(),
+        captures.get(3)?.as_str(),
+        captures.get(4)?.as_str(),
+        captures.get(5)?.as_str().parse().ok()?,
+    ))
+}
+
+/// Normalise issue references for the governed repository. A bare `#N` and a
+/// same-repository `owner/repository#N` stay `#N`; a URL or markdown link to a
+/// same-repository issue becomes a link reference, because Forgejo never applies
+/// a closing keyword to one. References to another repository are dropped.
 fn normalize_references(body: &str, repository: Option<&str>) -> String {
+    let cleaned = body.replace(LINK_START, " ").replace(LINK_END, " ");
+    let linked = markdown_link()
+        .replace_all(&cleaned, |captures: &regex::Captures| {
+            let Some((url_owner, url_name, kind, number)) = captures
+                .get(2)
+                .and_then(|target| issue_url_parts(target.as_str()))
+            else {
+                return captures
+                    .get(0)
+                    .map_or(String::new(), |whole| whole.as_str().to_string());
+            };
+            if kind.eq_ignore_ascii_case("pulls") {
+                return format!(" PR #{number} ");
+            }
+            let Some(repository) = repository else {
+                return " ".to_string();
+            };
+            let (owner, name) = repository.split_once('/').unwrap_or((repository, ""));
+            if url_owner.eq_ignore_ascii_case(owner) && url_name.eq_ignore_ascii_case(name) {
+                format!(" {LINK_START}{number}{LINK_END} ")
+            } else {
+                " ".to_string()
+            }
+        })
+        .into_owned();
     let Some(repository) = repository else {
-        return body.to_string();
+        return linked;
     };
     let (owner, name) = repository.split_once('/').unwrap_or((repository, ""));
-    let body = url_reference().replace_all(body, " ").into_owned();
+    let body = issue_url()
+        .replace_all(&linked, |captures: &regex::Captures| {
+            let Some(kind) = captures.get(4) else {
+                return " ".to_string();
+            };
+            let Some(number) = captures.get(5) else {
+                return " ".to_string();
+            };
+            if !kind.as_str().eq_ignore_ascii_case("issues") {
+                return " ".to_string();
+            }
+            let same_owner = captures
+                .get(2)
+                .is_some_and(|value| value.as_str().eq_ignore_ascii_case(owner));
+            let same_name = captures
+                .get(3)
+                .is_some_and(|value| value.as_str().eq_ignore_ascii_case(name));
+            if same_owner && same_name {
+                format!(" {LINK_START}{}{LINK_END} ", number.as_str())
+            } else {
+                " ".to_string()
+            }
+        })
+        .into_owned();
     let mut output = String::with_capacity(body.len());
     let mut cursor = 0;
     for captures in qualified_reference().captures_iter(&body) {
@@ -256,25 +334,25 @@ fn normalize_references(body: &str, repository: Option<&str>) -> String {
             .get(2)
             .is_some_and(|value| value.as_str().eq_ignore_ascii_case(name));
         if same_owner && same_name {
-            output.push_str(" #");
+            output.push('#');
             output.push_str(captures.get(3).map_or("", |value| value.as_str()));
-            output.push(' ');
         } else {
             output.push(' ');
         }
         cursor = whole.end();
     }
     output.push_str(&body[cursor..]);
-    output
+    url_reference().replace_all(&output, " ").into_owned()
 }
 
 /// Classify every issue a title and body name.
 ///
 /// A closing keyword must sit immediately before a bare reference, exactly as
 /// Forgejo requires. A reference marker reaches later references in its own
-/// sentence or list. The verdict is per issue: a close anywhere marks it
-/// completed, a marker anywhere marks it informational, and only an issue with
-/// neither stays unmarked.
+/// sentence or list. A URL or markdown link is never a close, so it can only be
+/// informational with a marker or unmarked. The verdict is per issue: a close
+/// anywhere marks it completed, a marker anywhere marks it informational, and
+/// only an issue with neither stays unmarked.
 ///
 /// # Arguments
 ///
@@ -293,7 +371,18 @@ pub fn classify(title: &str, body: &str, repository: Option<&str>) -> PullReques
         .collect();
     markers.sort_unstable();
 
-    let mut tokens: Vec<(usize, u64)> = Vec::new();
+    let mut tokens: Vec<(usize, u64, bool)> = Vec::new();
+    for found in link_reference().captures_iter(&source) {
+        let (Some(whole), Some(number)) = (found.get(0), found.get(1)) else {
+            continue;
+        };
+        if let Ok(number) = number.as_str().parse::<u64>() {
+            tokens.push((whole.start(), number, true));
+        }
+        if tokens.len() >= MAX_REFERENCES {
+            break;
+        }
+    }
     let bytes = source.as_bytes();
     let mut at = 0;
     while let Some(offset) = source[at..].find('#') {
@@ -323,26 +412,26 @@ pub fn classify(title: &str, body: &str, repository: Option<&str>) -> PullReques
             continue;
         }
         if let Ok(number) = source[position + 1..after].parse::<u64>() {
-            tokens.push((position, number));
+            tokens.push((position, number, false));
         }
         if tokens.len() >= MAX_REFERENCES {
             break;
         }
     }
-    tokens.sort_unstable_by_key(|(position, _)| *position);
+    tokens.sort_unstable_by_key(|(position, _, _)| *position);
 
     let mut references: BTreeMap<u64, ReferenceKind> = BTreeMap::new();
     let mut marker: Option<(usize, usize)> = None;
     let mut cursor = 0;
-    for (position, number) in tokens {
+    for (position, number, link) in tokens {
         while cursor < markers.len() && markers[cursor].0 < position {
             marker = Some(markers[cursor]);
             cursor += 1;
         }
-        let closing = closing_prefix().is_match(&source[..position]);
+        let closing = !link && closing_prefix().is_match(&source[..position]);
         let marked =
             marker.is_some_and(|(_, end)| !sentence_end().is_match(&source[end..position]));
-        let pull_request = {
+        let pull_request = !link && {
             let start = source[..position]
                 .char_indices()
                 .rev()
@@ -565,17 +654,65 @@ mod tests {
     }
 
     #[test]
-    fn code_comments_and_link_targets_do_not_count() {
+    fn code_and_comments_do_not_name_an_issue() {
         for body in [
             "```\nPart of #1587\n```",
             "<!-- Closes #1587 -->",
             "`Closes #1587`",
-            "[the issue](https://forgejo.lan/Rawholding/Punch/issues/1587)",
         ] {
             let parsed = classify("", body, Some("Rawholding/Punch"));
             assert!(parsed.closing().is_empty(), "{body}");
             assert!(parsed.informational().is_empty(), "{body}");
+            assert!(parsed.unmarked().is_empty(), "{body}");
         }
+    }
+
+    #[test]
+    fn a_url_or_markdown_link_to_an_open_issue_is_unmarked() {
+        // Forgejo creates a cross-reference for a URL or markdown link but never
+        // applies a closing keyword to it, so the issue stays open after merge.
+        for body in [
+            "Closes https://forgejo.lan/Rawholding/Punch/issues/1321",
+            "Closes [#1321](https://forgejo.lan/Rawholding/Punch/issues/1321)",
+            "Closes [the register](https://forgejo.lan/Rawholding/Punch/issues/1321)",
+        ] {
+            let parsed = classify("", body, Some("Rawholding/Punch"));
+            assert!(parsed.closing().is_empty(), "{body}");
+            assert_eq!(parsed.unmarked(), vec![1321], "{body}");
+            let refusal = enforce(&parsed, &BTreeMap::from([(1321, open())]))
+                .expect_err("a link cannot close an open issue");
+            assert!(refusal.contains("Closes #1321"), "{refusal}");
+        }
+    }
+
+    #[test]
+    fn a_reference_marker_before_a_link_makes_it_informational() {
+        let parsed = classify(
+            "",
+            "Related to https://forgejo.lan/Rawholding/Punch/issues/1321 and [#1322](https://forgejo.lan/Rawholding/Punch/issues/1322).",
+            Some("Rawholding/Punch"),
+        );
+        assert_eq!(parsed.informational(), vec![1321, 1322]);
+        assert!(parsed.unmarked().is_empty());
+        assert_eq!(
+            enforce(&parsed, &BTreeMap::from([(1321, open()), (1322, open())])),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_qualified_same_repository_close_keeps_one_literal_space() {
+        let parsed = classify(
+            "",
+            "Closes Rawholding/Punch#1321. Related to Rawholding/Punch#1322.",
+            Some("Rawholding/Punch"),
+        );
+        assert_eq!(parsed.closing(), vec![1321]);
+        assert_eq!(parsed.informational(), vec![1322]);
+        assert_eq!(
+            enforce(&parsed, &BTreeMap::from([(1321, open()), (1322, open())])),
+            Ok(())
+        );
     }
 
     #[test]
