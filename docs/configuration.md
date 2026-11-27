@@ -99,6 +99,7 @@ For the current release, useful scopes are:
 - `forgejo:release:read`
 - `forgejo:release:write`
 - `forgejo:notification:read`
+- `forgejo:webhook:read`
 - `forgejo:org:admin`
 - `forgejo:runner:read`
 - `forgejo:runner:admin`

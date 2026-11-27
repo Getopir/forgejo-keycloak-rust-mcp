@@ -8430,6 +8430,22 @@ mod tests {
         })
     }
 
+    /// Markers that must never survive the redacted summary, shared by the
+    /// list and get regressions so both sides assert the same closed shape.
+    fn webhook_redaction_markers() -> [&'static str; 9] {
+        [
+            "hook-secret-value",
+            "top-level-secret-header",
+            "config-secret-header",
+            "metadata-secret-value",
+            "unknown-config-value",
+            "unknown-top-level-value",
+            "authorization_header",
+            "metadata",
+            "\"config\"",
+        ]
+    }
+
     #[tokio::test]
     async fn webhook_list_returns_only_the_closed_allowlist() {
         let body = serde_json::json!([
@@ -8473,17 +8489,7 @@ mod tests {
         );
 
         let serialized = serde_json::to_string(&page).unwrap();
-        for forbidden in [
-            "hook-secret-value",
-            "top-level-secret-header",
-            "config-secret-header",
-            "metadata-secret-value",
-            "unknown-config-value",
-            "unknown-top-level-value",
-            "authorization_header",
-            "metadata",
-            "\"config\"",
-        ] {
+        for forbidden in webhook_redaction_markers() {
             assert!(
                 !serialized.contains(forbidden),
                 "{forbidden:?} leaked into {serialized}"
@@ -8509,11 +8515,22 @@ mod tests {
             "forgejo://organization-webhook/Rawholding/23"
         );
         assert_eq!(hook.id, 23);
-        assert!(
-            !serde_json::to_string(&hook)
-                .unwrap()
-                .contains("hook-secret")
+        assert_eq!(hook.r#type, "forgejo");
+        assert_eq!(
+            hook.url.as_deref(),
+            Some("https://hooks.example.net/forgejo")
         );
+        assert_eq!(hook.content_type.as_deref(), Some("json"));
+        assert_eq!(hook.events, vec!["push".to_string()]);
+        assert!(hook.active);
+        assert_eq!(hook.branch_filter.as_deref(), Some("main"));
+        let serialized = serde_json::to_string(&hook).unwrap();
+        for forbidden in webhook_redaction_markers() {
+            assert!(
+                !serialized.contains(forbidden),
+                "{forbidden:?} leaked into {serialized}"
+            );
+        }
         assert_eq!(
             server.join().unwrap(),
             vec!["GET /api/v1/orgs/Rawholding/hooks/23 HTTP/1.1\r\n"]
