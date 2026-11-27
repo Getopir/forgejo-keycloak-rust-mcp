@@ -3829,6 +3829,18 @@ async fn repository_mutation_response(
     };
     let (result, forgejo_status) = match executed {
         Ok(result) => result,
+        Err(err @ ForgejoError::ChangeFilesOutcomePending { .. }) => {
+            audit_decision(
+                request_id,
+                &principal,
+                Some(&access.mapping),
+                &body,
+                &decision,
+                AuditDecision::DownstreamFailure,
+                forgejo_status_from_error(&err),
+            );
+            return change_files_pending_response(request_id, err);
+        }
         Err(err) => {
             audit_decision(
                 request_id,
@@ -7599,6 +7611,7 @@ fn forgejo_status_from_error(error: &ForgejoError) -> Option<u16> {
         ForgejoError::PullRequestDraftPrefixUnknown | ForgejoError::PullRequestDraftTitleEmpty => {
             Some(StatusCode::UNPROCESSABLE_ENTITY.as_u16())
         }
+        ForgejoError::ChangeFilesOutcomePending { diagnostic, .. } => diagnostic.upstream_status,
         _ => None,
     }
 }
@@ -9904,6 +9917,37 @@ fn webhook_error_response(
             request_id,
             &format!("{prefix}: {err}"),
         ),
+    }
+}
+
+/// An ambiguous publication whose outcome was not established inside the one
+/// bounded lifecycle. The gateway did not replay the mutation, so the caller
+/// gets an explicit pending result instead of a generic transport failure.
+fn change_files_pending_response(request_id: Uuid, err: ForgejoError) -> axum::response::Response {
+    match err {
+        ForgejoError::ChangeFilesOutcomePending {
+            repo,
+            branch,
+            reason,
+            diagnostic,
+        } => (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(serde_json::json!({
+                "request_id": request_id,
+                "outcome": "pending",
+                "error": format!(
+                    "repository file change outcome is pending for repo={repo} branch={branch}; {reason}; {diagnostic}"
+                ),
+                "repo": repo,
+                "branch": branch,
+                "reason": reason,
+                "diagnostic": diagnostic,
+                "retry_safe": false,
+                "guidance": "do not replay on branch absence; inspect the candidate branch before another attempt",
+            })),
+        )
+            .into_response(),
+        other => error_response(StatusCode::BAD_GATEWAY, request_id, &other.to_string()),
     }
 }
 
