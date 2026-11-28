@@ -5,14 +5,15 @@
 
 Clean-room Rust MCP gateway for Forgejo with Keycloak identity and Forgejo ACL enforcement.
 
-> **Canonical repository and contribution notice**
+> **Canonical repository notice**
 >
-> This project is maintained on
-> [Codeberg](https://codeberg.org/GetOpir/forgejo-keycloak-rust-mcp). The
-> [GitHub repository](https://github.com/Getopir/forgejo-keycloak-rust-mcp) is
-> a read-only mirror and may temporarily lag behind Codeberg. GitHub issues,
-> pull requests, reviews, discussions, and other contributions are not
-> monitored or accepted. Submit all issues and contributions on Codeberg.
+> This project is maintained and released from its own Forgejo and published to
+> [GitHub](https://github.com/Getopir/forgejo-keycloak-rust-mcp). The GitHub
+> repository is the canonical public source.
+>
+> The former [Codeberg repository](https://codeberg.org/GetOpir/forgejo-keycloak-rust-mcp)
+> is **no longer maintained** and may lag behind or stop updating. Do not use it as the
+> reference for current behaviour. Issues and pull requests are handled on GitHub.
 
 ## Version Compatibility
 
@@ -342,7 +343,7 @@ curl -sS \
 - `vendor/forgejo-api`: pinned Forgejo Swagger document and provenance.
 - `tools/generate_forgejo_api_catalog.py`: reproducible generated API coverage report.
 - `openspec/changes/forgejo-keycloak-rust-mcp`: intended behavior and acceptance criteria.
-- `docs/wiki`: Markdown wiki fallback for public Forgejo/Codeberg hosting.
+- `docs/wiki`: Markdown wiki fallback for public Forgejo and GitHub hosting.
 
 ## Security
 
@@ -354,4 +355,4 @@ See [SECURITY.md](SECURITY.md) before reporting vulnerabilities or sharing logs.
 
 This project is licensed under `AGPL-3.0-or-later`. See [LICENSE](LICENSE) and the full text in [LICENSES/AGPL-3.0-or-later.txt](LICENSES/AGPL-3.0-or-later.txt).
 
-[![Get it on Codeberg](https://get-it-on.codeberg.org/get-it-on-blue-on-white.svg)](https://codeberg.org/GetOpir/forgejo-keycloak-rust-mcp)
+[github.com/Getopir/forgejo-keycloak-rust-mcp](https://github.com/Getopir/forgejo-keycloak-rust-mcp)
