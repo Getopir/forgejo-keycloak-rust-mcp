@@ -24,7 +24,7 @@ listening and exposes the required and verified versions in `/health`.
 - `--tls` and `--ssl` setup guards for HTTPS public Forgejo and MCP URLs.
 - Unauthenticated `/capabilities` operation discovery.
 - Explicit operation registry with required scope, risk class, and approval policy.
-- Token-free audit events.
+- Token-free audit events, each naming the call path (`wrapper` or `direct`) it arrived on, resolved from an explicit header or the authenticated wrapper OAuth client; attribution only, never an allow/deny input.
 - Trusted-header spoof rejection.
 - Bounded per-agent token buckets with `429` retry guidance and denied audit records.
 

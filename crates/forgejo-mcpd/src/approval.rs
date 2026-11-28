@@ -972,6 +972,7 @@ fn hex_lower(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
     use crate::principal::{PrincipalKind, PrincipalMapping};
+    use audit::CallPath;
     use std::collections::BTreeSet;
     use std::sync::{Arc, Barrier};
 
@@ -988,6 +989,7 @@ mod tests {
             body: Some("ship it".to_string()),
             approval_id: None,
             operation_lease: None,
+            call_path: CallPath::Direct,
             takeover_reason: None,
             dry_run: false,
             unknown_fields: Default::default(),
@@ -1159,6 +1161,7 @@ mod tests {
             ),
             approval_id: None,
             operation_lease: None,
+            call_path: CallPath::Direct,
             takeover_reason: None,
             dry_run: false,
             unknown_fields: Default::default(),
@@ -1307,6 +1310,7 @@ mod tests {
             ),
             approval_id: None,
             operation_lease: None,
+            call_path: CallPath::Direct,
             takeover_reason: None,
             dry_run: false,
             unknown_fields: Default::default(),
@@ -1357,6 +1361,7 @@ mod tests {
             ),
             approval_id: None,
             operation_lease: None,
+            call_path: CallPath::Direct,
             takeover_reason: None,
             dry_run: false,
             unknown_fields: Default::default(),
@@ -1712,6 +1717,7 @@ mod tests {
 mod merge_reservation_tests {
     use super::*;
     use crate::principal::{PrincipalKind, PrincipalMapping};
+    use audit::CallPath;
     use std::collections::BTreeSet;
     use std::path::PathBuf;
 
@@ -1755,6 +1761,7 @@ mod merge_reservation_tests {
             body: Some(format!(r#"{{"head_commit_id":"{head}"}}"#)),
             approval_id: None,
             operation_lease: None,
+            call_path: CallPath::Direct,
             takeover_reason: None,
             dry_run: false,
             unknown_fields: Default::default(),

@@ -107,6 +107,7 @@ fn request(operation: &str, lease: Option<OperationLease>) -> McpProbeRequest {
         body: None,
         approval_id: None,
         operation_lease: lease,
+        call_path: CallPath::Direct,
         takeover_reason: None,
         dry_run: false,
         unknown_fields: Default::default(),
