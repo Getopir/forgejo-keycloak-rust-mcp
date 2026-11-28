@@ -33,6 +33,7 @@ Clean-room Rust MCP gateway for Forgejo with Keycloak identity and Forgejo ACL e
 | `4.15.0` | Same compatibility line; adds independently approved read/write repository collaborator grants with mapped administrator ACLs and bounded permission readback |
 | `4.16.0` | Same compatibility line; adds governed repository-milestone reads |
 | `4.17.0` | Same compatibility line; adds the governed repository-milestone lifecycle: an additive, audited create; exact-payload-approved update, delete, and milestone-only issue linking; in-use guard with explicit force; verified readback; and explicit uncertain-create receipts |
+| `4.18.0 (pending release)` | Same compatibility line; attributes every governed record with its call path (`wrapper` via the model-facing tool wrapper, `direct` via an agent's own OAuth client), as an attribution field that never changes an allow/deny decision. |
 
 Version `4.3.0` adds bounded action-run artifact metadata and an authenticated gateway download stream that never exposes the mapped Forgejo credential or artifact bytes through MCP. Version `4.0.0` makes final MCP `2026-07-28` the primary stateless protocol,
 adds `server/discover` and Streamable HTTP metadata validation, and retains the
@@ -67,43 +68,23 @@ This project does not copy or translate GPL implementation code from other Forge
 - Implemented: generated Forgejo API classification coverage pinned to the public Forgejo `17.0.1` Swagger document, with the `16.0.0` pin retained.
 - Shipped: bounded `get_branch_status` readback for one typed branch target and at most 50 commit-status summaries.
 - Shipped: bounded paginated `list_repository_branches` readback for repository branch cleanup and inventory.
-- Shipped: bounded `list_repository_milestones` and `get_repository_milestone` readback by Forgejo milestone id; the `milestone/` target marker keeps ids distinct from issue numbers.
+- Shipped: bounded `list_repository_milestones` and `get_repository_milestone` readback by Forgejo milestone id, plus the governed create, update, delete, and issue-link lifecycle; the `milestone/` target marker keeps ids distinct from issue numbers.
 - Shipped: bounded `create_branch` execution from one named existing branch without exposing Forgejo credentials.
-- Remaining: arbitrary generated endpoint forwarding, unrelated administrator
-  APIs, action-run deletion, release deletion/replacement, and release asset
-  upload remain intentionally disabled pending separate policy review.
+- Shipped: independently approved branch protection with required CI checks and administrator enforcement, including safe creation of an absent exact `main` rule.
+- Shipped: independently approved read/write repository collaborator grants with mapped administrator ACLs and bounded permission readback.
+- Shipped: the pull-request close-keyword gate that requires every issue named in a pull-request body to carry a native closing keyword or an explicit reference marker, refusing implicit completion.
+- Remaining: only the operations that were explicitly refused remain disabled
+  pending a separate policy review: arbitrary generated endpoint forwarding,
+  unrelated administrator APIs, action-run deletion, release
+  deletion/replacement, and release asset upload. Branch protection with CI
+  requirements, collaborator grants, the milestone lifecycle, and the
+  close-keyword gate are shipped, not remaining.
 
 ## Current Scope
 
-The `4.10.0` candidate adds `update_pull_request_branch`: one approval-gated, mapped-identity operation that rebases or merges the current base into a same-repository open pull-request head, after exact-payload approval binds the reviewed `head_commit_id` and `base_commit_id`. It refuses default-branch heads, fork heads, and revisions that moved after approval, so no raw `git push --force-with-lease` is needed to bring a reviewed branch up to date. Forgejo computes the new commit; an arbitrary target commit is not accepted because Forgejo exposes no ref-update endpoint. See the [branch update reference](docs/mcp-functions.md#governed-pull-request-branch-update) and [release notes](docs/release-notes/4.10.0.md).
+The `4.17.0` line is the current release line, with the same stable Forgejo `16.0.x` and `17.0.x` compatibility contract. Branch protection with required CI checks and administrator enforcement, collaborator grants, and the repository-milestone lifecycle are shipped; the `4.18.0` call-path attribution field is pending release. Per-release details live in [docs/release-notes/](docs/release-notes/); per-operation details live in [docs/mcp-functions.md](docs/mcp-functions.md).
 
-Structured staged commits can preserve regular, executable, and symlink modes through a separately verified strict-CAS backend. Mode support requires a fresh backend capability check and a deployment canary; unpatched backend updates fail closed for mode writes. Ordinary publication stays compatible. See the [mode-aware publication reference](docs/mcp-functions.md) and [configuration](docs/configuration.md).
-
-The `4.9.0` candidate adds `list_issue_comments` for one bounded conversation page on an issue or pull request, including author, timestamps, and an explicit body-truncation marker. It also adds `draft` and optional `draft_prefix` to `update_pull_request`; Forgejo derives draft state from a configurable work-in-progress title prefix rather than a draft column, so the gateway translates the requested state into the title and verifies the returned `draft` value. See the [conversation and draft reference](docs/mcp-functions.md#issue-and-pull-request-conversation-comments) and [release notes](docs/release-notes/4.9.0.md).
-
-The `4.8.0` candidate adds `rerun_failed_action_job` for a terminal failed same-repository PR run at its current open PR head. The selected failed job and its dependent jobs rerun, and ALL parent-run artifacts are invalidated. Explicit `allow_run_artifact_reset:true` is required under the existing repository-write authority. The gateway serializes both rerun operations per run within one process. See the [job rerun reference](docs/mcp-functions.md#failed-pr-job-rerun) and [release notes](docs/release-notes/4.8.0.md).
-
-A follow-up issue-state repair lets a mapped principal close an issue it authored with exactly `{"state":"closed"}` and no approval, so a helper can close its own delivered task issue. Ownership is read from Forgejo and an unreadable author fails closed. Reopen, retitle, relabel, another author's issue, and `merge_pull_request` keep the existing independent approval. See [issue state](docs/mcp-functions.md#closing-an-issue-you-authored).
-
-`4.8.1` consumes a merge approval only after Forgejo confirms the merge; a refusal or an already-merged pull request releases the same record for a retry, and an unresolved outcome allows one retry before a new record is required. See the [patch details](docs/release-notes/4.8.1.md).
-
-The `4.7.0` candidate adds `rerun_action_run` for one same-event CI rerun under existing repository-write authority. It verifies the exact run, terminal state and real job attempts before one POST, and reports acceptance or an explicit non-replayable uncertain outcome. Forgejo 16 keeps its previous operations; rerun is available only on the reviewed Forgejo 17 line. See the [rerun reference](docs/mcp-functions.md#same-event-action-run-rerun) and [release notes](docs/release-notes/4.7.0.md).
-
-`4.6.1` clarifies CI diagnostic identifiers and returns actionable lookup guidance for missing or mismatched runs. See the [patch details](docs/release-notes/4.6.1.md).
-
-The `4.6.0` workflow-dispatch candidate adds one exact-revision `dispatch_workflow` operation under the existing repository-write role. It verifies source freshness, returns bounded enqueue receipts and preserves uncertain outcomes without replaying a possibly submitted request. See the [dispatch reference](docs/mcp-functions.md#exact-revision-workflow-dispatch).
-
-`4.5.0` adds `update_issue_state`, the one reviewed semantic operation that closes or reopens an issue (optionally retitling or relabelling it) through the generated `issueEditIssue` endpoint. It requires `forgejo:issue:write`, a `write_mutating` risk class, and single-use exact-payload approval from a different mapped principal, and it verifies the returned issue state before reporting success. No other generated endpoint changes exposure. See [release details](docs/release-notes/4.5.0.md).
-
-`4.4.0` extends independently approved branch protection with required CI checks, administrator enforcement and safe creation of an absent exact `main` rule. Existing unrelated protection settings remain unchanged. See [release details](docs/release-notes/4.4.0.md).
-
-`4.3.1` adds deployment-configured atomic PR queue admission for create and reopen across gateway processes sharing one persistent store. Dry runs do not reserve capacity, and uncertain mutations retain their slots across restart. See [configuration and recovery](docs/pr-queue-admission.md), including the requirement that automated writers use the shared gateway.
-
-Exact-candidate CI diagnostics expose real job attempts and bounded, redacted terminal logs under repository-read authorization. Review summaries retain exact commit IDs and complete evidence bodies; review/diff reads have whole-operation deadlines. See [diagnostic inputs and results](docs/mcp-functions.md#exact-attempt-ci-diagnostics) and [deployment limits](docs/configuration.md).
-
-`4.3.0` adds bounded action-run artifact discovery and credential-safe streaming downloads. `4.2.0` adds bounded staged release-asset upload and removes second-principal approval from ordinary feature-branch, pull-request, wiki, and release work while retaining Forgejo ACLs and protected-branch review. `4.1.0` adds bounded repository branch listing. `4.0.0` adds the stateless MCP `2026-07-28` protocol boundary to the governed
-end-to-end source workflow. The stable release line
-includes:
+The stable release line includes:
 
 - Validates Keycloak-issued bearer tokens with issuer, audience, expiry, and JWKS checks.
 - Serves OAuth protected-resource metadata for MCP clients.
