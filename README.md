@@ -75,10 +75,10 @@ This project does not copy or translate GPL implementation code from other Forge
 - Shipped: the pull-request close-keyword gate that requires every issue named in a pull-request body to carry a native closing keyword or an explicit reference marker, refusing implicit completion.
 - Remaining: only the operations that were explicitly refused remain disabled
   pending a separate policy review: arbitrary generated endpoint forwarding,
-  unrelated administrator APIs, action-run deletion, release
-  deletion/replacement, and release asset upload. Branch protection with CI
-  requirements, collaborator grants, the milestone lifecycle, and the
-  close-keyword gate are shipped, not remaining.
+  unrelated administrator APIs, action-run deletion, and release
+  deletion/replacement. Branch protection with CI requirements, collaborator
+  grants, the milestone lifecycle, the close-keyword gate, and release asset
+  upload (4.2.0) are shipped, not remaining.
 
 ## Current Scope
 
