@@ -43,6 +43,7 @@
 | `--webhook-secret-dir` | `FORGEJO_MCPD_WEBHOOK_SECRET_DIR` | No | Directory for `file:` webhook secret and authorization-header references. `env:` references do not need it. Required for `file:` references; contents are never logged or returned. |
 | `--webhook-test-limit-requests` | `FORGEJO_MCPD_WEBHOOK_TEST_LIMIT_REQUESTS` | No | Per-hook `test_webhook` delivery allowance. Defaults to `3`; zero is rejected at startup. An exceeded allowance returns `429` with `Retry-After`. |
 | `--webhook-test-limit-window-seconds` | `FORGEJO_MCPD_WEBHOOK_TEST_LIMIT_WINDOW_SECONDS` | No | Refill window in seconds for the per-hook `test_webhook` allowance. Defaults to `60`; zero is rejected at startup. |
+| `--wrapper-oauth-clients` | `FORGEJO_MCPD_WRAPPER_OAUTH_CLIENTS` | No | Comma-separated OAuth client IDs that identify the model-facing wrapper, so its calls are recorded with `call_path: wrapper`. Entries are exact Keycloak `azp`/`client_id` values, or one prefix followed by a trailing `*`. There is no default entry; a bare `*` is rejected. Attribution only: it never changes an allow or deny decision. |
 
 ## Forgejo Compatibility Check
 
@@ -159,6 +160,14 @@ Requests from enabled mappings whose `principal_type` is `agent` pass through an
 Set all three rate-limit values to positive integers. The daemon rejects zero-valued bounds at startup. Tracking is capped by `FORGEJO_MCPD_AGENT_RATE_LIMIT_MAX_AGENTS`; idle buckets are removed when capacity is needed, and the limiter fails closed for a new agent if no idle entry can be removed.
 
 This limiter is local to one daemon process and resets on restart. It does not limit unauthenticated traffic, mapped humans, aggregate traffic across agents, request-body size, concurrent requests, or traffic distributed across multiple gateway instances. Keep reverse-proxy request, body, connection, timeout, and aggregate rate limits in place.
+
+## Call-Path Attribution
+
+Set `FORGEJO_MCPD_WRAPPER_OAUTH_CLIENTS` to the OAuth client IDs the model-facing wrapper authenticates with, for example `service-account-forgejo-mcp-*`. A request whose authenticated `azp`/`client_id` matches an entry is recorded as `call_path: wrapper`; everything else is `direct`. Entries are exact IDs or one prefix followed by a trailing `*`; at most 32 entries of at most 128 bytes each, and a bare `*` is rejected at startup because it would classify every caller as the wrapper.
+
+An explicit `X-Punch-Call-Path: wrapper` or `X-Punch-Call-Path: direct` header overrides the client classification. An unreadable or unrecognized header value is ignored and the authenticated client decides. Any reverse proxy must forward the header unchanged.
+
+`call_path` is attribution only. It appears on the audit entry and on every MCP response beside `forgejo_login`; it is never read by an allow, deny, approval, rate-limit or Forgejo ACL decision, and no request is refused for naming, omitting or misstating it. Keep the wrapper's service-account token on the wrapper route: a call that presents that token directly is recorded as `wrapper`.
 
 ## Agent Token Acquisition
 

@@ -2,7 +2,7 @@
 
 use anyhow::{Context, ensure};
 use approval::{ApprovalCheck, ApprovalError, ApprovalStore, ApprovalValidation};
-use audit::{AuditDecision, AuditEvent, JsonlAuditSink, PrincipalType, now_epoch_ms};
+use audit::{AuditDecision, AuditEvent, CallPath, JsonlAuditSink, PrincipalType, now_epoch_ms};
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::extract::{DefaultBodyLimit, Path, State};
@@ -278,6 +278,18 @@ struct Args {
         default_value_t = 60
     )]
     webhook_test_limit_window_seconds: u64,
+    /// OAuth client IDs that identify the model-facing wrapper, so a call that
+    /// arrives through it is recorded as `call_path: wrapper` even before the
+    /// wrapper sends `X-Punch-Call-Path`. Entries are exact Keycloak client IDs
+    /// (`azp`/`client_id`), or one prefix followed by a trailing `*`. There is
+    /// no default entry. This is attribution only and never authorizes
+    /// anything.
+    #[arg(
+        long,
+        env = "FORGEJO_MCPD_WRAPPER_OAUTH_CLIENTS",
+        value_delimiter = ','
+    )]
+    wrapper_oauth_clients: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -307,6 +319,9 @@ struct AppState {
     shutdown_drain_timeout_seconds: u64,
     agent_rate_limiter: AgentRateLimiter,
     webhook_write: webhook_write::WebhookWriteConfig,
+    /// Authenticated OAuth client IDs that name the model-facing wrapper,
+    /// normalized at startup. Used for `call_path` attribution only.
+    wrapper_oauth_clients: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -378,6 +393,14 @@ struct McpProbeRequest {
     /// dispatch.
     #[serde(skip)]
     operation_lease: Option<OperationLease>,
+    /// The sanctioned path this request arrived on, established once at the
+    /// HTTP boundary from the `X-Punch-Call-Path` header and the authenticated
+    /// OAuth client. Like `operation_lease` it is never accepted from a
+    /// model-visible JSON field: the body is not authoritative for attribution,
+    /// and a `call_path` body key remains an unknown field. It is recorded,
+    /// never enforced.
+    #[serde(skip)]
+    call_path: CallPath,
     /// Explicit justification required to take over an active merge reservation
     /// for the same pull request. It is recorded on the approval record and is
     /// never part of the approved operation body.
@@ -414,6 +437,102 @@ fn operation_lease_model_argument_error() -> &'static str {
     "operation_lease is not a model argument; maintained governance injects X-Punch-Operation-Lease after real admission"
 }
 
+/// Request-path attribution header set by the model-facing wrapper.
+const CALL_PATH_HEADER: &str = "x-punch-call-path";
+
+const MAX_WRAPPER_OAUTH_CLIENTS: usize = 32;
+const MAX_WRAPPER_OAUTH_CLIENT_BYTES: usize = 128;
+
+/// Normalize the configured wrapper OAuth clients. An entry is an exact
+/// Keycloak client ID, or one prefix followed by a trailing `*`. The setting is
+/// bounded and rejects a bare `*`, which would classify every caller as the
+/// wrapper and make the attribution meaningless.
+fn validate_wrapper_oauth_clients(clients: &[String]) -> anyhow::Result<Vec<String>> {
+    ensure!(
+        clients.len() <= MAX_WRAPPER_OAUTH_CLIENTS,
+        "--wrapper-oauth-clients accepts at most {MAX_WRAPPER_OAUTH_CLIENTS} entries"
+    );
+    let mut normalized = Vec::with_capacity(clients.len());
+    for client in clients {
+        let value = client.trim().to_ascii_lowercase();
+        ensure!(
+            !value.is_empty(),
+            "--wrapper-oauth-clients entries must not be empty"
+        );
+        ensure!(
+            value.len() <= MAX_WRAPPER_OAUTH_CLIENT_BYTES,
+            "--wrapper-oauth-clients entries must be at most {MAX_WRAPPER_OAUTH_CLIENT_BYTES} bytes"
+        );
+        ensure!(
+            value != "*",
+            "--wrapper-oauth-clients must not be a bare '*'"
+        );
+        ensure!(
+            value
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '*')),
+            "--wrapper-oauth-clients entries may contain only ASCII letters, digits, '-', '_', '.', ':' and a trailing '*'"
+        );
+        ensure!(
+            !value.trim_end_matches('*').contains('*'),
+            "--wrapper-oauth-clients '*' is only allowed as the last character"
+        );
+        normalized.push(value);
+    }
+    Ok(normalized)
+}
+
+/// An explicit `X-Punch-Call-Path` value, when the caller declared one.
+/// Anything other than `wrapper` or `direct` is ignored rather than treated as
+/// a refusal: attribution never changes whether a call is allowed.
+fn explicit_call_path(headers: &HeaderMap) -> Option<CallPath> {
+    let value = headers
+        .get(CALL_PATH_HEADER)
+        .and_then(|value| value.to_str().ok())?
+        .trim();
+    if value.eq_ignore_ascii_case("wrapper") {
+        Some(CallPath::Wrapper)
+    } else if value.eq_ignore_ascii_case("direct") {
+        Some(CallPath::Direct)
+    } else {
+        None
+    }
+}
+
+fn wrapper_client_matches(oauth_client: &str, wrapper_clients: &[String]) -> bool {
+    let oauth_client = oauth_client.trim();
+    if oauth_client.is_empty() {
+        return false;
+    }
+    wrapper_clients
+        .iter()
+        .any(|entry| match entry.strip_suffix('*') {
+            Some(prefix) => oauth_client
+                .get(..prefix.len())
+                .is_some_and(|value| value.eq_ignore_ascii_case(prefix)),
+            None => oauth_client.eq_ignore_ascii_case(entry),
+        })
+}
+
+/// Resolve the recorded call path, in this order: an explicit header, then the
+/// authenticated OAuth client that identifies the model-facing wrapper, then
+/// `direct`. The client comes from the validated token, so the wrapper is
+/// recognized even before it sends the header. The result is recorded for
+/// attribution and is never read by an allow or deny decision.
+fn resolve_call_path(
+    headers: &HeaderMap,
+    oauth_client: Option<&str>,
+    wrapper_clients: &[String],
+) -> CallPath {
+    if let Some(explicit) = explicit_call_path(headers) {
+        return explicit;
+    }
+    match oauth_client {
+        Some(client) if wrapper_client_matches(client, wrapper_clients) => CallPath::Wrapper,
+        _ => CallPath::Direct,
+    }
+}
+
 fn canonical_json_string(value: serde_json::Value) -> Result<String, serde_json::Error> {
     serde_json::to_string(&value)
 }
@@ -437,6 +556,10 @@ struct McpResponse {
     oauth_client: Option<String>,
     preferred_username: Option<String>,
     forgejo_login: Option<String>,
+    /// Attribution only: `wrapper` when the request arrived through the
+    /// model-facing wrapper, otherwise `direct`. It never changes the decision
+    /// or the authority of the call.
+    call_path: CallPath,
     forgejo_user_id: Option<i64>,
     trusted_delegation_headers: Vec<DelegatedHeader>,
     operation: String,
@@ -670,6 +793,7 @@ async fn main() -> anyhow::Result<()> {
         )
         .map_err(anyhow::Error::msg)
         .context("failed to configure webhook write policy")?,
+        wrapper_oauth_clients: validate_wrapper_oauth_clients(&args.wrapper_oauth_clients)?,
     };
     let lifecycle = state.lifecycle.clone();
     let app = gateway_router(state, args.max_request_bytes);
@@ -2395,6 +2519,11 @@ async fn execute_mcp_operation(
         }
     };
     let mut body = body;
+    body.call_path = resolve_call_path(
+        &headers,
+        principal.oauth_client.as_deref(),
+        &state.wrapper_oauth_clients,
+    );
     match operation_lease_from_headers(&headers) {
         Ok(lease) => body.operation_lease = lease,
         Err(message) => return error_response(StatusCode::BAD_REQUEST, request_id, &message),
@@ -2443,6 +2572,11 @@ async fn download_action_artifact(
         body: None,
         approval_id: None,
         operation_lease: None,
+        call_path: resolve_call_path(
+            &headers,
+            principal.oauth_client.as_deref(),
+            &state.wrapper_oauth_clients,
+        ),
         takeover_reason: None,
         dry_run: false,
         unknown_fields: BTreeMap::new(),
@@ -2580,6 +2714,7 @@ async fn download_action_artifact(
             principal_type: PrincipalType::from(access.mapping.principal_type),
             forgejo_user_id: access.mapping.forgejo_user_id,
             forgejo_login: Some(access.mapping.forgejo_login),
+            call_path: body.call_path,
             tool: body.operation,
             target: body.target,
             resource_uri: None,
@@ -3015,6 +3150,7 @@ async fn execute_mcp_operation_for_principal(
         forgejo_login: mapping
             .as_ref()
             .map(|mapping| mapping.forgejo_login.clone()),
+        call_path: body.call_path,
         tool: body.operation.clone(),
         target: body.target.clone(),
         resource_uri: None,
@@ -3042,6 +3178,7 @@ async fn execute_mcp_operation_for_principal(
             forgejo_login: mapping
                 .as_ref()
                 .map(|mapping| mapping.forgejo_login.clone()),
+            call_path: body.call_path,
             forgejo_user_id: mapping.as_ref().and_then(|mapping| mapping.forgejo_user_id),
             trusted_delegation_headers: mapping
                 .as_ref()
@@ -3430,6 +3567,7 @@ async fn create_pull_request_response(
             oauth_client: principal.oauth_client,
             preferred_username: principal.preferred_username,
             forgejo_login: Some(access.mapping.forgejo_login.clone()),
+            call_path: body.call_path,
             forgejo_user_id: access.mapping.forgejo_user_id,
             trusted_delegation_headers: state.trusted_headers.delegated_headers(&access.mapping),
             operation: body.operation.clone(),
@@ -3618,6 +3756,7 @@ fn stage_repository_file_content_response(
             oauth_client: principal.oauth_client,
             preferred_username: principal.preferred_username,
             forgejo_login: Some(access.mapping.forgejo_login.clone()),
+            call_path: body.call_path,
             forgejo_user_id: access.mapping.forgejo_user_id,
             trusted_delegation_headers: state.trusted_headers.delegated_headers(&access.mapping),
             operation: body.operation,
@@ -3830,6 +3969,7 @@ async fn repository_mutation_response(
                 forgejo_login: mapping
                     .as_ref()
                     .map(|mapping| mapping.forgejo_login.clone()),
+                call_path: body.call_path,
                 forgejo_user_id: mapping.as_ref().and_then(|mapping| mapping.forgejo_user_id),
                 trusted_delegation_headers: mapping
                     .as_ref()
@@ -4104,6 +4244,7 @@ async fn repository_mutation_response(
             oauth_client: principal.oauth_client,
             preferred_username: principal.preferred_username,
             forgejo_login: Some(access.mapping.forgejo_login.clone()),
+            call_path: body.call_path,
             forgejo_user_id: access.mapping.forgejo_user_id,
             trusted_delegation_headers: state.trusted_headers.delegated_headers(&access.mapping),
             operation: body.operation,
@@ -4202,6 +4343,7 @@ async fn branch_protection_preview_response(
             oauth_client: principal.oauth_client.clone(),
             preferred_username: principal.preferred_username.clone(),
             forgejo_login: Some(access.mapping.forgejo_login.clone()),
+            call_path: body.call_path,
             forgejo_user_id: access.mapping.forgejo_user_id,
             trusted_delegation_headers: state.trusted_headers.delegated_headers(&access.mapping),
             operation: body.operation.clone(),
@@ -4273,6 +4415,7 @@ async fn pull_request_mutation_response(
                 forgejo_login: mapping
                     .as_ref()
                     .map(|mapping| mapping.forgejo_login.clone()),
+                call_path: body.call_path,
                 forgejo_user_id: mapping.as_ref().and_then(|mapping| mapping.forgejo_user_id),
                 trusted_delegation_headers: mapping
                     .as_ref()
@@ -4486,6 +4629,7 @@ async fn pull_request_mutation_response(
             oauth_client: principal.oauth_client,
             preferred_username: principal.preferred_username,
             forgejo_login: Some(access.mapping.forgejo_login.clone()),
+            call_path: body.call_path,
             forgejo_user_id: access.mapping.forgejo_user_id,
             trusted_delegation_headers: state.trusted_headers.delegated_headers(&access.mapping),
             operation,
@@ -4546,6 +4690,7 @@ async fn create_branch_response(
                 forgejo_login: mapping
                     .as_ref()
                     .map(|mapping| mapping.forgejo_login.clone()),
+                call_path: body.call_path,
                 forgejo_user_id: mapping.as_ref().and_then(|mapping| mapping.forgejo_user_id),
                 trusted_delegation_headers: mapping
                     .as_ref()
@@ -4610,6 +4755,7 @@ async fn create_branch_response(
             oauth_client: principal.oauth_client,
             preferred_username: principal.preferred_username,
             forgejo_login: Some(access.mapping.forgejo_login.clone()),
+            call_path: body.call_path,
             forgejo_user_id: access.mapping.forgejo_user_id,
             trusted_delegation_headers: state.trusted_headers.delegated_headers(&access.mapping),
             operation: body.operation,
@@ -4659,6 +4805,7 @@ fn create_pull_request_preview_response(
             forgejo_login: mapping
                 .as_ref()
                 .map(|mapping| mapping.forgejo_login.clone()),
+            call_path: body.call_path,
             forgejo_user_id: mapping.as_ref().and_then(|mapping| mapping.forgejo_user_id),
             trusted_delegation_headers: mapping
                 .as_ref()
@@ -5677,6 +5824,7 @@ async fn operation_receipt_response(
             forgejo_login: mapping
                 .as_ref()
                 .map(|mapping| mapping.forgejo_login.clone()),
+            call_path: body.call_path,
             forgejo_user_id: mapping.as_ref().and_then(|mapping| mapping.forgejo_user_id),
             trusted_delegation_headers: mapping
                 .as_ref()
@@ -5777,6 +5925,7 @@ async fn release_operation_response(
             forgejo_login: mapping
                 .as_ref()
                 .map(|mapping| mapping.forgejo_login.clone()),
+            call_path: body.call_path,
             forgejo_user_id: mapping.as_ref().and_then(|mapping| mapping.forgejo_user_id),
             trusted_delegation_headers: mapping
                 .as_ref()
@@ -5830,6 +5979,7 @@ fn existing_merge_receipt_response(
                 oauth_client: principal.oauth_client,
                 preferred_username: principal.preferred_username,
                 forgejo_login: mapping.as_ref().map(|mapping| mapping.forgejo_login.clone()),
+                call_path: body.call_path,
                 forgejo_user_id: mapping.as_ref().and_then(|mapping| mapping.forgejo_user_id),
                 trusted_delegation_headers: mapping
                     .as_ref()
@@ -6067,6 +6217,7 @@ fn merge_success_response(
             oauth_client: principal.oauth_client,
             preferred_username: principal.preferred_username,
             forgejo_login: Some(mapping.forgejo_login.clone()),
+            call_path: body.call_path,
             forgejo_user_id: mapping.forgejo_user_id,
             trusted_delegation_headers: state.trusted_headers.delegated_headers(mapping),
             operation: body.operation.clone(),
@@ -6116,6 +6267,7 @@ fn merge_pull_request_preview_response(
             forgejo_login: mapping
                 .as_ref()
                 .map(|mapping| mapping.forgejo_login.clone()),
+            call_path: body.call_path,
             forgejo_user_id: mapping.as_ref().and_then(|mapping| mapping.forgejo_user_id),
             trusted_delegation_headers: mapping
                 .as_ref()
@@ -6261,6 +6413,7 @@ async fn update_pull_request_branch_response(
             oauth_client: principal.oauth_client,
             preferred_username: principal.preferred_username,
             forgejo_login: Some(access.mapping.forgejo_login.clone()),
+            call_path: body.call_path,
             forgejo_user_id: access.mapping.forgejo_user_id,
             trusted_delegation_headers: state.trusted_headers.delegated_headers(&access.mapping),
             operation: body.operation,
@@ -6328,6 +6481,7 @@ fn update_pull_request_branch_preview_response(
             forgejo_login: mapping
                 .as_ref()
                 .map(|mapping| mapping.forgejo_login.clone()),
+            call_path: body.call_path,
             forgejo_user_id: mapping.as_ref().and_then(|mapping| mapping.forgejo_user_id),
             trusted_delegation_headers: mapping
                 .as_ref()
@@ -6449,6 +6603,7 @@ async fn create_release_response(
             oauth_client: principal.oauth_client,
             preferred_username: principal.preferred_username,
             forgejo_login: Some(access.mapping.forgejo_login.clone()),
+            call_path: body.call_path,
             forgejo_user_id: access.mapping.forgejo_user_id,
             trusted_delegation_headers: state.trusted_headers.delegated_headers(&access.mapping),
             operation: body.operation,
@@ -6518,6 +6673,7 @@ async fn upload_release_asset_response(
                 oauth_client: principal.oauth_client,
                 preferred_username: principal.preferred_username,
                 forgejo_login: None,
+                call_path: body.call_path,
                 forgejo_user_id: None,
                 trusted_delegation_headers: Vec::new(),
                 operation: body.operation,
@@ -6576,6 +6732,7 @@ async fn upload_release_asset_response(
             oauth_client: principal.oauth_client,
             preferred_username: principal.preferred_username,
             forgejo_login: Some(access.mapping.forgejo_login.clone()),
+            call_path: body.call_path,
             forgejo_user_id: access.mapping.forgejo_user_id,
             trusted_delegation_headers: state.trusted_headers.delegated_headers(&access.mapping),
             operation: body.operation,
@@ -6625,6 +6782,7 @@ fn create_release_preview_response(
             forgejo_login: mapping
                 .as_ref()
                 .map(|mapping| mapping.forgejo_login.clone()),
+            call_path: body.call_path,
             forgejo_user_id: mapping.as_ref().and_then(|mapping| mapping.forgejo_user_id),
             trusted_delegation_headers: mapping
                 .as_ref()
@@ -6701,6 +6859,7 @@ async fn create_issue_response(
             oauth_client: principal.oauth_client,
             preferred_username: principal.preferred_username,
             forgejo_login: Some(access.mapping.forgejo_login.clone()),
+            call_path: body.call_path,
             forgejo_user_id: access.mapping.forgejo_user_id,
             trusted_delegation_headers: state.trusted_headers.delegated_headers(&access.mapping),
             operation: body.operation,
@@ -6759,6 +6918,7 @@ async fn repository_milestone_response(
             oauth_client: principal.oauth_client,
             preferred_username: principal.preferred_username,
             forgejo_login: Some(access.mapping.forgejo_login.clone()),
+            call_path: body.call_path,
             forgejo_user_id: access.mapping.forgejo_user_id,
             trusted_delegation_headers: state.trusted_headers.delegated_headers(&access.mapping),
             operation: body.operation,
@@ -6824,6 +6984,7 @@ async fn get_wiki_page_response(
             oauth_client: principal.oauth_client,
             preferred_username: principal.preferred_username,
             forgejo_login: Some(access.mapping.forgejo_login.clone()),
+            call_path: body.call_path,
             forgejo_user_id: access.mapping.forgejo_user_id,
             trusted_delegation_headers: state.trusted_headers.delegated_headers(&access.mapping),
             operation: body.operation,
@@ -6927,6 +7088,7 @@ async fn write_wiki_page_response(
             oauth_client: principal.oauth_client,
             preferred_username: principal.preferred_username,
             forgejo_login: Some(access.mapping.forgejo_login.clone()),
+            call_path: body.call_path,
             forgejo_user_id: access.mapping.forgejo_user_id,
             trusted_delegation_headers: state.trusted_headers.delegated_headers(&access.mapping),
             operation: body.operation,
@@ -6979,6 +7141,7 @@ fn write_wiki_page_preview_response(
             forgejo_login: mapping
                 .as_ref()
                 .map(|mapping| mapping.forgejo_login.clone()),
+            call_path: body.call_path,
             forgejo_user_id: mapping.as_ref().and_then(|mapping| mapping.forgejo_user_id),
             trusted_delegation_headers: mapping
                 .as_ref()
@@ -7045,6 +7208,7 @@ fn credential_reference_status_response(
             oauth_client: principal.oauth_client,
             preferred_username: principal.preferred_username,
             forgejo_login: Some(mapping.forgejo_login.clone()),
+            call_path: body.call_path,
             forgejo_user_id: mapping.forgejo_user_id,
             trusted_delegation_headers: state.trusted_headers.delegated_headers(&mapping),
             operation: body.operation,
@@ -7115,6 +7279,7 @@ async fn repository_metadata_response(
         principal_type: PrincipalType::from(access.mapping.principal_type),
         forgejo_user_id: access.mapping.forgejo_user_id,
         forgejo_login: Some(access.mapping.forgejo_login.clone()),
+        call_path: body.call_path,
         tool: body.operation.clone(),
         target: body.target.clone(),
         resource_uri: None,
@@ -7136,6 +7301,7 @@ async fn repository_metadata_response(
             oauth_client: principal.oauth_client,
             preferred_username: principal.preferred_username,
             forgejo_login: Some(access.mapping.forgejo_login.clone()),
+            call_path: body.call_path,
             forgejo_user_id: access.mapping.forgejo_user_id,
             trusted_delegation_headers: state.trusted_headers.delegated_headers(&access.mapping),
             operation: body.operation,
@@ -7226,6 +7392,7 @@ async fn list_action_runners_response(
             oauth_client: principal.oauth_client,
             preferred_username: principal.preferred_username,
             forgejo_login: Some(access.mapping.forgejo_login.clone()),
+            call_path: body.call_path,
             forgejo_user_id: access.mapping.forgejo_user_id,
             trusted_delegation_headers: state.trusted_headers.delegated_headers(&access.mapping),
             operation: body.operation,
@@ -7328,6 +7495,7 @@ async fn runner_registration_token_response(
             oauth_client: principal.oauth_client,
             preferred_username: principal.preferred_username,
             forgejo_login: Some(access.mapping.forgejo_login.clone()),
+            call_path: body.call_path,
             forgejo_user_id: access.mapping.forgejo_user_id,
             trusted_delegation_headers: state.trusted_headers.delegated_headers(&access.mapping),
             operation: body.operation,
@@ -7457,6 +7625,7 @@ async fn branch_status_response(
         principal_type: PrincipalType::from(access.mapping.principal_type),
         forgejo_user_id: access.mapping.forgejo_user_id,
         forgejo_login: Some(access.mapping.forgejo_login.clone()),
+        call_path: body.call_path,
         tool: body.operation.clone(),
         target: body.target.clone(),
         resource_uri: None,
@@ -7478,6 +7647,7 @@ async fn branch_status_response(
             oauth_client: principal.oauth_client,
             preferred_username: principal.preferred_username,
             forgejo_login: Some(access.mapping.forgejo_login.clone()),
+            call_path: body.call_path,
             forgejo_user_id: access.mapping.forgejo_user_id,
             trusted_delegation_headers: state.trusted_headers.delegated_headers(&access.mapping),
             operation: body.operation,
@@ -7623,6 +7793,7 @@ async fn required_checks_response(
             oauth_client: principal.oauth_client,
             preferred_username: principal.preferred_username,
             forgejo_login: Some(access.mapping.forgejo_login.clone()),
+            call_path: body.call_path,
             forgejo_user_id: access.mapping.forgejo_user_id,
             trusted_delegation_headers: state.trusted_headers.delegated_headers(&access.mapping),
             operation: body.operation,
@@ -7753,6 +7924,7 @@ async fn repository_file_response(
             oauth_client: principal.oauth_client,
             preferred_username: principal.preferred_username,
             forgejo_login: Some(access.mapping.forgejo_login.clone()),
+            call_path: body.call_path,
             forgejo_user_id: access.mapping.forgejo_user_id,
             trusted_delegation_headers: state.trusted_headers.delegated_headers(&access.mapping),
             operation: body.operation,
@@ -7878,6 +8050,7 @@ async fn pull_request_checks_response(
             oauth_client: principal.oauth_client,
             preferred_username: principal.preferred_username,
             forgejo_login: Some(access.mapping.forgejo_login.clone()),
+            call_path: body.call_path,
             forgejo_user_id: access.mapping.forgejo_user_id,
             trusted_delegation_headers: state.trusted_headers.delegated_headers(&access.mapping),
             operation: body.operation,
@@ -7988,6 +8161,7 @@ fn forgejo_api_coverage_response(
             forgejo_login: mapping
                 .as_ref()
                 .map(|mapping| mapping.forgejo_login.clone()),
+            call_path: body.call_path,
             forgejo_user_id: mapping.as_ref().and_then(|mapping| mapping.forgejo_user_id),
             trusted_delegation_headers: mapping
                 .as_ref()
@@ -8319,6 +8493,7 @@ async fn phase2_list_response(
             oauth_client: principal.oauth_client,
             preferred_username: principal.preferred_username,
             forgejo_login: Some(access.mapping.forgejo_login.clone()),
+            call_path: body.call_path,
             forgejo_user_id: access.mapping.forgejo_user_id,
             trusted_delegation_headers: state.trusted_headers.delegated_headers(&access.mapping),
             operation: body.operation,
@@ -8500,6 +8675,7 @@ async fn webhook_read_response(
             oauth_client: principal.oauth_client,
             preferred_username: principal.preferred_username,
             forgejo_login: Some(access.mapping.forgejo_login.clone()),
+            call_path: body.call_path,
             forgejo_user_id: access.mapping.forgejo_user_id,
             trusted_delegation_headers: state.trusted_headers.delegated_headers(&access.mapping),
             operation: body.operation,
@@ -8575,6 +8751,7 @@ async fn action_diagnostic_response(
         oauth_client: principal.oauth_client.clone(),
         preferred_username: principal.preferred_username.clone(),
         forgejo_login: Some(access.mapping.forgejo_login.clone()),
+        call_path: body.call_path,
         forgejo_user_id: access.mapping.forgejo_user_id,
         trusted_delegation_headers: state.trusted_headers.delegated_headers(&access.mapping),
         operation: body.operation.clone(),
@@ -8843,6 +9020,7 @@ async fn pull_request_diff_response(
             oauth_client: principal.oauth_client,
             preferred_username: principal.preferred_username,
             forgejo_login: Some(access.mapping.forgejo_login.clone()),
+            call_path: body.call_path,
             forgejo_user_id: access.mapping.forgejo_user_id,
             trusted_delegation_headers: state.trusted_headers.delegated_headers(&access.mapping),
             operation: body.operation,
@@ -8933,6 +9111,7 @@ async fn submit_pull_request_review_response(
                 forgejo_login: mapping
                     .as_ref()
                     .map(|mapping| mapping.forgejo_login.clone()),
+                call_path: body.call_path,
                 forgejo_user_id: mapping.as_ref().and_then(|mapping| mapping.forgejo_user_id),
                 trusted_delegation_headers: mapping
                     .as_ref()
@@ -8992,6 +9171,7 @@ async fn submit_pull_request_review_response(
             oauth_client: principal.oauth_client,
             preferred_username: principal.preferred_username,
             forgejo_login: Some(access.mapping.forgejo_login.clone()),
+            call_path: body.call_path,
             forgejo_user_id: access.mapping.forgejo_user_id,
             trusted_delegation_headers: state.trusted_headers.delegated_headers(&access.mapping),
             operation: body.operation,
@@ -9074,6 +9254,7 @@ async fn create_issue_comment_response(
             oauth_client: principal.oauth_client,
             preferred_username: principal.preferred_username,
             forgejo_login: Some(access.mapping.forgejo_login.clone()),
+            call_path: body.call_path,
             forgejo_user_id: access.mapping.forgejo_user_id,
             trusted_delegation_headers: state.trusted_headers.delegated_headers(&access.mapping),
             operation: body.operation,
@@ -9228,6 +9409,7 @@ async fn update_issue_state_response(
             oauth_client: principal.oauth_client,
             preferred_username: principal.preferred_username,
             forgejo_login: Some(access.mapping.forgejo_login.clone()),
+            call_path: body.call_path,
             forgejo_user_id: access.mapping.forgejo_user_id,
             trusted_delegation_headers: state.trusted_headers.delegated_headers(&access.mapping),
             operation: body.operation,
@@ -9297,6 +9479,7 @@ fn update_issue_state_preview_response(
             forgejo_login: mapping
                 .as_ref()
                 .map(|mapping| mapping.forgejo_login.clone()),
+            call_path: body.call_path,
             forgejo_user_id: mapping.as_ref().and_then(|mapping| mapping.forgejo_user_id),
             trusted_delegation_headers: mapping
                 .as_ref()
@@ -9467,6 +9650,7 @@ async fn create_repository_milestone_response(
                 forgejo_login: mapping
                     .as_ref()
                     .map(|mapping| mapping.forgejo_login.clone()),
+                call_path: body.call_path,
                 forgejo_user_id: mapping.as_ref().and_then(|mapping| mapping.forgejo_user_id),
                 trusted_delegation_headers: mapping
                     .as_ref()
@@ -9550,6 +9734,7 @@ async fn create_repository_milestone_response(
             oauth_client: principal.oauth_client,
             preferred_username: principal.preferred_username,
             forgejo_login: Some(access.mapping.forgejo_login.clone()),
+            call_path: body.call_path,
             forgejo_user_id: access.mapping.forgejo_user_id,
             trusted_delegation_headers: state.trusted_headers.delegated_headers(&access.mapping),
             operation: body.operation,
@@ -9610,6 +9795,7 @@ async fn update_repository_milestone_response(
                 forgejo_login: mapping
                     .as_ref()
                     .map(|mapping| mapping.forgejo_login.clone()),
+                call_path: body.call_path,
                 forgejo_user_id: mapping.as_ref().and_then(|mapping| mapping.forgejo_user_id),
                 trusted_delegation_headers: mapping
                     .as_ref()
@@ -9700,6 +9886,7 @@ async fn update_repository_milestone_response(
                 oauth_client: principal.oauth_client,
                 preferred_username: principal.preferred_username,
                 forgejo_login: Some(access.mapping.forgejo_login.clone()),
+                call_path: body.call_path,
                 forgejo_user_id: access.mapping.forgejo_user_id,
                 trusted_delegation_headers: state
                     .trusted_headers
@@ -9841,6 +10028,7 @@ async fn update_repository_milestone_response(
             oauth_client: principal.oauth_client,
             preferred_username: principal.preferred_username,
             forgejo_login: Some(access.mapping.forgejo_login.clone()),
+            call_path: body.call_path,
             forgejo_user_id: access.mapping.forgejo_user_id,
             trusted_delegation_headers: state.trusted_headers.delegated_headers(&access.mapping),
             operation: body.operation,
@@ -9900,6 +10088,7 @@ async fn delete_repository_milestone_response(
                 forgejo_login: mapping
                     .as_ref()
                     .map(|mapping| mapping.forgejo_login.clone()),
+                call_path: body.call_path,
                 forgejo_user_id: mapping.as_ref().and_then(|mapping| mapping.forgejo_user_id),
                 trusted_delegation_headers: mapping
                     .as_ref()
@@ -10159,6 +10348,7 @@ async fn delete_repository_milestone_response(
             oauth_client: principal.oauth_client,
             preferred_username: principal.preferred_username,
             forgejo_login: Some(access.mapping.forgejo_login.clone()),
+            call_path: body.call_path,
             forgejo_user_id: access.mapping.forgejo_user_id,
             trusted_delegation_headers: state.trusted_headers.delegated_headers(&access.mapping),
             operation: body.operation,
@@ -10223,6 +10413,7 @@ async fn update_issue_milestone_response(
                 forgejo_login: mapping
                     .as_ref()
                     .map(|mapping| mapping.forgejo_login.clone()),
+                call_path: body.call_path,
                 forgejo_user_id: mapping.as_ref().and_then(|mapping| mapping.forgejo_user_id),
                 trusted_delegation_headers: mapping
                     .as_ref()
@@ -10354,6 +10545,7 @@ async fn update_issue_milestone_response(
                 oauth_client: principal.oauth_client,
                 preferred_username: principal.preferred_username,
                 forgejo_login: Some(access.mapping.forgejo_login.clone()),
+                call_path: body.call_path,
                 forgejo_user_id: access.mapping.forgejo_user_id,
                 trusted_delegation_headers: state
                     .trusted_headers
@@ -10475,6 +10667,7 @@ async fn update_issue_milestone_response(
             oauth_client: principal.oauth_client,
             preferred_username: principal.preferred_username,
             forgejo_login: Some(access.mapping.forgejo_login.clone()),
+            call_path: body.call_path,
             forgejo_user_id: access.mapping.forgejo_user_id,
             trusted_delegation_headers: state.trusted_headers.delegated_headers(&access.mapping),
             operation: body.operation,
@@ -10534,6 +10727,7 @@ fn approval_required_response(
             .unwrap_or(PrincipalType::Unknown),
         forgejo_user_id: mapping.and_then(|mapping| mapping.forgejo_user_id),
         forgejo_login: mapping.map(|mapping| mapping.forgejo_login.clone()),
+        call_path: body.call_path,
         tool: body.operation.clone(),
         target: body.target.clone(),
         resource_uri: None,
@@ -10555,6 +10749,7 @@ fn approval_required_response(
             oauth_client: principal.oauth_client,
             preferred_username: principal.preferred_username,
             forgejo_login: mapping.map(|mapping| mapping.forgejo_login.clone()),
+            call_path: body.call_path,
             forgejo_user_id: mapping.and_then(|mapping| mapping.forgejo_user_id),
             trusted_delegation_headers: mapping
                 .map(|mapping| state.trusted_headers.delegated_headers(mapping))
@@ -10646,6 +10841,7 @@ async fn create_approval_response(
         principal_type: PrincipalType::from(mapping.principal_type),
         forgejo_user_id: mapping.forgejo_user_id,
         forgejo_login: Some(mapping.forgejo_login.clone()),
+        call_path: body.call_path,
         tool: body.operation.clone(),
         target: body.target.clone(),
         resource_uri: None,
@@ -10667,6 +10863,7 @@ async fn create_approval_response(
             oauth_client: principal.oauth_client,
             preferred_username: principal.preferred_username,
             forgejo_login: Some(mapping.forgejo_login.clone()),
+            call_path: body.call_path,
             forgejo_user_id: mapping.forgejo_user_id,
             trusted_delegation_headers: state.trusted_headers.delegated_headers(&mapping),
             operation: body.operation,
@@ -11374,6 +11571,7 @@ async fn governed_merge_approval_response(
         principal_type: PrincipalType::from(mapping.principal_type),
         forgejo_user_id: mapping.forgejo_user_id,
         forgejo_login: Some(mapping.forgejo_login.clone()),
+        call_path: body.call_path,
         tool: body.operation.clone(),
         target: body.target.clone(),
         resource_uri: None,
@@ -11395,6 +11593,7 @@ async fn governed_merge_approval_response(
             oauth_client: principal.oauth_client,
             preferred_username: principal.preferred_username,
             forgejo_login: Some(mapping.forgejo_login.clone()),
+            call_path: body.call_path,
             forgejo_user_id: mapping.forgejo_user_id,
             trusted_delegation_headers: state.trusted_headers.delegated_headers(&mapping),
             operation: body.operation,
@@ -11572,6 +11771,7 @@ async fn admit_standing_merge_approval(
         principal_type: PrincipalType::from(mapping.principal_type),
         forgejo_user_id: mapping.forgejo_user_id,
         forgejo_login: Some(mapping.forgejo_login.clone()),
+        call_path: body.call_path,
         tool: body.operation.clone(),
         target: body.target.clone(),
         resource_uri: None,
@@ -11906,6 +12106,7 @@ fn success_audit_event(
         principal_type: PrincipalType::from(mapping.principal_type),
         forgejo_user_id: mapping.forgejo_user_id,
         forgejo_login: Some(mapping.forgejo_login.clone()),
+        call_path: body.call_path,
         tool: body.operation.clone(),
         target: body.target.clone(),
         resource_uri: None,
@@ -11986,6 +12187,7 @@ fn decision_audit_event(
             .unwrap_or(PrincipalType::Unknown),
         forgejo_user_id: mapping.and_then(|mapping| mapping.forgejo_user_id),
         forgejo_login: mapping.map(|mapping| mapping.forgejo_login.clone()),
+        call_path: body.call_path,
         tool: body.operation.clone(),
         target: body.target.clone(),
         resource_uri: None,
@@ -12021,8 +12223,8 @@ fn error_response(status: StatusCode, request_id: Uuid, error: &str) -> axum::re
 #[cfg(test)]
 mod tests {
     use super::{
-        AppState, ApprovalStore, ArtifactTerminalAudit, IndependentReviewRefusal, JsonRpcRequest,
-        LEGACY_MCP_PROTOCOL_VERSION, MODERN_MCP_PROTOCOL_VERSION, McpProbeRequest,
+        AppState, ApprovalStore, ArtifactTerminalAudit, CallPath, IndependentReviewRefusal,
+        JsonRpcRequest, LEGACY_MCP_PROTOCOL_VERSION, MODERN_MCP_PROTOCOL_VERSION, McpProbeRequest,
         RepositoryMutation, ToolsCallParams, accept_includes_media_type, artifact_download_target,
         bounded_artifact_body, branch_status_request_error, create_approval_response,
         download_action_artifact, execute_mcp_operation_for_principal, is_modern_request,
@@ -12073,6 +12275,15 @@ mod tests {
             responses: Vec<(u16, &'static str, String)>,
             output_bytes: usize,
             scope: &str,
+        ) -> Self {
+            Self::with_scope_and_oauth_client(responses, output_bytes, scope, None)
+        }
+
+        fn with_scope_and_oauth_client(
+            responses: Vec<(u16, &'static str, String)>,
+            output_bytes: usize,
+            scope: &str,
+            oauth_client: Option<&str>,
         ) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             listener.set_nonblocking(true).unwrap();
@@ -12157,7 +12368,8 @@ mod tests {
                 &header,
                 &serde_json::json!({
                     "iss":TEST_ISSUER,"sub":TEST_SUBJECT,"aud":"forgejo-mcp","exp":now+300,
-                    "iat":now,"scope":scope,"preferred_username":"review-agent"
+                    "iat":now,"scope":scope,"preferred_username":"review-agent",
+                    "azp":oauth_client
                 }),
                 &jsonwebtoken::EncodingKey::from_ec_der(document.as_ref()),
             )
@@ -12722,6 +12934,337 @@ mod tests {
         }
     }
 
+    /// #131 acceptance: the same operation performed through the model-facing
+    /// wrapper and directly from an OAuth client produces records that differ
+    /// in exactly one machine-readable field, `call_path`, and neither call is
+    /// refused. Correlation-only fields are normalized before the comparison.
+    #[tokio::test]
+    async fn call_path_is_the_only_recorded_difference_between_wrapper_and_direct() {
+        let wrapper = call_path_dispatch_fixture(Some("wrapper"), None, &[])
+            .call_arguments("dispatch_workflow", dispatch_arguments(), true)
+            .await;
+        let direct = call_path_dispatch_fixture(None, None, &[])
+            .call_arguments("dispatch_workflow", dispatch_arguments(), true)
+            .await;
+
+        assert_eq!(wrapper.0, StatusCode::OK);
+        assert_eq!(direct.0, StatusCode::OK);
+        assert!(wrapper.2.is_empty());
+        assert!(direct.2.is_empty());
+
+        let wrapper_event = wrapper.3.first().expect("wrapper audit record");
+        let direct_event = direct.3.first().expect("direct audit record");
+        assert_eq!(wrapper_event.decision, audit::AuditDecision::Allow);
+        assert_eq!(direct_event.decision, audit::AuditDecision::Allow);
+
+        let mut wrapper_record = serde_json::to_value(wrapper_event).unwrap();
+        let mut direct_record = serde_json::to_value(direct_event).unwrap();
+        for key in ["request_id", "timestamp_epoch_ms"] {
+            wrapper_record.as_object_mut().unwrap().remove(key);
+            direct_record.as_object_mut().unwrap().remove(key);
+        }
+        assert_eq!(wrapper_record["call_path"], "wrapper");
+        assert_eq!(direct_record["call_path"], "direct");
+        assert_eq!(
+            differing_fields(&wrapper_record, &direct_record),
+            vec!["call_path".to_string()]
+        );
+
+        let wrapper_body: serde_json::Value = serde_json::from_slice(&wrapper.1).unwrap();
+        let direct_body: serde_json::Value = serde_json::from_slice(&direct.1).unwrap();
+        assert_eq!(wrapper_body["result"]["isError"], false);
+        assert_eq!(direct_body["result"]["isError"], false);
+        let mut wrapper_payload = wrapper_body["result"]["structuredContent"].clone();
+        let mut direct_payload = direct_body["result"]["structuredContent"].clone();
+        wrapper_payload
+            .as_object_mut()
+            .unwrap()
+            .remove("request_id");
+        direct_payload.as_object_mut().unwrap().remove("request_id");
+        assert_eq!(wrapper_payload["call_path"], "wrapper");
+        assert_eq!(direct_payload["call_path"], "direct");
+        assert_eq!(
+            differing_fields(&wrapper_payload, &direct_payload),
+            vec!["call_path".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_direct_call_without_the_header_records_direct_and_still_succeeds() {
+        let (status, bytes, requests, events, _) = call_path_dispatch_fixture(None, None, &[])
+            .call_arguments("dispatch_workflow", dispatch_arguments(), true)
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(requests.is_empty());
+        let payload: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(payload["result"]["isError"], false);
+        assert_eq!(
+            payload["result"]["structuredContent"]["call_path"],
+            "direct"
+        );
+        let event = events.first().expect("audit record");
+        assert_eq!(event.call_path, CallPath::Direct);
+        assert_eq!(event.forgejo_login.as_deref(), Some("review-agent"));
+    }
+
+    #[tokio::test]
+    async fn a_wrapper_call_records_wrapper() {
+        let (status, bytes, requests, events, _) =
+            call_path_dispatch_fixture(Some("wrapper"), None, &[])
+                .call_arguments("dispatch_workflow", dispatch_arguments(), true)
+                .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(requests.is_empty());
+        let payload: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(payload["result"]["isError"], false);
+        assert_eq!(
+            payload["result"]["structuredContent"]["call_path"],
+            "wrapper"
+        );
+        let event = events.first().expect("audit record");
+        assert_eq!(event.call_path, CallPath::Wrapper);
+    }
+
+    /// Measured traffic shape: the same identity arrives through the wrapper's
+    /// service-account OAuth client while its direct client uses another. The
+    /// gateway therefore classifies the authenticated client, not only a
+    /// header the wrapper does not send yet.
+    #[tokio::test]
+    async fn the_wrapper_oauth_client_records_wrapper_without_a_header() {
+        let fixture = call_path_dispatch_fixture(
+            None,
+            Some("service-account-forgejo-mcp-callpath-test"),
+            &["service-account-forgejo-mcp-*".to_string()],
+        );
+        assert!(!fixture.headers.contains_key("x-punch-call-path"));
+        let (status, bytes, requests, events, _) = fixture
+            .call_arguments("dispatch_workflow", dispatch_arguments(), true)
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(requests.is_empty());
+        let payload: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(payload["result"]["isError"], false);
+        assert_eq!(
+            payload["result"]["structuredContent"]["call_path"],
+            "wrapper"
+        );
+        let event = events.first().expect("audit record");
+        assert_eq!(event.call_path, CallPath::Wrapper);
+        assert_eq!(
+            event.oauth_client.as_deref(),
+            Some("service-account-forgejo-mcp-callpath-test")
+        );
+    }
+
+    /// The same operation from the wrapper client and from the agent's own
+    /// client. Both are admitted; the record names the path, and the only other
+    /// difference is the authenticated client that decided it.
+    #[tokio::test]
+    async fn a_wrapper_client_and_a_direct_client_differ_in_call_path() {
+        let wrapper = call_path_dispatch_fixture(
+            None,
+            Some("service-account-forgejo-mcp-callpath-test"),
+            &["service-account-forgejo-mcp-*".to_string()],
+        )
+        .call_arguments("dispatch_workflow", dispatch_arguments(), true)
+        .await;
+        let direct = call_path_dispatch_fixture(None, Some("punch-agent-callpath-test"), &[])
+            .call_arguments("dispatch_workflow", dispatch_arguments(), true)
+            .await;
+
+        assert_eq!(wrapper.0, StatusCode::OK);
+        assert_eq!(direct.0, StatusCode::OK);
+        let wrapper_event = wrapper.3.first().expect("wrapper audit record");
+        let direct_event = direct.3.first().expect("direct audit record");
+        assert_eq!(wrapper_event.call_path, CallPath::Wrapper);
+        assert_eq!(direct_event.call_path, CallPath::Direct);
+        assert_eq!(
+            wrapper_event.oauth_client.as_deref(),
+            Some("service-account-forgejo-mcp-callpath-test")
+        );
+        assert_eq!(
+            direct_event.oauth_client.as_deref(),
+            Some("punch-agent-callpath-test")
+        );
+
+        let mut wrapper_record = serde_json::to_value(wrapper_event).unwrap();
+        let mut direct_record = serde_json::to_value(direct_event).unwrap();
+        for key in ["request_id", "timestamp_epoch_ms"] {
+            wrapper_record.as_object_mut().unwrap().remove(key);
+            direct_record.as_object_mut().unwrap().remove(key);
+        }
+        assert_eq!(
+            differing_fields(&wrapper_record, &direct_record),
+            vec!["call_path".to_string(), "oauth_client".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn create_approval_response_surfaces_call_path_beside_forgejo_login() {
+        for (header, expected) in [(Some("wrapper"), "wrapper"), (None, "direct")] {
+            let mut fixture =
+                ActionDispatcherFixture::with_scope(vec![], 2048, policy::APPROVAL_GRANT_SCOPE);
+            fixture.state.approval_store = Some(ApprovalStore::new(
+                std::env::temp_dir().join(format!("call-path-approval-{}.jsonl", Uuid::now_v7())),
+                60,
+            ));
+            if let Some(value) = header {
+                fixture
+                    .headers
+                    .insert("x-punch-call-path", value.parse().unwrap());
+            }
+            let (status, bytes, requests, _events, _) = fixture
+                .call_arguments(
+                    "create_approval",
+                    serde_json::json!({
+                        "requested_operation": "merge_pull_request",
+                        "target": "rawholding/example#44",
+                        "body": "{\"head_commit_id\":\"0123456789abcdef0123456789abcdef01234567\"}"
+                    }),
+                    true,
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "header {header:?}");
+            assert!(requests.is_empty(), "header {header:?}");
+            let payload: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(payload["result"]["isError"], false, "header {header:?}");
+            let structured = &payload["result"]["structuredContent"];
+            assert_eq!(structured["call_path"], expected, "header {header:?}");
+            assert_eq!(
+                structured["forgejo_login"], "review-agent",
+                "header {header:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn call_path_resolution_prefers_the_header_then_the_authenticated_client() {
+        let wrapper_clients = vec![
+            "service-account-forgejo-mcp-*".to_string(),
+            "punch-wrapper".to_string(),
+        ];
+        let resolve = |header: Option<&str>, client: Option<&str>| {
+            let mut headers = HeaderMap::new();
+            if let Some(value) = header {
+                headers.insert(
+                    super::CALL_PATH_HEADER,
+                    axum::http::HeaderValue::from_str(value).unwrap(),
+                );
+            }
+            super::resolve_call_path(&headers, client, &wrapper_clients)
+        };
+
+        assert_eq!(resolve(None, None), CallPath::Direct);
+        assert_eq!(
+            resolve(None, Some("service-account-forgejo-mcp-vioce-ceo-codex")),
+            CallPath::Wrapper
+        );
+        assert_eq!(resolve(None, Some("punch-wrapper")), CallPath::Wrapper);
+        assert_eq!(resolve(None, Some("punch-ceo-agent")), CallPath::Direct);
+        assert_eq!(
+            resolve(Some("wrapper"), Some("punch-ceo-agent")),
+            CallPath::Wrapper
+        );
+        assert_eq!(resolve(Some(" Wrapper "), None), CallPath::Wrapper);
+        assert_eq!(
+            resolve(Some("direct"), Some("punch-wrapper")),
+            CallPath::Direct
+        );
+        assert_eq!(
+            resolve(Some("something-else"), Some("punch-wrapper")),
+            CallPath::Wrapper
+        );
+        assert_eq!(resolve(Some("something-else"), None), CallPath::Direct);
+
+        let mut headers = HeaderMap::new();
+        assert_eq!(
+            super::resolve_call_path(&headers, Some("punch-wrapper"), &[]),
+            CallPath::Direct
+        );
+        headers.insert(
+            super::CALL_PATH_HEADER,
+            axum::http::HeaderValue::from_bytes(b"\xff").unwrap(),
+        );
+        assert_eq!(
+            super::resolve_call_path(&headers, Some("punch-wrapper"), &wrapper_clients),
+            CallPath::Wrapper
+        );
+    }
+
+    #[test]
+    fn wrapper_oauth_client_configuration_is_bounded() {
+        assert_eq!(
+            super::validate_wrapper_oauth_clients(&[
+                " Service-Account-Forgejo-MCP-* ".to_string(),
+                "punch-ceo-agent".to_string(),
+            ])
+            .unwrap(),
+            vec![
+                "service-account-forgejo-mcp-*".to_string(),
+                "punch-ceo-agent".to_string(),
+            ]
+        );
+        assert!(
+            super::validate_wrapper_oauth_clients(&[])
+                .unwrap()
+                .is_empty()
+        );
+        assert!(super::validate_wrapper_oauth_clients(&["*".to_string()]).is_err());
+        assert!(super::validate_wrapper_oauth_clients(&["a*b".to_string()]).is_err());
+        assert!(super::validate_wrapper_oauth_clients(&["  ".to_string()]).is_err());
+        assert!(super::validate_wrapper_oauth_clients(&["a".repeat(129)]).is_err());
+        let too_many: Vec<String> = (0..33).map(|index| format!("client-{index}")).collect();
+        assert!(super::validate_wrapper_oauth_clients(&too_many).is_err());
+    }
+
+    #[test]
+    fn a_call_path_body_field_cannot_set_attribution() {
+        let request: McpProbeRequest = serde_json::from_value(serde_json::json!({
+            "operation": "gateway_probe",
+            "call_path": "wrapper"
+        }))
+        .unwrap();
+        assert_eq!(request.call_path, CallPath::Direct);
+        assert!(request.unknown_fields.contains_key("call_path"));
+    }
+
+    fn dispatch_arguments() -> serde_json::Value {
+        serde_json::json!({
+            "target": "rawholding/example",
+            "dry_run": true,
+            "body": "{\"workflow\":\"ci.yml\",\"ref\":\"main\",\"expected_head_sha\":\"0123456789abcdef0123456789abcdef01234567\"}"
+        })
+    }
+
+    fn call_path_dispatch_fixture(
+        header: Option<&str>,
+        oauth_client: Option<&str>,
+        wrapper_clients: &[String],
+    ) -> ActionDispatcherFixture {
+        let mut fixture = ActionDispatcherFixture::with_scope_and_oauth_client(
+            vec![],
+            2048,
+            "forgejo:repo:write",
+            oauth_client,
+        );
+        fixture.state.wrapper_oauth_clients = wrapper_clients.to_vec();
+        if let Some(value) = header {
+            fixture
+                .headers
+                .insert("x-punch-call-path", value.parse().unwrap());
+        }
+        fixture
+    }
+
+    fn differing_fields(left: &serde_json::Value, right: &serde_json::Value) -> Vec<String> {
+        left.as_object()
+            .unwrap()
+            .keys()
+            .filter(|key| left.get(key.as_str()) != right.get(key.as_str()))
+            .cloned()
+            .collect()
+    }
+
     fn issue_comment_response() -> (u16, &'static str, String) {
         (
             201,
@@ -13244,6 +13787,7 @@ mod tests {
             body: Some(exact_body.clone()),
             approval_id: None,
             operation_lease: None,
+            call_path: CallPath::Direct,
             takeover_reason: None,
             dry_run: false,
             unknown_fields: Default::default(),
@@ -13279,6 +13823,7 @@ mod tests {
             body: Some(exact_body.clone()),
             approval_id: Some(approval_id.clone()),
             operation_lease: None,
+            call_path: CallPath::Direct,
             takeover_reason: None,
             dry_run: false,
             unknown_fields: Default::default(),
@@ -13572,6 +14117,7 @@ mod tests {
             shutdown_drain_timeout_seconds: 75,
             agent_rate_limiter: AgentRateLimiter::new(100, Duration::from_secs(60), 100),
             webhook_write: crate::webhook_write::WebhookWriteConfig::default_unconfigured(),
+            wrapper_oauth_clients: Vec::new(),
         }
     }
 
@@ -14770,6 +15316,7 @@ mod tests {
             body: Some(r#"{"head_commit_id":"0123456789abcdef"}"#.to_string()),
             approval_id: None,
             operation_lease: None,
+            call_path: CallPath::Direct,
             takeover_reason: None,
             dry_run: false,
             unknown_fields: Default::default(),
@@ -14847,6 +15394,7 @@ mod tests {
                 body: Some(exact_body.to_string()),
                 approval_id: None,
                 operation_lease: None,
+                call_path: CallPath::Direct,
                 takeover_reason: None,
                 dry_run: false,
                 unknown_fields: Default::default(),
@@ -14875,6 +15423,7 @@ mod tests {
             body: Some(exact_body.to_string()),
             approval_id: Some(approval_id),
             operation_lease: None,
+            call_path: CallPath::Direct,
             takeover_reason: None,
             dry_run: false,
             unknown_fields: Default::default(),
@@ -15035,6 +15584,7 @@ mod tests {
             body: Some(body.to_string()),
             approval_id: approval_id.map(str::to_string),
             operation_lease: None,
+            call_path: CallPath::Direct,
             takeover_reason: None,
             dry_run: false,
             unknown_fields: Default::default(),
@@ -15425,6 +15975,7 @@ mod tests {
             body: Some(approved_body.to_string()),
             approval_id: None,
             operation_lease: None,
+            call_path: CallPath::Direct,
             takeover_reason: None,
             dry_run: false,
             unknown_fields: Default::default(),
@@ -15951,6 +16502,7 @@ mod tests {
             body: None,
             approval_id: Some("01910000-0000-7000-8000-000000000001".to_string()),
             operation_lease: None,
+            call_path: CallPath::Direct,
             takeover_reason: None,
             dry_run: false,
             unknown_fields: Default::default(),
@@ -16004,6 +16556,7 @@ mod tests {
             body: None,
             approval_id: Some("01910000-0000-7000-8000-000000000001".to_string()),
             operation_lease: None,
+            call_path: CallPath::Direct,
             takeover_reason: None,
             dry_run: false,
             unknown_fields: Default::default(),
@@ -16673,6 +17226,7 @@ mod tests {
             ),
             approval_id: Some(Uuid::now_v7().to_string()),
             operation_lease: None,
+            call_path: CallPath::Direct,
             takeover_reason: None,
             dry_run: false,
             unknown_fields: Default::default(),
@@ -16696,6 +17250,7 @@ mod tests {
                 principal_type: audit::PrincipalType::Agent,
                 forgejo_user_id: Some(466),
                 forgejo_login: Some("review-agent".to_string()),
+                call_path: audit::CallPath::Direct,
                 tool: "download_action_artifact".to_string(),
                 target: Some("forgejo://action-artifact/rawholding/example/44/91".to_string()),
                 resource_uri: None,
@@ -17200,6 +17755,7 @@ mod tests {
             body: Some(body.to_string()),
             approval_id: None,
             operation_lease: None,
+            call_path: CallPath::Direct,
             takeover_reason: None,
             dry_run: false,
             unknown_fields: Default::default(),
@@ -17256,6 +17812,7 @@ mod tests {
             body: Some(body.to_string()),
             approval_id: approval_id.map(str::to_string),
             operation_lease: None,
+            call_path: CallPath::Direct,
             takeover_reason: None,
             dry_run: false,
             unknown_fields: Default::default(),
@@ -17296,6 +17853,7 @@ mod tests {
             body: Some(body.to_string()),
             approval_id: None,
             operation_lease: None,
+            call_path: CallPath::Direct,
             takeover_reason: takeover_reason.map(str::to_string),
             dry_run: false,
             unknown_fields: Default::default(),
@@ -18023,6 +18581,7 @@ mod tests {
             body: Some(body.to_string()),
             approval_id: approval_id.map(str::to_string),
             operation_lease: None,
+            call_path: CallPath::Direct,
             takeover_reason: None,
             dry_run,
             unknown_fields: Default::default(),

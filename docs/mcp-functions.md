@@ -116,6 +116,29 @@ the validated Keycloak token's scopes. Tool arguments never accept an
 approval, rate-limit, response-bound, and audit implementation as the typed
 operation API.
 
+Each request is also attributed to the path it arrived on. The gateway records
+`call_path` on the audit entry and on every MCP response beside `forgejo_login`,
+resolved in this order:
+
+1. an explicit `X-Punch-Call-Path: wrapper` or `X-Punch-Call-Path: direct`
+   header, when it is present and readable;
+2. the authenticated OAuth client (`azp` or `client_id`) when it matches a
+   configured wrapper client, because the model-facing wrapper today arrives
+   with its own service-account client while the agent's direct client keeps the
+   same mapped identity;
+3. otherwise `direct`.
+
+Configure wrapper clients with `--wrapper-oauth-clients` /
+`FORGEJO_MCPD_WRAPPER_OAUTH_CLIENTS`. Entries are exact Keycloak client IDs or
+one prefix followed by a trailing `*`; there is no default entry, and a bare `*`
+is rejected because it would label every caller as the wrapper. Classification
+reads the authenticated token, so it holds before the wrapper starts sending the
+header, and the header stays available as an explicit override for future
+clients. The result is attribution, not authorization: it never changes
+authentication, scope, approval, rate-limit or Forgejo ACL enforcement, no
+request is refused for naming, omitting or misstating it, and a `call_path` JSON
+body field or tool argument is never read as attribution.
+
 Each tool descriptor is generated from its operation contract and identifies
 the required target, paging, review state, approval, dry-run, and structured
 body fields that operation accepts. JSON object and array bodies are
@@ -222,6 +245,9 @@ Compatibility response fields:
 - `subject`: Keycloak subject from the validated token.
 - `oauth_client`: OAuth client ID when present.
 - `preferred_username`: optional Keycloak username.
+- `call_path`: `wrapper` when the request came through the model-facing wrapper
+  (explicit `X-Punch-Call-Path`, or the authenticated wrapper OAuth client),
+  otherwise `direct`; attribution only.
 - `operation`: requested operation.
 - `requested_operation`: operation to approve when `operation` is `create_approval`.
 - `allowed`: policy decision.
@@ -967,6 +993,10 @@ Without the flag neither side treats a merge approval as a reservation. `create_
 A second principal receives `403` naming the current holder and its expiry epoch; no competing grant is minted. An active reservation may be taken over only by supplying `takeover_reason` (bounded to 500 characters), which is stored on the new record and revokes the previous one. Once a reservation expires, a new record replaces it and the expired one is revoked. The reservation carries its owner login, creation and expiry epochs, exact head and base, and the recorded takeover lineage.
 
 `merge_pull_request` must name the active reservation's `approval_id`, and its body must bind the reserved head; a moved head or a retargeted base branch is refused. If another party merged the pull request first, the merge returns `200` with `already_merged: true` and revokes the unused record instead of returning an error. A successful merge revokes any other unfinished merge record for the same pull request. The reservation lives in the same append-only approval JSONL, so a restart preserves it and an expired reservation is explicitly revoked rather than left uncertain. Direct Forgejo API or UI writers bypass this store; automated merges must use the gateway for the reservation to be authoritative.
+
+### Call-path attribution
+
+Two calls that perform the same operation produce records that differ in one machine-readable attribution field, `call_path`, and in nothing attributable to the path. The value is resolved from an explicit `X-Punch-Call-Path` header, then from the authenticated wrapper OAuth client (`FORGEJO_MCPD_WRAPPER_OAUTH_CLIENTS`, exact IDs or one trailing `*` prefix), and otherwise `direct`. The client path matters because the measured traffic already carries the distinction: the same mapped identity arrives as `oauth_client: punch-ceo-agent` for direct calls and through a wrapper service-account client (`service-account-forgejo-mcp-…`) for wrapped ones, so classifying only a header would label every current wrapper call `direct` until the wrapper ships it. Any reverse proxy in front of the gateway must forward `X-Punch-Call-Path` unchanged. The field appears on the audit entry and on every MCP response beside `forgejo_login`, so a ledger reader or reviewer can see whether the sanctioned wrapper was used. It is deliberately not an authorization input: a header is caller-declared evidence, an unrecognized value is ignored in favour of the authenticated client, neither path is refused, and no allow or deny decision reads it. A `call_path` JSON body field or tool argument never sets it. The trade-off is explicit: classifying the wrapper client is as good as that client's usage convention, so a call that presents the wrapper service-account token directly is recorded as `wrapper`; the header override exists for future paths, and operators should keep that client token on the wrapper route. Issuing yet another OAuth client per path was not taken, because it adds a second Keycloak client per deployment without making a direct caller's own credential any less direct.
 
 ### Durable operation receipts
 

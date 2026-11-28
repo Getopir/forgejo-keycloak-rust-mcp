@@ -100,6 +100,7 @@ pub(super) async fn rerun_response(
         oauth_client: principal.oauth_client.clone(),
         preferred_username: principal.preferred_username.clone(),
         forgejo_login: Some(access.mapping.forgejo_login.clone()),
+        call_path: body.call_path,
         forgejo_user_id: access.mapping.forgejo_user_id,
         trusted_delegation_headers: state.trusted_headers.delegated_headers(&access.mapping),
         operation: body.operation.clone(),

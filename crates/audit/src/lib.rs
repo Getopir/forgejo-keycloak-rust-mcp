@@ -35,6 +35,12 @@ pub struct AuditEvent {
     pub principal_type: PrincipalType,
     pub forgejo_user_id: Option<i64>,
     pub forgejo_login: Option<String>,
+    /// How the request reached the gateway: through the model-facing wrapper or
+    /// directly from the caller's own OAuth client. It is attribution only and
+    /// never contributes to an allow or deny decision. Defaulted so existing
+    /// JSONL records remain readable after the field was added.
+    #[serde(default)]
+    pub call_path: CallPath,
     pub tool: String,
     pub target: Option<String>,
     /// Stable resource URI for operations whose target alone cannot identify
@@ -63,6 +69,21 @@ pub enum PrincipalType {
     Human,
     Agent,
     Unknown,
+}
+
+/// The sanctioned request path named by the caller, recorded for attribution.
+///
+/// The model-facing wrapper (`punch_mcp_call`) sets the
+/// `X-Punch-Call-Path: wrapper` header. Every other arrival, including a direct
+/// streamable-HTTP call from an agent's own OAuth client, is `direct`. The value
+/// is caller-declared evidence, never an authorization input: an unrecognized
+/// or missing header is `direct` and no decision changes because of it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallPath {
+    #[default]
+    Direct,
+    Wrapper,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -176,6 +197,25 @@ mod tests {
         assert_eq!(value["decision"], "downstream_failure");
     }
 
+    #[test]
+    fn call_path_is_always_a_machine_readable_field() {
+        let mut event = test_event();
+        assert_eq!(
+            serde_json::to_value(&event).unwrap()["call_path"],
+            "wrapper"
+        );
+        event.call_path = CallPath::Direct;
+        assert_eq!(serde_json::to_value(&event).unwrap()["call_path"], "direct");
+    }
+
+    #[test]
+    fn older_records_without_call_path_read_as_direct() {
+        let mut value = serde_json::to_value(test_event()).unwrap();
+        value.as_object_mut().unwrap().remove("call_path");
+        let event = serde_json::from_value::<AuditEvent>(value).unwrap();
+        assert_eq!(event.call_path, CallPath::Direct);
+    }
+
     fn test_event() -> AuditEvent {
         AuditEvent {
             request_id: Uuid::nil(),
@@ -186,6 +226,7 @@ mod tests {
             principal_type: PrincipalType::Agent,
             forgejo_user_id: Some(42),
             forgejo_login: Some("bot-agent".to_string()),
+            call_path: CallPath::Wrapper,
             tool: "gateway_probe".to_string(),
             target: None,
             resource_uri: None,

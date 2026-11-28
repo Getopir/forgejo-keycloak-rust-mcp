@@ -85,6 +85,8 @@ Runner registration reads use `forgejo:runner:read`; token issuance and deletion
 
 Outbound Forgejo calls use `FORGEJO_MCPD_FORGEJO_CONNECT_TIMEOUT_SECONDS=5` and `FORGEJO_MCPD_FORGEJO_REQUEST_TIMEOUT_SECONDS=30` by default. Both values must be positive. Confirm remote state before retrying a mutation whose response timed out.
 
+Set `FORGEJO_MCPD_WRAPPER_OAUTH_CLIENTS` to the OAuth client IDs that identify the model-facing wrapper (exact `azp`/`client_id` values, or one prefix followed by a trailing `*`; no default, bare `*` rejected). Those calls record `call_path: wrapper` on the audit entry and MCP responses, an explicit `X-Punch-Call-Path` header overrides the classification, and everything else records `direct`. It is attribution only and never changes an allow or deny decision; keep the wrapper service-account token on the wrapper route.
+
 Enabled mappings with `principal_type: agent` are limited by an in-memory token bucket keyed by immutable Keycloak `(issuer, subject)`. `FORGEJO_MCPD_AGENT_RATE_LIMIT_REQUESTS` defaults to `600`, `FORGEJO_MCPD_AGENT_RATE_LIMIT_WINDOW_SECONDS` defaults to `60`, and `FORGEJO_MCPD_AGENT_RATE_LIMIT_MAX_AGENTS` defaults to `10000`. All bounds must be positive. Exhausted buckets return `429` with `Retry-After`; new agents fail closed if the tracking bound is full and no idle bucket can be removed.
 
 The bucket is local to one daemon and resets on restart. Continue to enforce unauthenticated, body-size, concurrency, timeout, aggregate, human, and multi-instance limits at the reverse proxy.
